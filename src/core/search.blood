@@ -30,6 +30,15 @@ pub struct QueryError {
     pub why: str,
 }
 
+/// What a search orders its hits by.
+@derive(Copy, Eq, Show)
+pub enum SortBy {
+    /// Most residues matched, then lowest CA+CB RMSD.
+    Rmsd,
+    /// Highest specificity score (`hit_score`), then as `Rmsd`.
+    Score,
+}
+
 /// How a search matches and what it keeps.
 @derive(Copy, Show)
 pub struct SearchOptions {
@@ -48,11 +57,31 @@ pub struct SearchOptions {
     /// every residue must find a partner; below it a hit may leave some out (never fewer than
     /// three matched: `residues_needed`).
     pub coverage: f64,
+    /// What the hits are ordered by. It changes their order and which ones `max_hits` keeps,
+    /// never which alignments are accepted.
+    pub sort: SortBy,
 }
 
-/// Exact matching, 1.25 Å tolerance, 1.5 Å RMSD, 50 hits, every query residue matched.
+/// Exact matching, 1.25 Å tolerance, 1.5 Å RMSD, 50 hits, every query residue matched, hits by
+/// RMSD.
 pub fn SearchOptions.new() -> SearchOptions {
-    SearchOptions { mode: .Exact, tolerance: DEFAULT_TOLERANCE, max_rmsd: 1.5, max_hits: 50, max_seeds: 4_000_000, coverage: 1.0 }
+    SearchOptions { mode: .Exact, tolerance: DEFAULT_TOLERANCE, max_rmsd: 1.5, max_hits: 50, max_seeds: 4_000_000, coverage: 1.0, sort: .Rmsd }
+}
+
+/// How much meeting a query triplet says about a structure: `ln((N + 1) / (df + 1))` for a
+/// triplet the probes met in `df` of the index's `structures` structures (inverse document
+/// frequency). Zero for a triplet met everywhere, `ln((N + 1) / 2)` for one met in one structure.
+pub fn specificity(structures: u64, df: u64) -> f64 {
+    let seen = if df > structures { structures } else { df }
+    ((structures + 1).to_f64() / (seen + 1).to_f64()).ln()
+}
+
+/// A hit's score: the specificity of what it matched (`idf`), divided by the square root of the
+/// structure's residue count (a large structure offers more places to match by chance) and by
+/// one plus the CA+CB RMSD in Å (a perfect fit keeps the whole of it, a fit at 1 Å half).
+pub fn hit_score(idf: f64, target_residues: u64, rmsd: f64) -> f64 {
+    let size = if target_residues == 0 { 1.0 } else { target_residues.to_f64().sqrt() }
+    idf / (size * (1.0 + rmsd))
 }
 
 /// The fewest residues of an `n`-residue query a hit must match at `coverage`: that share of
@@ -66,7 +95,7 @@ pub fn residues_needed(n: u64, coverage: f64) -> u64 {
 
 /// The outcome of one search.
 pub struct SearchReport {
-    /// Hits by ascending RMSD, at most `max_hits` of them.
+    /// Hits in the order `SearchOptions.sort` asks for, at most `max_hits` of them.
     pub hits: Vec<MotifHit>,
     /// Hits found before `max_hits` cut the list.
     pub total_hits: u64,
@@ -115,6 +144,11 @@ priv struct Draft {
     fit: Superposition,
     /// What the z-score is taken over: `badness`.
     badness: f64,
+    /// How many residues structure `s` holds.
+    residues: u64,
+    /// Filled in once every draft is known: `MotifHit.idf` and `MotifHit.score`.
+    idf: f64,
+    score: f64,
 }
 
 priv const UNMATCHED: u64 = 0xffff_ffff_ffff_ffff
@@ -132,6 +166,8 @@ pub const SEEDS_GROWN_PER_STRUCTURE: u64 = 24
 /// Two partial alignments onto one structure that pair this many query residues with the same
 /// residues place the query the same way: they are one site, and the better one is kept.
 priv const SAME_PLACEMENT_PAIRS: u64 = 3
+/// Scores that agree to this much are the same and fall back on the RMSD order.
+priv const SCORE_QUANTUM: f64 = 1.0e-9
 
 /// True for a CA-CA distance a query triplet may have. The index holds a padded envelope around
 /// this window, so a stored side up to a tolerance away from a query side is still there.
@@ -182,6 +218,65 @@ priv fn draft_order(a: Draft, b: Draft) -> Ordering {
         if a.site[i] != b.site[i] { return a.site[i].cmp(b.site[i]) }
     }
     a.site.len().cmp(b.site.len())
+}
+
+/// Score order: highest score first, then `draft_order`.
+priv fn score_order(a: Draft, b: Draft) -> Ordering {
+    let sa = (a.score / SCORE_QUANTUM).round()
+    let sb = (b.score / SCORE_QUANTUM).round()
+    if sa != sb { return sb.cmp(sa) }
+    draft_order(a, b)
+}
+
+/// Where the query triplet `x < y < z` of an `n`-residue query sits in a table of all of them.
+priv fn trio_slot(n: u64, x: u64, y: u64, z: u64) -> u64 { (x * n + y) * n + z }
+
+/// In how many structures the probes met each query triplet: `result[trio_slot(n, x, y, z)]`.
+/// `seeds` must be sorted, which keeps one structure's seeds together. A triplet probed in
+/// several vertex orders is one triplet.
+priv fn trio_frequencies(seeds: [Seed], n: u64) -> Vec<u32> {
+    let df: Vec<u32> = [0 for _ in 0..(n * n * n)]
+    // The structure a triplet was last met in, plus one; zero for never.
+    let last: Vec<u64> = [0 for _ in 0..(n * n * n)]
+    for seed in seeds {
+        let a = seed.qa.to_u64()
+        let b = seed.qb.to_u64()
+        let c = seed.qc.to_u64()
+        let ab = if a < b { a } else { b }
+        let lo = if c < ab { c } else { ab }
+        let ba = if a > b { a } else { b }
+        let hi = if c > ba { c } else { ba }
+        let slot = trio_slot(n, lo, a + b + c - lo - hi, hi)
+        let mark = seed.s.to_u64() + 1
+        if last[slot] != mark {
+            last[slot] = mark
+            df[slot] += 1
+        }
+    }
+    df
+}
+
+/// The specificity of what `mapping` matched: `specificity` summed over the in-window query
+/// triplets whose three residues all have a partner. A matched triplet was met in at least the
+/// structure it was matched in, whatever bucket its hash fell in.
+priv fn mapping_specificity(index: IndexView, q: [Site], mapping: [u64], df: [u32]) -> f64 {
+    let n = q.len
+    let total: f64 = 0.0
+    for x in 0..n {
+        if mapping[x] == UNMATCHED { continue }
+        for y in (x + 1)..n {
+            if mapping[y] == UNMATCHED { continue }
+            if !within_window(q[x].ca.dist(q[y].ca), index) { continue }
+            for z in (y + 1)..n {
+                if mapping[z] == UNMATCHED { continue }
+                if !within_window(q[x].ca.dist(q[z].ca), index) { continue }
+                if !within_window(q[y].ca.dist(q[z].ca), index) { continue }
+                let met = df[trio_slot(n, x, y, z)].to_u64()
+                total += specificity(index.n_structures, if met == 0 { 1 } else { met })
+            }
+        }
+    }
+    total
 }
 
 /// Probes one vertex order of a query triplet and appends a seed for every posting met.
@@ -427,7 +522,9 @@ priv fn check_query(index: IndexView, query: MotifQuery, opts: SearchOptions) fa
 ///
 /// The result does not depend on the order of the query's residues or on where the query sits
 /// in space. Hits come back by ascending CA+CB RMSD; hits that tie to a millionth of an Å are
-/// ordered by structure id, then by the residues they matched. A hit's matches are listed in
+/// ordered by structure id, then by the residues they matched. With `opts.sort` set to `.Score`
+/// they come back by descending `MotifHit.score` instead, ties broken the same way; every hit
+/// carries its score either way. A hit's matches are listed in
 /// the order the query's residues were given. A hit's z-score is how many standard
 /// deviations its RMSD lies below the mean RMSD of all full alignments this search scored
 /// (those above the RMSD limit included); there is none when fewer than `MIN_Z_SAMPLE` were
@@ -568,10 +665,10 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
             } else { .None }
             if twin is .Some(d) {
                 if badness < drafts[d].badness {
-                    drafts[d] = Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness }
+                    drafts[d] = Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness, residues: hs.len(), idf: 0.0, score: 0.0 }
                 }
             } else {
-                drafts.push(Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness })
+                drafts.push(Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness, residues: hs.len(), idf: 0.0, score: 0.0 })
             }
         }
     }
@@ -587,7 +684,19 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
         spread = (spread / scored.len().to_f64()).sqrt()
     }
 
-    drafts.sort_by { a, b => draft_order(a, b) }
+    // Specificity of what each hit matched, from how many structures each query triplet was
+    // met in: the seeds already hold that.
+    let df = trio_frequencies(seeds, n)
+    for draft in mut drafts {
+        draft.idf = mapping_specificity(index, q, draft.mapping, df)
+        draft.score = hit_score(draft.idf, draft.residues, draft.fit.rmsd)
+    }
+
+    if opts.sort == .Score {
+        drafts.sort_by { a, b => score_order(a, b) }
+    } else {
+        drafts.sort_by { a, b => draft_order(a, b) }
+    }
     report.total_hits = drafts.len()
     for d in 0..drafts.len() {
         if report.hits.len() >= opts.max_hits { break }
@@ -621,6 +730,9 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
             seq_identity: same.to_f64() / n.to_f64(),
             votes: draft.votes,
             zscore: if !enough { .None } else if spread > 1.0e-12 { .Some((mean - draft.badness) / spread) } else { .Some(0.0) },
+            idf: draft.idf,
+            target_residues: draft.residues,
+            score: draft.score,
             transform: draft.fit.transform,
             matches,
         })

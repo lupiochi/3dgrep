@@ -13,12 +13,16 @@ What it does, in order:
        time, peak resident memory and index size
     3. runs each query of the manifest once ("first run") and then `--warm` more times, and
        records the process wall time, 3dgrep's own search timer and its counters
-    4. scores the hits against the sets of the manifest: a structure counts as found when it
-       has at least one hit; the truth is the CATH/Pfam annotation the corpus was built from
+    4. scores the hits against the sets of the manifest (bench/scoring.py): the best hit of a
+       structure stands for it; the truth is the CATH/Pfam annotation the corpus was built
+       from, and, for the serine proteases and their controls, the residues of the catalytic
+       triad found in step 5. A hit on a control structure, or beside the known triad of a
+       positive one, is a false positive
     5. checks the serine-protease answer independently: finds each structure's catalytic triad
        from its hydrogen-bond geometry and superposes it on the query triad here, in Python,
        as it is and as its mirror image
-    6. runs Folddisco and Foldseek on the same corpus when they are on PATH
+
+Folddisco and Foldseek are run on the same corpus by bench/run_folddisco_comparison.py.
 
 Outputs: bench/RESULTS.md (tracked) and bench/results.json (raw numbers, ignored by git). The
 block of RESULTS.md between the two `findings` comment lines is written by hand and is
@@ -55,6 +59,21 @@ CORPUS = os.path.join(HERE, "data", "structures")
 
 LOG_BEGIN = "<!-- findings:begin (written by hand; run_benchmark.py keeps this block as it is) -->"
 LOG_END = "<!-- findings:end -->"
+
+
+
+def sibling(name):
+    """bench/<name>.py as a module (`python3 -I` keeps this folder off the import path)."""
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+scoring = sibling("scoring")
 
 # `ru_maxrss` is in bytes on macOS and in KiB on Linux.
 RSS_UNIT = 1 if sys.platform == "darwin" else 1024
@@ -240,78 +259,91 @@ def mapping_text(hit):
     return " ".join(pair["hit"] for pair in hit["pairs"])
 
 
-def evaluate(query, report, set_of):
-    """Structure-level retrieval. A structure is found when it has a hit; structures of the
-    control sets are left out of precision and recall and listed on their own."""
+HIT_RESIDUE = re.compile(r"^(.+?):[A-Z0-9]{3}(-?\d+[A-Za-z]?)$")
+
+
+def residues_of_hit(hit):
+    """The matched residues of a 3dgrep hit as a frozenset of `CHAIN:NUMBER`."""
+    out = set()
+    for pair in hit["pairs"]:
+        found = HIT_RESIDUE.match(pair["hit"])
+        out.add(f"{found.group(1)}:{found.group(2)}" if found else pair["hit"])
+    return frozenset(out)
+
+
+def truth_of(query, set_of, sites=None):
     positive_sets, control_sets = set(query["positives"]), set(query.get("control", []))
-    positives = {sid for sid, name in set_of.items() if name in positive_sets}
-    controls = {sid for sid, name in set_of.items() if name in control_sets}
-    best, order, count = {}, [], {}
+    return {"positives": {sid for sid, name in set_of.items() if name in positive_sets},
+            "controls": {sid for sid, name in set_of.items() if name in control_sets},
+            "neutral": set(), "sites": sites or {}}
+
+
+def evaluate(query, report, set_of, sites=None):
+    """Retrieval at structure level (the best hit of each structure stands for it) and at match
+    level (every hit), by the rules of bench/scoring.py. `sites` is where the motif is known to
+    be, per structure; a hit on a control structure is a false positive unless it is exactly on
+    that structure's known site."""
+    truth = truth_of(query, set_of, sites)
+    positives, controls = truth["positives"], truth["controls"]
+    best, count, verdict_of = {}, {}, {}
     lowest_other = None
+    matches = []
     for hit in report["hits"]:
         sid = structure_of(hit)
+        residues = residues_of_hit(hit)
+        matches.append((sid, residues))
         count[sid] = count.get(sid, 0) + 1
+        verdict = scoring.judge(sid, residues, truth)
         if sid not in best:
             best[sid] = hit
-            order.append(sid)
-        if sid not in positives and sid not in controls:
+            verdict_of[sid] = verdict
+        if verdict.startswith("fp"):
             if lowest_other is None or hit["rmsd"] < lowest_other["rmsd"]:
                 lowest_other = {"id": sid, "set": set_of.get(sid, "?"), "rmsd": hit["rmsd"],
-                                "matched": hit["matched"], "mapping": mapping_text(hit)}
-    ranked = [sid for sid in order if sid not in controls]
-    found = [sid for sid in ranked if sid in positives]
-    wrong = [sid for sid in ranked if sid not in positives]
-    precision = len(found) / len(ranked) if ranked else 0.0
-    recall = len(found) / len(positives) if positives else 0.0
-    k = len(positives)
-    seen, precision_sum = 0, 0.0
-    for rank, sid in enumerate(ranked, start=1):
-        if sid in positives:
-            seen += 1
-            precision_sum += seen / rank
+                                "matched": hit["matched"], "mapping": mapping_text(hit), "kind": verdict}
+    out = scoring.structure_level(matches, truth)
+    found, wrong = out["found"], [w["id"] for w in out["wrong"]]
     by_set = {}
     for name in query["positives"]:
         members = sorted(sid for sid in positives if set_of[sid] == name)
-        got = [sid for sid in members if sid in best]
+        got = [sid for sid in members if sid in found]
         rmsds = [best[sid]["rmsd"] for sid in got]
         by_set[name] = {
             "members": len(members), "found": len(got),
-            "missed": [sid for sid in members if sid not in best],
+            "missed": [sid for sid in members if sid not in got],
             "rmsd": ({"min": min(rmsds), "median": statistics.median(rmsds), "max": max(rmsds)}
                      if rmsds else None),
         }
     query_id = query["structure"].upper()
     others = positives - {query_id}
-    return {
-        "positives": len(positives),
-        "retrieved": len(ranked),
-        "tp": len(found),
-        "fp": len(wrong),
-        "fn": len(positives) - len(found),
-        "precision": precision,
-        "recall": recall,
+    first = out["first_fp"]
+    if first is not None:
+        first = dict(first, set=set_of.get(first["id"], "?"), rmsd=best[first["id"]]["rmsd"],
+                     mapping=mapping_text(best[first["id"]]))
+    out.update({
         "recall_without_query": (len([s for s in found if s != query_id]) / len(others)) if others else 0.0,
-        "f1": (2 * precision * recall / (precision + recall)) if precision + recall > 0 else 0.0,
-        "k": k,
-        "precision_at_k": (sum(1 for sid in ranked[:k] if sid in positives) / k) if k else 0.0,
-        "average_precision": precision_sum / k if k else 0.0,
+        "first_fp": first,
         "by_set": by_set,
         "false_positives": [{"id": sid, "set": set_of.get(sid, "?"), "rmsd": best[sid]["rmsd"],
-                             "matched": best[sid]["matched"], "mapping": mapping_text(best[sid])}
+                             "matched": best[sid]["matched"], "mapping": mapping_text(best[sid]),
+                             "kind": verdict_of[sid]}
                             for sid in wrong],
         "lowest_rmsd_other": lowest_other,
-        "controls": [{"id": sid, "hits": count.get(sid, 0),
+        "controls": [{"id": sid, "hits": count.get(sid, 0), "verdict": verdict_of.get(sid),
                       "best": ({"rmsd": best[sid]["rmsd"], "mapping": mapping_text(best[sid])}
                                if sid in best else None)}
                      for sid in sorted(controls)],
         "per_structure": [{"id": sid, "set": set_of[sid], "hits": count.get(sid, 0),
                            "rmsd": best[sid]["rmsd"] if sid in best else None,
                            "matched": best[sid]["matched"] if sid in best else 0,
-                           "mapping": mapping_text(best[sid]) if sid in best else ""}
+                           "mapping": mapping_text(best[sid]) if sid in best else "",
+                           "site_known": bool(truth["sites"].get(sid))}
                           for sid in sorted(positives, key=lambda s: (set_of[s], s))],
         "best_matched_other": max([best[sid]["matched"] for sid in wrong], default=0),
         "matched_histogram_other": histogram(best[sid]["matched"] for sid in wrong),
-    }
+        "match_level": scoring.match_level(matches, truth),
+    })
+    return out
 
 
 def histogram(values):
@@ -374,11 +406,11 @@ def label_of(key):
 HBOND_REACH = 4.0
 
 
-def catalytic_triad(residues):
-    """The Ser-His-acid triad with the shortest hydrogen bonds, or None. A serine OG must lie
-    within 4 Å of one ring nitrogen of a histidine and a carboxylate oxygen of an Asp or Glu
-    within 4 Å of the other. 3dgrep is not involved: this reads side-chain atoms 3dgrep never
-    indexes."""
+def catalytic_triads(residues):
+    """{chain: triad}: for each chain, the Ser-His-acid triad around one of its histidines with
+    the shortest hydrogen bonds. A serine OG must lie within 4 Å of one ring nitrogen of the
+    histidine and a carboxylate oxygen of an Asp or Glu within 4 Å of the other. 3dgrep is not
+    involved: this reads side-chain atoms 3dgrep never indexes."""
     serines = [(k, a["OG"]) for k, a in residues.items() if k[2] == "SER" and "OG" in a and "CB" in a and "CA" in a]
     acids = []
     for key, atoms in residues.items():
@@ -386,7 +418,7 @@ def catalytic_triad(residues):
         oxygens = [atoms[n] for n in names if n in atoms]
         if oxygens and "CA" in atoms and "CB" in atoms:
             acids.append((key, oxygens))
-    best = None
+    best = {}
     for key, atoms in residues.items():
         if key[2] != "HIS" or not all(n in atoms for n in ("CA", "CB", "ND1", "NE2")):
             continue
@@ -397,10 +429,32 @@ def catalytic_triad(residues):
             if ser is None or acid is None or ser[0] > HBOND_REACH or acid[0] > HBOND_REACH:
                 continue
             score = ser[0] + acid[0]
-            if best is None or score < best["score"]:
-                best = {"score": score, "his": key, "acid": acid[1], "ser": ser[1],
-                        "ser_his": ser[0], "acid_his": acid[0]}
+            if key[0] not in best or score < best[key[0]]["score"]:
+                best[key[0]] = {"score": score, "his": key, "acid": acid[1], "ser": ser[1],
+                                "ser_his": ser[0], "acid_his": acid[0]}
     return best
+
+
+def catalytic_triad(residues):
+    """The triad with the shortest hydrogen bonds of the whole structure, or None."""
+    triads = catalytic_triads(residues)
+    return min(triads.values(), key=lambda t: t["score"]) if triads else None
+
+
+def triad_sites(query, structures):
+    """{structure id: [the residues of each chain's hydrogen-bonded triad]} for the structures
+    of the query's positive and control sets. A structure with no such triad is absent: where
+    its motif is, is then not known, and its hits are judged by the structure alone."""
+    wanted = set(query["positives"]) | set(query.get("control", []))
+    out = {}
+    for entry in structures:
+        if entry["set"] not in wanted:
+            continue
+        triads = catalytic_triads(read_atoms(os.path.join(HERE, entry["path"])))
+        sites = [frozenset(f"{k[0]}:{k[1]}" for k in (t["his"], t["acid"], t["ser"])) for t in triads.values()]
+        if sites:
+            out[entry["id"]] = sites
+    return out
 
 
 def largest_eigenvalue(matrix):
@@ -536,7 +590,7 @@ def default_max_dist():
     return float(found.group(1)) if found else None
 
 
-def sweep(max_dists, queries, path_of, set_of):
+def sweep(max_dists, queries, path_of, set_of, sites_of):
     """Indexes the corpus with other `--max-dist` windows and runs every query twice."""
     rows = []
     for max_dist in max_dists:
@@ -552,7 +606,7 @@ def sweep(max_dists, queries, path_of, set_of):
                 row["queries"][query["name"]] = {"error": first_line(done["stderr"])}
                 continue
             report = json.loads(done["stdout"])
-            scored = evaluate(query, report, set_of)
+            scored = evaluate(query, report, set_of, sites_of.get(query["name"]))
             row["queries"][query["name"]] = {
                 "tp": scored["tp"], "fp": scored["fp"], "positives": scored["positives"],
                 "search_ms": report["elapsed_ms"], "by_set": {name: [s["found"], s["members"]]
@@ -561,111 +615,6 @@ def sweep(max_dists, queries, path_of, set_of):
         os.remove(out)
         rows.append(row)
     return rows
-
-
-# ── optional external baselines ──────────────────────────────────────────────────────────────
-
-def flat_copy(structures):
-    """A flat folder of links to the corpus files, for tools that do not walk subfolders."""
-    flat = os.path.join(TMP, "flat")
-    shutil.rmtree(flat, ignore_errors=True)
-    os.makedirs(flat)
-    for entry in structures:
-        os.symlink(os.path.join(HERE, entry["path"]), os.path.join(flat, entry["id"] + ".cif"))
-    return flat
-
-
-def ids_in_output(text, known, column):
-    """Corpus ids named in column `column` of a tab-separated tool output, in order."""
-    out = []
-    for line in text.splitlines():
-        cells = line.split("\t")
-        if line.startswith("#") or len(cells) <= column:
-            continue
-        stem = os.path.basename(cells[column].strip()).split(".")[0].split("_")[0].upper()
-        if stem in known and stem not in out:
-            out.append(stem)
-    return out
-
-
-def score_ids(ids, query, set_of):
-    positive_sets, control_sets = set(query["positives"]), set(query.get("control", []))
-    positives = {sid for sid, name in set_of.items() if name in positive_sets}
-    ranked = [sid for sid in ids if set_of.get(sid) not in control_sets]
-    tp = sum(1 for sid in ranked if sid in positives)
-    by_set = {}
-    for name in query["positives"]:
-        members = [sid for sid in positives if set_of[sid] == name]
-        by_set[name] = [sum(1 for sid in members if sid in ranked), len(members)]
-    return {"retrieved": len(ranked), "tp": tp, "fp": len(ranked) - tp, "positives": len(positives),
-            "precision": tp / len(ranked) if ranked else 0.0,
-            "recall": tp / len(positives) if positives else 0.0, "by_set": by_set}
-
-
-SELECTOR = re.compile(r"^(.+?):(?:[A-Z0-9]{3})?(-?\d+)[A-Za-z]?$")
-
-
-def folddisco_residues(labels):
-    """`A:HIS57` or `A:57` -> `A57`, the form Folddisco's `-q` takes."""
-    out = []
-    for label in labels:
-        found = SELECTOR.match(label)
-        if found:
-            out.append(found.group(1) + found.group(2))
-    return ",".join(out)
-
-
-def external_baselines(structures, queries, measured, path_of, set_of):
-    """Runs Folddisco and Foldseek when they are installed. Nothing here is needed for the
-    3dgrep numbers; a tool that fails is reported, not fatal."""
-    tools = {name: shutil.which(name) for name in ("folddisco", "foldseek")}
-    out = {"found": tools, "runs": []}
-    if not any(tools.values()):
-        return out
-    flat = flat_copy(structures)
-    known = set(set_of)
-    threads = str(os.cpu_count() or 1)
-    if tools["folddisco"]:
-        work = os.path.join(TMP, "folddisco")
-        shutil.rmtree(work, ignore_errors=True)
-        os.makedirs(work)
-        index = os.path.join(work, "index")
-        built = run([tools["folddisco"], "index", "-p", flat, "-i", index, "-t", threads])
-        out["folddisco_index"] = {"code": built["code"], "wall_s": built["wall_s"], "peak_rss": built["peak_rss"],
-                                  "bytes": sum(os.path.getsize(os.path.join(work, f)) for f in os.listdir(work)),
-                                  "error": first_line(built["stderr"]) if built["code"] != 0 else ""}
-        for query in queries:
-            residues = folddisco_residues(measured[query["name"]]["exact"]["residues"])
-            done = run([tools["folddisco"], "query", "-p", path_of[query["structure"]], "-q", residues,
-                        "-i", index, "-t", threads])
-            entry = {"tool": "folddisco", "query": query["name"], "code": done["code"], "wall_s": done["wall_s"],
-                     "command": f"folddisco query -p {rel(path_of[query['structure']])} -q {residues} -i INDEX"}
-            if done["code"] == 0:
-                entry.update(score_ids(ids_in_output(done["stdout"], known, 0), query, set_of))
-            else:
-                entry["error"] = first_line(done["stderr"])
-            out["runs"].append(entry)
-    if tools["foldseek"]:
-        work = os.path.join(TMP, "foldseek")
-        shutil.rmtree(work, ignore_errors=True)
-        os.makedirs(work)
-        seen = set()
-        for query in queries:
-            if query["structure"] in seen:
-                continue
-            seen.add(query["structure"])
-            table = os.path.join(work, query["structure"] + ".m8")
-            done = run([tools["foldseek"], "easy-search", path_of[query["structure"]], flat, table,
-                        os.path.join(work, "tmp"), "--threads", threads])
-            entry = {"tool": "foldseek", "query": query["name"], "code": done["code"], "wall_s": done["wall_s"],
-                     "command": f"foldseek easy-search {rel(path_of[query['structure']])} CORPUS OUT.m8 TMP"}
-            if done["code"] == 0 and os.path.exists(table):
-                with open(table, "r", encoding="utf-8", errors="replace") as handle:
-                    entry.update(score_ids(ids_in_output(handle.read(), known, 1), query, set_of))
-            else:
-                entry["error"] = first_line(done["stderr"])
-            out["runs"].append(entry)
-    return out
 
 
 # ── the report ───────────────────────────────────────────────────────────────────────────────
@@ -743,9 +692,31 @@ def accuracy_rows(queries, scored):
             rows.append([f"`{query['name']}`", what, f"{s['tp']}/{s['positives']}", s["fp"],
                          pct(s["precision"]), pct(s["recall"]), pct(s["recall_without_query"]),
                          f"{s['f1']:.2f}", f"{s['precision_at_k']:.2f} (K={s['k']})",
-                         f"{s['average_precision']:.2f}"])
-    return table(["query", "variant", "positives found", "other structures hit", "precision", "recall",
-                  "recall without the query's own structure", "F1", "precision@K", "average precision"], rows)
+                         f"{s['average_precision']:.2f}", roc1_text(s)])
+    return table(["query", "variant", "positives found", "false positives (structures)", "precision", "recall",
+                  "recall without the query's own structure", "F1", "precision@K", "average precision",
+                  "sensitivity up to the 1st false positive"], rows)
+
+
+def roc1_text(s):
+    first = s["first_fp"]
+    if first is None:
+        return f"{s['roc1']:.2f} ({s['tp_before_first_fp']}/{s['positives']}; no false positive)"
+    return (f"{s['roc1']:.2f} ({s['tp_before_first_fp']}/{s['positives']}; then {first['id']} "
+            f"at {first['rmsd']:.3f} Å)")
+
+
+def match_rows(rows):
+    """Match-level table: `rows` is [(label, scored)]."""
+    body = []
+    for label, v in rows:
+        m = v["match_level"]
+        body.append([label, m["matches"], m["tp"], m["tp_repeats"], m["fp off-site"], m["fp control"],
+                     m["fp other"], m["neutral"], pct(m["precision"]), m["tp_before_first_fp"]])
+    return table(["options", "hits", "on a positive structure", "of those, further hits of a structure "
+                  "already found", "false: beside the known site of a positive", "false: on a control structure",
+                  "false: on any other structure", "neutral", "precision over hits",
+                  "true hits ahead of the first false one"], body)
 
 
 def rmsd_text(stats):
@@ -765,7 +736,11 @@ def triad_section(query, scored, mirror, set_title):
     out = ["## Serine protease triad", "",
            f"`3dgrep query bench/bench.3dg -s {query['structure']}.cif -r {query['residues']}` "
            "(Streptomyces griseus trypsin, His57 / Asp102 / Ser195). Positives: every structure of the "
-           "PA and SB clan sets. The SC clan set is a control and is counted in neither precision nor recall.",
+           "PA and SB clan sets. The SC clan set (α/β hydrolases, whose triad is arranged the other way round) "
+           "is a control: **a hit on a control structure is a false positive**, unless it is exactly on the "
+           "hydrogen-bonded catalytic triad of that structure, found independently below; such a hit would be "
+           "neutral, and none occurs. A hit on a positive structure beside its known triad is a false "
+           "positive too. *Structure level*: the best hit of each structure stands for it.",
            ""]
     rows = []
     for key, label in (("exact", "default (`--max-rmsd 1.5`)"), ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`")):
@@ -773,18 +748,28 @@ def triad_section(query, scored, mirror, set_title):
         pa, sb = v["by_set"]["serine_pa"], v["by_set"]["serine_sb"]
         rows.append([label, f"{pa['found']}/{pa['members']}", f"{sb['found']}/{sb['members']}",
                      rmsd_text(pa["rmsd"]), rmsd_text(sb["rmsd"]), v["fp"], pct(v["precision"]),
-                     pct(v["recall"]), f"{v['f1']:.2f}", other_text(v["lowest_rmsd_other"])])
+                     pct(v["recall"]), f"{v['f1']:.2f}", f"{v['precision_at_k']:.2f}", roc1_text(v),
+                     other_text(v["lowest_rmsd_other"])])
     out += table(["options", "PA clan found", "SB clan found (convergent)", "PA RMSD Å min / median / max",
-                  "SB RMSD Å min / median / max", "other structures hit", "precision", "recall", "F1",
-                  "lowest-RMSD hit outside the positives"], rows)
+                  "SB RMSD Å min / median / max", "false positives (structures)", "precision", "recall", "F1",
+                  f"precision@{s['k']}", "sensitivity up to the 1st false positive",
+                  "lowest-RMSD false positive"], rows)
+    out += ["", "Match level (every hit counted; a homodimer whose two chains both match gives two hits):", ""]
+    out += match_rows([(label, scored[key]) for key, label in
+                       (("exact", "default (`--max-rmsd 1.5`)"), ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`"))])
+    unknown = [p["id"] for p in s["per_structure"] if not p["site_known"]]
+    if unknown:
+        out += ["", "No hydrogen-bonded triad was found in " + ", ".join(unknown) + " (see the table below), so "
+                "hits on it are judged by the structure alone."]
     out += ["", "Best hit of each positive structure (default options):", ""]
     out += table(["structure", "set", "RMSD Å", "hits", "residues matched"],
                  [[p["id"], p["set"], f"{p['rmsd']:.3f}" if p["rmsd"] is not None else "missed", p["hits"],
                    p["mapping"]] for p in s["per_structure"]])
     if s["false_positives"]:
-        out += ["", "Structures outside the positive sets with a hit (default options):", ""]
-        out += table(["structure", "set", "RMSD Å", "residues matched"],
-                     [[f["id"], f["set"], f"{f['rmsd']:.3f}", f["mapping"]] for f in s["false_positives"]])
+        out += ["", "False positives at structure level (default options), in rank order:", ""]
+        out += table(["structure", "set", "why", "RMSD Å", "residues matched"],
+                     [[f["id"], f["set"], f["kind"].replace("fp ", ""), f"{f['rmsd']:.3f}", f["mapping"]]
+                      for f in s["false_positives"]])
     out += ["", "### The α/β-hydrolase control and the handedness of the triad", "",
             "The catalytic triad of each structure was found again without 3dgrep, from side-chain "
             f"hydrogen bonds (Ser OG and an Asp/Glu carboxylate oxygen within {HBOND_REACH:.0f} Å of the two ring "
@@ -849,7 +834,9 @@ def mirror_summary(mirror, scored):
     controls = scored["controls"]
     hit = [c for c in controls if c["hits"]]
     lines.append(f"- Control structures with any hit at default options: {len(hit)} of {len(controls)}"
-                 + ("".join(f"; {c['id']}: {c['hits']} hit(s), best {c['best']['rmsd']:.3f} Å on {c['best']['mapping']}"
+                 + ("".join(f"; {c['id']}: {c['hits']} hit(s), best {c['best']['rmsd']:.3f} Å on {c['best']['mapping']}, "
+                            + ("on its catalytic triad: neutral" if c["verdict"] == "neutral"
+                               else "not its catalytic triad: **counted as a false positive**")
                             for c in hit)) + ".")
     return lines
 
@@ -862,7 +849,8 @@ def finger_section(queries, scored):
         out += [f"### `{query['name']}`: `-s {query['structure']}.cif -r {query['residues']}` "
                 f"({' '.join(query['expect'])})", "",
                 f"- zinc-finger structures found: **{s['tp']}/{s['positives']}**; other structures hit: {s['fp']}; "
-                f"precision {pct(s['precision'])}, recall {pct(s['recall'])}, F1 {s['f1']:.2f}",
+                f"precision {pct(s['precision'])}, recall {pct(s['recall'])}, F1 {s['f1']:.2f}; "
+                f"sensitivity up to the 1st false positive {roc1_text(s)}",
                 f"- best-hit RMSD of the positives (min / median / max): {rmsd_text(z['rmsd'])} Å",
                 f"- lowest-RMSD hit outside the positives: {other_text(s['lowest_rmsd_other'])}",
                 f"- missed: {', '.join(z['missed']) if z['missed'] else 'none'}", ""]
@@ -942,45 +930,11 @@ def sweep_section(rows, queries, indexes, scored, measured):
     return out
 
 
-def baseline_section(external):
-    out = ["## External baselines (optional)", ""]
-    found = external["found"]
-    if not any(found.values()):
-        out += ["Neither `folddisco` nor `foldseek` was on `PATH` when this report was written, so no "
-                "head-to-head table was produced and **the code that runs them has never met the real tools**: "
-                "it was run once against stand-in scripts that print output in the shape the runner expects, "
-                "which shows the plumbing works, not that the command lines and the output parsing, written "
-                "from the tools' documentation, are right.",
-                "",
-                "To add the comparison, install either tool (Folddisco: <https://github.com/steineggerlab/folddisco>, "
-                "Foldseek: <https://github.com/steineggerlab/foldseek>), make sure `folddisco` or `foldseek` is on "
-                "`PATH`, and run:", "",
-                "    python3 -I bench/run_benchmark.py --skip-build --reuse-index", "",
-                "The runner then links the corpus into one flat folder (`bench/tmp/flat/`), builds a Folddisco "
-                "index of it and sends each query's residues to `folddisco query -q` (for the ligand queries, "
-                "the pocket residues 3dgrep derived), and searches the corpus with `foldseek easy-search` using "
-                "each query's whole structure. Foldseek compares folds, not motifs, so it is the baseline for "
-                "\"same fold\", not for \"same site in another fold\".", ""]
-        return out
-    out.append("Tools found: " + ", ".join(f"`{name}` at `{path}`" for name, path in found.items() if path) + ".")
-    out.append("")
-    if "folddisco_index" in external:
-        i = external["folddisco_index"]
-        out += [f"Folddisco index: exit status {i['code']}, {i['wall_s']:.2f} s, peak RSS {mib(i['peak_rss'])} MiB, "
-                f"{mib(i['bytes'])} MiB on disk. {i['error']}", ""]
-    rows = []
-    for r in external["runs"]:
-        if "error" in r:
-            rows.append([r["tool"], f"`{r['query']}`", f"failed (exit {r['code']}): {r['error']}", "-", "-", "-", "-",
-                         f"{r['wall_s']:.2f}"])
-        else:
-            sets = ", ".join(f"{name} {a}/{b}" for name, (a, b) in r["by_set"].items())
-            rows.append([r["tool"], f"`{r['query']}`", f"{r['tp']}/{r['positives']}", r["fp"], pct(r["precision"]),
-                         pct(r["recall"]), sets, f"{r['wall_s']:.2f}"])
-    out += table(["tool", "query", "positives found", "other structures hit", "precision", "recall", "by set",
-                  "wall s"], rows)
-    out.append("")
-    return out
+def baseline_section():
+    return ["## Folddisco and Foldseek", "",
+            "The head-to-head runs against the real `folddisco` and `foldseek` binaries, on this corpus and on "
+            "a 1,000-structure one, are made by `bench/run_folddisco_comparison.py` and reported in "
+            "`bench/FOLDDISCO_COMPARISON.md`. This script runs 3dgrep only.", ""]
 
 
 def write_report(data):
@@ -1018,8 +972,9 @@ def write_report(data):
                 f"whole process p50 {ms(w['process_ms']['p50'])} ms, p95 {ms(w['process_ms']['p95'])} ms")
 
     head.append(["serine triad (1SGT)", f"PA clan {pa['found']}/{pa['members']}, SB clan (convergent) "
-                 f"{sb['found']}/{sb['members']}; precision {pct(triad['precision'])}, recall {pct(triad['recall'])}, "
-                 f"F1 {triad['f1']:.2f}; {lat('serine_triad')}"])
+                 f"{sb['found']}/{sb['members']}; {triad['fp']} false positives, precision {pct(triad['precision'])}, "
+                 f"recall {pct(triad['recall'])}, F1 {triad['f1']:.2f}, sensitivity up to the 1st false positive "
+                 f"{triad['roc1']:.2f}; {lat('serine_triad')}"])
     head.append(["zinc finger, 4 residues (1G2F)", f"{z4['tp']}/{z4['positives']} found, {z4['fp']} other structures; "
                  f"precision {pct(z4['precision'])}, recall {pct(z4['recall'])}; {lat('zinc_finger_4')}"])
     head.append(["zinc finger, 3 residues (1G2F)", f"{z3['tp']}/{z3['positives']} found, {z3['fp']} other structures; "
@@ -1034,9 +989,14 @@ def write_report(data):
     lines += table(["", "result"], head)
     lines += ["", "## How to read the numbers", "",
               "- **Truth** is annotation, not 3dgrep: a structure belongs to a set when its CATH superfamily or "
-              "Pfam family says so (`bench/fetch_benchmark.py`). A structure is *found* when it has at least one "
-              "hit. Precision = positives found / all structures with a hit; recall = positives found / "
-              "positives. Control structures are left out of both.",
+              "Pfam family says so (`bench/fetch_benchmark.py`). The best hit of a structure stands for it "
+              "(*structure level*; the rules are in `bench/scoring.py`). Precision = positives found / all "
+              "structures with a hit; recall = positives found / positives. A control structure with a hit "
+              "is a false positive, and so is a positive structure whose best hit is beside its known site "
+              "(known for the serine proteases only).",
+              "- **Sensitivity up to the 1st false positive** is the share of the positives ranked ahead of the "
+              "first false positive, in 3dgrep's order (lowest RMSD first; for `--ligand`, most residues "
+              "matched first).",
               "- Each query's own structure is in the corpus and is one of its positives; the column \"recall "
               "without the query's own structure\" leaves it out.",
               "- **precision@K** ranks structures by their first hit in 3dgrep's order and takes K = the number "
@@ -1072,7 +1032,7 @@ def write_report(data):
     lines += pocket_section([by_name["kinase_imatinib"], by_name["kinase_atp"]], scored, measured)
     if data.get("sweep"):
         lines += sweep_section(data["sweep"], queries, indexes, scored, measured)
-    lines += baseline_section(data["external"])
+    lines += baseline_section()
     lines += ["## Findings and tuning log", "", kept_tuning_log(), ""]
     with open(RESULTS, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
@@ -1107,7 +1067,6 @@ def main():
     parser.add_argument("--sweep", action="store_true",
                         help="also index with the other --max-dist windows of --sweep-windows")
     parser.add_argument("--sweep-windows", default="10,14", help="windows of --sweep, in Å (default 10,14)")
-    parser.add_argument("--no-external", action="store_true", help="do not look for folddisco / foldseek")
     args = parser.parse_args()
 
     with open(MANIFEST, "r", encoding="utf-8") as handle:
@@ -1153,6 +1112,8 @@ def main():
         print(f"index {rel(out)}: {i['structures']} structures, {i['triplets']:,} triplets, "
               f"{mib(i['bytes'])} MiB in {i['wall_s']:.2f} s, peak RSS {mib(i['peak_rss'])} MiB")
 
+    triad = next(q for q in queries if q["name"] == "serine_triad")
+    sites_of = {"serine_triad": triad_sites(triad, structures)}
     measured, scored, reports = {}, {}, {}
     for query in queries:
         name = query["name"]
@@ -1161,18 +1122,15 @@ def main():
             cmd = query_cmd(index, query, path_of[query["structure"]], extra)
             report, timing = measure(cmd, args.warm if timed else 0)
             measured[name][key] = timing
-            scored[name][key] = evaluate(query, report, set_of)
+            scored[name][key] = evaluate(query, report, set_of, sites_of.get(name))
             reports[name][key] = report
             s = scored[name][key]
             print(f"{name} [{key}]: {s['tp']}/{s['positives']} positives, {s['fp']} others, "
                   f"search {ms(timing['first']['search_ms'])} ms")
 
-    triad = next(q for q in queries if q["name"] == "serine_triad")
     mirror = mirror_check(triad, structures, reports["serine_triad"], set_of)
     windows = [w for w in args.sweep_windows.split(",") if w]
-    swept = sweep(windows, queries, path_of, set_of) if args.sweep else earlier.get("sweep", [])
-    external = ({"found": {"folddisco": None, "foldseek": None}, "runs": []} if args.no_external
-                else external_baselines(structures, queries, measured, path_of, set_of))
+    swept = sweep(windows, queries, path_of, set_of, sites_of) if args.sweep else earlier.get("sweep", [])
 
     data = {
         "environment": {"date": time.strftime("%Y-%m-%d"), "machine": machine_text(), "cpus": os.cpu_count(),
@@ -1184,7 +1142,6 @@ def main():
         "scored": scored,
         "mirror": mirror,
         "sweep": swept,
-        "external": external,
     }
     with open(RAW, "w", encoding="utf-8") as handle:
         json.dump(data, handle, indent=1)

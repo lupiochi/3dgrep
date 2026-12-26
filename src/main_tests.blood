@@ -48,7 +48,9 @@ test "cli: query parses with its defaults and with every option" {
         _ => assert false,
     }
     let viewer = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--tui"])?
-    assert viewer is .Query { tui, .. } && tui
+    assert viewer is .Query { tui, sort, .. } && tui && sort == "rmsd"
+    let scored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--sort", "score"])?
+    assert scored is .Query { sort, .. } && sort == "score"
     let server = cli.parse<Cmd>(["mcp", "idx.3dg"])?
     assert server is .Mcp { index, root } && index == "idx.3dg" && root is .None
     let fenced = cli.parse<Cmd>(["mcp", "idx.3dg", "--root", "/data/pdb"])?
@@ -138,7 +140,7 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
         assert text.contains("1 of 1 hits shown, 0.00 ms")
         // One alignment scored is no sample: the z column says so. The identity column counts
         // motif residues, and is named for that.
-        assert text.contains("  aa_id  votes       z  mapping\n") && text.contains("  4/4 ")
+        assert text.contains("  aa_id  votes       z   score  mapping\n") && text.contains("  4/4 ")
         assert text.contains("n/a")
 
         // The JSON form says the same thing and reads back as what was written.
@@ -153,6 +155,10 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
         assert hit.rotation.len() == 9 && hit.translation.len() == 3
         // No z-score from one alignment, and the file the hit was indexed from.
         assert hit.zscore is .None && json.contains("null")
+        // The score and what it is made of: both structures hold the site's triplets, so
+        // they say nothing here, and the host has four residues.
+        assert json.contains("\"idf\":") && json.contains("\"score\":")
+        assert hit.target_residues == 4 && hit.idf == found.report.hits[0].idf && hit.score == found.report.hits[0].score
         assert hit.source == "/db/host.pdb"
         // The reported transform is the motion the host was built with (to file precision).
         let motion = fixed_motion()
@@ -209,6 +215,19 @@ test "query: coverage defaults to the whole motif for named residues and to 0.3 
         let over = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 12.0, coverage: .Some(1.5) }
         assert (try exec_query(over)) is .Err(_)
     }
+}
+
+test "query: hits are ordered by rmsd unless score is asked for, and by nothing else" {
+    assert sort_named("rmsd")? == .Rmsd
+    assert sort_named("score")? == .Score
+    let wrong = try sort_named("best")
+    assert wrong is .Err(e) && e.why.contains("rmsd or by score") && e.why.contains("best")
+    let empty = try sort_named("")
+    assert empty is .Err(_)
+    // The order asked for reaches the search.
+    assert search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None)).sort == .Rmsd
+    let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, sort: .Score }
+    assert search_options(args).sort == .Score
 }
 
 test "query: every way to ask wrongly is a one-line error, and nothing was found is not an error" {

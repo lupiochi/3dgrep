@@ -146,6 +146,17 @@ test "mcp: search_3d_motif finds the moved site and reports mapping and transfor
         assert none.get("structuredContent")?.get("hits")?.len() == 0
         let zero = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","max_rmsd":0.0}"#)?
         assert mcp_error_text(zero)?.contains("RMSD")
+
+        // Every hit carries its score; `sort` picks the order, and takes two words only.
+        assert mcp_number(hit, "target_residues")? == 4.0
+        assert mcp_number(hit, "score")? >= 0.0 && mcp_number(hit, "idf")? >= 0.0
+        let scored = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","sort":"score"}"#)?
+        assert scored.get_view("isError") is .None
+        assert scored.get("structuredContent")?.get("hits")?.len() == 1
+        let pocket = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"sort":"rmsd"}"#)?
+        assert pocket.get_view("isError") is .None
+        let unknown = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","sort":"best"}"#)?
+        assert mcp_error_text(unknown)?.contains("rmsd or by score")
     }
 }
 

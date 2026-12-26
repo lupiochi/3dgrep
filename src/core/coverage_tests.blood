@@ -127,7 +127,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     // The table says how much of the motif each hit covers; JSON carries the count.
     opts.coverage = 0.6
     let table = render_text(query, loose, 0)
-    assert table.contains("    rmsd  maxdev  match  aa_id  votes       z  mapping\n")
+    assert table.contains("    rmsd  maxdev  match  aa_id  votes       z   score  mapping\n")
     assert table.contains("    6/6    6/6") && table.contains("    5/6    5/6") && table.contains("    4/6    4/6")
     assert !table.contains("GLU6>A:TRP6")
     let decoded = std.json.decode<ReportJson>(render_json(query, loose, 0))?

@@ -382,3 +382,44 @@ Apple M4 Pro, release build.
   14 Å bounds, six of them failed in `blood test --seeds 0:200` after the window became 12 Å,
   while the plain `blood test` run (one seed each) passed. Run the seed sweep after any change
   to a default.
+
+## Milestone 8: the specificity score, Folddisco and Foldseek
+
+Numbers, command lines and the analysis are in `bench/FOLDDISCO_COMPARISON.md`; the corrected
+Tier 1 accounting is in `bench/RESULTS.md`. The last line of Milestone 7's benchmark notes is
+out of date: both tools are now installed under `bench/bin/` and were run for real.
+
+### Score and `--sort`
+
+- `MotifHit` carries `idf`, `target_residues` and `score` (all three in `--json` and in the
+  MCP result; the text table has a `score` column after `z`).
+- `specificity(N, df) = ln((N + 1) / (df + 1))`. `df` of a query triplet is the number of
+  distinct structures in which the probes met it (`trio_frequencies`, counted from the sorted
+  seeds; a triplet probed in several vertex orders is one triplet). The raw posting count was
+  not used: it can exceed `N`, and a structure with a hundred copies of a triangle is still
+  one structure.
+- `idf` of a hit: the sum of `specificity` over the in-window query triplets whose three
+  residues the hit matched (`mapping_specificity`). `hit_score = idf / (√L · (1 + rmsd))`,
+  `L` the residues the structure has in the index.
+- `--sort rmsd` (default; residues matched, then RMSD) or `--sort score`; `sort` on both MCP
+  search tools. The score never changes which alignments are reported. With every residue
+  matched all hits of a query have the same `idf`, so the score order is then RMSD and size.
+- The score did not earn the default: see the ablation in the comparison report.
+
+### Language and tools
+
+- `x.ln()` is `std.f64.ln`. A float-literal expression has no type to call it on:
+  `(12.0 / 11.0).ln()` is refused (`untyped_literal`); pass the numbers through a typed
+  function (`fn ln_ratio(a: f64, b: f64) -> f64 { (a / b).ln() }`).
+- A struct field may have a default (`pub idf: f64 = 0.0`), so adding fields does not touch
+  the literals that build the struct elsewhere.
+- Changing elements in place: `for draft in mut drafts { draft.score = … }`. Writing through
+  an index (`drafts[i].score = …`) compiles and lint flags it (`indexed_for_mut`).
+- A `Vec` moved into a struct literal is gone (`use_after_move`); `.clone()` it where it is
+  needed again.
+- `match try f(x) { .Ok(v) => v, .Err(e) => return … }` turns a `fails` call into a value at
+  the place where the error becomes an exit code.
+- `blood check` refuses the whole package when any symbolic link lies under the package
+  folder ("a load reads only a package's own regular files"). Foldseek leaves a `latest`
+  link in its scratch folder: the runner removes each `bench/tmp/foldseek_*` folder after
+  the query, and `blood check` must not run while a Foldseek query does.

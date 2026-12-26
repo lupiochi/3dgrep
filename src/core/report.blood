@@ -59,7 +59,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         out.push(pad_start("#", 4))
         out.push("  ")
         out.push(pad_end("structure", id_width))
-        out.push("    rmsd  maxdev  match  aa_id  votes       z  mapping\n")
+        out.push("    rmsd  maxdev  match  aa_id  votes       z   score  mapping\n")
         for i in 0..report.hits.len() {
             let h = report.hits[i]
             out.push(pad_start("${i + 1}", 4))
@@ -71,6 +71,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
             out.push(pad_start(aa_id_text(h, n), 7))
             out.push(pad_start("${h.votes}", 7))
             out.push(pad_start(if h.zscore is .Some(z) { fixed(z, 2) } else { "n/a" }, 8))
+            out.push(pad_start(fixed(h.score, 3), 8))
             out.push("  ")
             out.push(hit_mapping(h))
             out.push_byte('\n')
@@ -120,6 +121,12 @@ pub struct HitJson {
     pub votes: u64,
     /// `null` when fewer than 10 alignments were scored.
     pub zscore: Option<f64>,
+    /// Specificity of the matched triplets (summed inverse document frequency).
+    pub idf: f64,
+    /// Residues the hit's structure holds in the index.
+    pub target_residues: u64,
+    /// `idf / (sqrt(target_residues) · (1 + rmsd))`: higher is better.
+    pub score: f64,
     pub rotation: Vec<f64>,
     pub translation: Vec<f64>,
     pub pairs: Vec<PairJson>,
@@ -165,6 +172,9 @@ pub fn hit_json(hit: MotifHit) -> HitJson {
         seq_identity: hit.seq_identity,
         votes: hit.votes,
         zscore: hit.zscore,
+        idf: hit.idf,
+        target_residues: hit.target_residues,
+        score: hit.score,
         rotation: rotation_rows(hit.transform),
         translation: [hit.transform.shift.x, hit.transform.shift.y, hit.transform.shift.z],
         pairs,

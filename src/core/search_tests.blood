@@ -354,7 +354,7 @@ test "search: a z-score needs ten scored alignments, and then runs best hit firs
     }
     // The table has a number in the z column of every row, and the JSON a number too.
     let table = render_text(query, report, 0)
-    assert table.contains("  aa_id  votes       z  mapping\n") && !table.contains("ident")
+    assert table.contains("  aa_id  votes       z   score  mapping\n") && !table.contains("ident")
     assert !table.contains("n/a")
     let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
     assert json.hits.len() == 12 && json.hits[0].zscore is .Some(z) && z > 0.0

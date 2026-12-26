@@ -290,6 +290,14 @@ pub struct MotifHit {
     /// How many standard deviations this RMSD sits below the mean of all candidate alignments;
     /// none when too few alignments were scored for that to mean anything (`MIN_Z_SAMPLE`).
     pub zscore: Option<f64>,
+    /// How specific what was matched is: the sum of `specificity` over the query's triplets
+    /// whose three residues all found a partner. A triplet met in few structures counts for
+    /// much, one met in most of them for almost nothing.
+    pub idf: f64 = 0.0,
+    /// How many residues the hit's structure holds in the index.
+    pub target_residues: u64 = 0,
+    /// `idf` held against the structure's size and the fit: `hit_score`. Higher is better.
+    pub score: f64 = 0.0,
     /// Maps query coordinates onto the hit's frame.
     pub transform: Rigid,
     /// The query residues that found a partner, in query order: all of them unless the search

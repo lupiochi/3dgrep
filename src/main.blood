@@ -46,6 +46,8 @@ pub enum Cmd {
         coverage: Option<f64>,
         @cli.Command(help: "Report at most this many hits", default: "50")
         max_hits: u64,
+        @cli.Command(help: "Order hits by rmsd (residues matched, then RMSD) or by score (how specific the match is)", default: "rmsd")
+        sort: str,
         @cli.Command(help: "Print the result as one line of JSON")
         json: bool,
         @cli.Command(help: "Open the hits in the interactive 3D viewer")
@@ -117,6 +119,7 @@ pub struct QueryArgs {
     pub max_hits: u64 = 50,
     /// `.None` for the default of the motif's kind: `default_coverage`.
     pub coverage: Option<f64> = .None,
+    pub sort: SortBy = .Rmsd,
 }
 
 /// A finished query: the motif, what was found, and how long the search took.
@@ -138,6 +141,7 @@ pub fn search_options(args: QueryArgs) -> SearchOptions {
         .Some(share) => share,
         .None => default_coverage(args.ligand is .Some(_)),
     }
+    opts.sort = args.sort
     opts
 }
 
@@ -198,10 +202,14 @@ pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
                 .Err(e) => print_error(e.why),
             }
         },
-        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, json, tui } => {
+        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, sort, json, tui } => {
             if json && tui { return print_error("--json and --tui cannot be combined") }
+            let order = match try sort_named(sort) {
+                .Ok(by) => by,
+                .Err(e) => return print_error(e.why),
+            }
             let query_path = structure.clone()
-            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, coverage })
+            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, coverage, sort: order })
             match done {
                 .Err(e) => print_error(e.why),
                 .Ok(found) => {

@@ -26,6 +26,13 @@ pub fn default_coverage(pocket: bool) -> f64 {
     if pocket { POCKET_COVERAGE } else { 1.0 }
 }
 
+/// The hit order called `name`: `rmsd` (residues matched, then RMSD) or `score` (specificity).
+pub fn sort_named(name: str) -> SortBy fails { QueryError } {
+    if name == "rmsd" { return .Rmsd }
+    if name == "score" { return .Score }
+    fail QueryError { why: "hits can be sorted by rmsd or by score, not by \"$name\"" }
+}
+
 /// The motif `source` names in a structure that is already in memory.
 pub fn motif_of(structure: Structure, source: MotifSource) -> MotifQuery fails { QueryError } {
     let residues = match source {
