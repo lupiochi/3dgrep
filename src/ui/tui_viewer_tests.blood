@@ -22,7 +22,7 @@ priv fn viewer_hit(id: str, rmsd: f64, off: f64) -> MotifHit {
         max_dist_dev: rmsd * 1.5,
         seq_identity: 1.0,
         votes: 6,
-        zscore: 2.5,
+        zscore: .Some(2.5),
         transform: no_motion(),
         matches: [
             viewer_match(0, "A:HIS57", "E:HIS64", "HIS", Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.9, 1.2, 0.3), off),
@@ -30,6 +30,16 @@ priv fn viewer_hit(id: str, rmsd: f64, off: f64) -> MotifHit {
             viewer_match(2, "A:SER195", "E:SER221", "SER", Vec3.new(2.0, 7.0, -3.0), Vec3.new(2.5, 5.6, -2.6), off),
         ],
     }
+}
+
+/// A camera with heavy atoms and context switched on, as the viewer starts.
+priv fn camera_at(view: Mat3, zoom: f64, labels: bool) -> Camera {
+    Camera { view: view.clone(), zoom, labels, full: true, context: true }
+}
+
+/// `hit` drawn from what the hit itself carries: no heavy atoms, so CA–CB stubs.
+priv fn render_stubs(hit: MotifHit, view: Mat3, zoom: f64, labels: bool, cols: u64, rows: u64) -> Viewport {
+    render_hit(hit, .None, camera_at(view, zoom, labels), cols, rows)
 }
 
 priv fn viewer_state() -> ViewerState {
@@ -266,7 +276,7 @@ test "runs: a row splits where the ink or the dimming changes and keeps every ce
 
 test "render: a hit draws both motifs in Braille, with labels only when asked" {
     let hit = viewer_hit("1CSE", 0.842, 0.6)
-    let bare = render_hit(hit, initial_view(), 1.0, false, 40, 16)
+    let bare = render_stubs(hit, initial_view(), 1.0, false, 40, 16)
     assert bare.cols == 40 && bare.rows == 16 && bare.cells.len() == 640
     for c in bare.cells {
         assert c.glyph == ' ' || is_braille(c.glyph)
@@ -275,7 +285,7 @@ test "render: a hit draws both motifs in Braille, with labels only when asked" {
     assert cells_with_ink(bare, INK_QUERY) > 6
     assert cells_with_ink(bare, INK_HIT) > 6
 
-    let labelled = render_hit(hit, initial_view(), 1.0, true, 40, 16)
+    let labelled = render_stubs(hit, initial_view(), 1.0, true, 40, 16)
     let text: str = ""
     for row in 0..labelled.rows {
         for run in labelled.runs(row) { text.push(run.text) }
@@ -285,10 +295,10 @@ test "render: a hit draws both motifs in Braille, with labels only when asked" {
     assert text.contains("HIS64") || text.contains("ASP32") || text.contains("SER221")
 
     // Degenerate panes and empty hits render to nothing instead of trapping.
-    assert render_hit(hit, initial_view(), 1.0, true, 0, 0).cells.len() == 0
-    assert render_hit(hit, initial_view(), 1.0, true, 1, 1).cells.len() == 1
-    let empty = MotifHit { structure_id: "none", rmsd: 0.0, max_dist_dev: 0.0, seq_identity: 0.0, votes: 0, zscore: 0.0, transform: no_motion(), matches: [] }
-    assert cells_with_ink(render_hit(empty, initial_view(), 1.0, true, 10, 4), INK_NONE) == 40
+    assert render_stubs(hit, initial_view(), 1.0, true, 0, 0).cells.len() == 0
+    assert render_stubs(hit, initial_view(), 1.0, true, 1, 1).cells.len() == 1
+    let empty = MotifHit { structure_id: "none", rmsd: 0.0, max_dist_dev: 0.0, seq_identity: 0.0, votes: 0, zscore: .None, transform: no_motion(), matches: [] }
+    assert cells_with_ink(render_stubs(empty, initial_view(), 1.0, true, 10, 4), INK_NONE) == 40
 }
 
 test "render: any camera gives a full grid of spaces and Braille, and zoom 1 keeps the motif in frame" (seed: u64, mut t: std.Tape) {
@@ -297,21 +307,21 @@ test "render: any camera gives a full grid of spaces and Braille, and zoom 1 kee
     let cols = 1 + t.pick(60)
     let rows = 1 + t.pick(30)
     let zoom = ZOOM_MIN + gen_unit(mut t).abs() * (ZOOM_MAX - ZOOM_MIN)
-    let vp = render_hit(hit, view, zoom, false, cols, rows)
+    let vp = render_stubs(hit, view, zoom, false, cols, rows)
     assert vp.cells.len() == cols * rows
     for c in vp.cells {
         assert c.glyph == ' ' || is_braille(c.glyph)
     }
     // At zoom 1 every atom is inside the pane, so each residue's CA blob is on screen.
     if cols >= 8 && rows >= 4 {
-        let framed = render_hit(hit, view, 1.0, false, cols, rows)
+        let framed = render_stubs(hit, view, 1.0, false, cols, rows)
         assert cells_with_ink(framed, INK_QUERY) + cells_with_ink(framed, INK_HIT) >= 3
     }
 }
 
 test "render: a motif with depth shows all three bands, a flat one only the middle" {
     let hit = viewer_hit("1CSE", 0.842, 0.6)
-    let vp = render_hit(hit, initial_view(), 1.0, false, 60, 24)
+    let vp = render_stubs(hit, initial_view(), 1.0, false, 60, 24)
     assert cells_in_band(vp, DEPTH_FRONT) >= 3
     assert cells_in_band(vp, DEPTH_MID) >= 3
     assert cells_in_band(vp, DEPTH_BACK) >= 3
@@ -320,7 +330,7 @@ test "render: a motif with depth shows all three bands, a flat one only the midd
     assert front_inks.contains(INK_QUERY) && front_inks.contains(INK_HIT)
 
     // Seen from behind, what was in front is at the back: the bands swap ends.
-    let behind = render_hit(hit, rotation_about_y(3.141592653589793).mul(initial_view()), 1.0, false, 60, 24)
+    let behind = render_stubs(hit, rotation_about_y(3.141592653589793).mul(initial_view()), 1.0, false, 60, 24)
     assert cells_in_band(behind, DEPTH_FRONT) >= 3 && cells_in_band(behind, DEPTH_BACK) >= 3
 
     // Every atom in one plane facing the camera: nothing is nearer than anything else.
@@ -332,7 +342,7 @@ test "render: a motif with depth shows all three bands, a flat one only the midd
         ],
         ..hit
     }
-    let plane = render_hit(flat, Mat3.identity(), 1.0, false, 60, 24)
+    let plane = render_stubs(flat, Mat3.identity(), 1.0, false, 60, 24)
     assert cells_in_band(plane, DEPTH_MID) >= 9
     assert cells_in_band(plane, DEPTH_FRONT) == 0 && cells_in_band(plane, DEPTH_BACK) == 0
 }
@@ -401,7 +411,7 @@ test "labels: two residues that project onto the same cells keep both labels who
         ..viewer_hit("1CSE", 0.842, 0.0)
     }
     // Straight down the Z axis the first two residues are one point on the screen.
-    let vp = render_hit(hit, Mat3.identity(), 1.0, true, 60, 24)
+    let vp = render_stubs(hit, Mat3.identity(), 1.0, true, 60, 24)
     assert labels_are_whole(vp)
     assert vp.labels.len() == 6
 
@@ -436,7 +446,7 @@ test "labels: two residues that project onto the same cells keep both labels who
     assert shared.contains("HIS57") && !shared.contains("ASP102")
 
     // Labels off: no label, and no letters in the picture.
-    let bare = render_hit(hit, Mat3.identity(), 1.0, false, 60, 24)
+    let bare = render_stubs(hit, Mat3.identity(), 1.0, false, 60, 24)
     assert bare.labels.len() == 0
     for c in bare.cells { assert c.glyph == ' ' || is_braille(c.glyph) }
 }
@@ -457,7 +467,7 @@ test "labels: from any camera and in any pane no label overwrites another" (seed
     let cols = 1 + t.pick(70)
     let rows = 1 + t.pick(30)
     let zoom = ZOOM_MIN + gen_unit(mut t).abs() * (ZOOM_MAX - ZOOM_MIN)
-    let vp = render_hit(hit, gen_rotation(mut t), zoom, true, cols, rows)
+    let vp = render_stubs(hit, gen_rotation(mut t), zoom, true, cols, rows)
     assert vp.cells.len() == cols * rows
     assert labels_are_whole(vp)
     assert vp.labels.len() <= 2 * n
@@ -548,7 +558,7 @@ test "screen: the table lists the hits and the pane shows the open one in Braill
     assert app.contains("H57>H64 D102>D32 S195>S221")
     assert app.contains("A:HIS57")
     assert app.contains("E:SER221")
-    assert app.contains("q quit")
+    assert app.contains("q quit") && app.contains("b:atoms/stubs") && app.contains("c:context")
     let screen = app.text()
     let dots: u64 = 0
     let at: u64 = 0
@@ -594,7 +604,7 @@ test "screen: near ink is bold and bright, far ink dim and muted, in both colour
     // there in one piece, on the row it was given.
     let width: u64 = 110
     let left = table_width(width, hit_row_text(s, 0).len())
-    let picture = render_hit(s.hits[0], s.view, s.zoom, true, width - left - 4, 30 - 4 - 2)
+    let picture = render_stubs(s.hits[0], s.view, s.zoom, true, width - left - 4, 30 - 4 - 2)
     assert labels_are_whole(picture)
     assert picture.labels.len() == 6
     for label in picture.labels {

@@ -37,6 +37,7 @@ pub struct SearchMotifArgs {
     pub max_rmsd: Option<f64> = .None,
     pub tolerance: Option<f64> = .None,
     pub group: Option<bool> = .None,
+    pub coverage: Option<f64> = .None,
     pub max_hits: Option<u64> = .None,
 }
 
@@ -50,6 +51,7 @@ pub struct SearchPocketArgs {
     pub max_rmsd: Option<f64> = .None,
     pub tolerance: Option<f64> = .None,
     pub group: Option<bool> = .None,
+    pub coverage: Option<f64> = .None,
     pub max_hits: Option<u64> = .None,
 }
 
@@ -99,6 +101,7 @@ priv const SEARCH_MOTIF_SCHEMA: str = r#"{
     "max_rmsd": { "type": "number", "description": "Largest CA+CB RMSD of a reported hit in angstrom (default 1.5)" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25, which reaches convergently evolved sites; lower it for stricter matches)" },
     "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the motif's residues a hit must match (default 1: all of them). Below 1, hits list only the residues they matched, most matched first" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "residues"],
@@ -114,6 +117,7 @@ priv const SEARCH_POCKET_SCHEMA: str = r#"{
     "max_rmsd": { "type": "number", "description": "Largest CA+CB RMSD of a reported hit in angstrom (default 1.5)" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25)" },
     "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the pocket's residues a hit must match (default 0.3: related proteins share part of a pocket, not all of it; 1 asks for the whole pocket). Hits list only the residues they matched, most matched first" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "ligand"],
@@ -186,9 +190,10 @@ pub fn mcp_session() -> mcp.Session fails { mcp.Error } {
     mcp.Session.new(mcp.Session.Config.new(MCP_SERVER_NAME.clone(), VERSION.clone()), move catalog)?
 }
 
-priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Option<bool>, max_hits: Option<u64>) -> SearchOptions fails { QueryError } {
+priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Option<bool>, max_hits: Option<u64>, coverage: f64) -> SearchOptions fails { QueryError } {
     let opts = SearchOptions.new()
     opts.max_hits = MCP_DEFAULT_HITS
+    opts.coverage = coverage
     if max_rmsd is .Some(x) { opts.max_rmsd = x }
     if tolerance is .Some(x) { opts.tolerance = x }
     if group is .Some(on) && on { opts.mode = .Group }
@@ -239,13 +244,15 @@ priv fn tool_search(config: McpConfig, structure: str, source: MotifSource, opts
 
 /// `search_3d_motif`: hand-picked residues of a structure file against the index.
 pub fn tool_search_motif(config: McpConfig, args: SearchMotifArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
-    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits)?
+    let coverage = if args.coverage is .Some(share) { share } else { default_coverage(false) }
+    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits, coverage)?
     tool_search(config, args.structure, .Residues { selectors: args.residues.clone() }, opts)?
 }
 
 /// `search_ligand_pocket`: the residues around a ligand against the index.
 pub fn tool_search_pocket(config: McpConfig, args: SearchPocketArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
-    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits)?
+    let coverage = if args.coverage is .Some(share) { share } else { default_coverage(true) }
+    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits, coverage)?
     let radius = match args.radius {
         .Some(r) => r,
         .None => DEFAULT_POCKET_RADIUS,

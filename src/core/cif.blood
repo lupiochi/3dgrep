@@ -539,3 +539,91 @@ pub fn extract_pocket_around_ligand(structure: Structure, het_id: str, radius_an
     }
     out
 }
+
+// ── heavy atoms for drawing ──────────────────────────────────────────────────────────────────
+
+/// One heavy atom of a residue.
+pub struct HeavyAtom {
+    /// The atom's name as the file gives it: `CA`, `ND1`, `OG`.
+    pub name: str,
+    pub pos: Vec3,
+}
+
+/// The heavy atoms of one residue, as a viewer draws them. The index keeps only CA and CB of a
+/// residue; this is the rest, read from the structure file when a hit is looked at.
+pub struct HeavyResidue {
+    /// `A:HIS57`, the same text `ResidueFrame.label` gives.
+    pub label: str,
+    pub chain: str,
+    pub aa: u8,
+    /// Where the residue sits in its structure's residue list. Two residues of one chain whose
+    /// places differ by one are neighbours in sequence.
+    pub place: u64,
+    /// True for a residue that was asked for, false for one of the residues either side of it.
+    pub motif: bool,
+    pub atoms: Vec<HeavyAtom>,
+}
+
+/// How many residues either side of a motif residue are kept as its context.
+pub const FLANK_RESIDUES: u64 = 3
+
+/// True for the atom names a residue is drawn from: the backbone `N CA C O` and every
+/// side-chain heavy atom of the 20 standard amino acids. Hydrogens, the terminal `OXT` and
+/// anything a standard residue does not have are left out.
+pub fn is_drawn_atom(name: str) -> bool {
+    let names: [str; 36] = [
+        "N", "CA", "C", "O", "CB", "CG", "CG1", "CG2", "OG", "OG1", "SG", "CD", "CD1", "CD2",
+        "ND1", "ND2", "OD1", "OD2", "CE", "CE1", "CE2", "CE3", "NE", "NE1", "NE2", "OE1", "OE2",
+        "CZ", "CZ2", "CZ3", "NZ", "NH1", "NH2", "OH", "SD", "CH2",
+    ]
+    for known in names {
+        if name == known { return true }
+    }
+    false
+}
+
+/// The heavy atoms of the residues labelled `labels` (`A:HIS57`) and of the `flank` residues
+/// either side of each on the same chain, in structure order. Pure.
+///
+/// A label the structure does not have is skipped. Only the atoms `is_drawn_atom` names are
+/// kept, each once per residue. Flanking residues are the neighbours in the structure's residue
+/// list; whether two of them are really bonded is for the caller to decide from the distance
+/// between them.
+pub fn heavy_atoms_around(structure: Structure, labels: [str], flank: u64) -> Vec<HeavyResidue> {
+    let n = structure.residues.len()
+    let names: Vec<str> = [r.label() for r in structure.residues]
+    // 0 for a residue that is not wanted, 1 for a flanking one, 2 for one that was asked for.
+    let want: Vec<u8> = [0 for _ in 0..n]
+    for label in labels {
+        let found: Option<u64> = for i in 0..n {
+            if names[i] == label { break .Some(i) }
+        } else { .None }
+        let .Some(i) = found else { continue }
+        want[i] = 2
+        let from = if i > flank { i - flank } else { 0 }
+        let until = if i + flank + 1 < n { i + flank + 1 } else { n }
+        for j in from..until {
+            if want[j] == 0 && structure.residues[j].chain == structure.residues[i].chain { want[j] = 1 }
+        }
+    }
+    let out: Vec<HeavyResidue> = []
+    for i in 0..n {
+        if want[i] == 0 { continue }
+        let r = structure.residues[i]
+        out.push(HeavyResidue { label: names[i].clone(), chain: r.chain.clone(), aa: r.aa, place: i, motif: want[i] == 2, atoms: [] })
+    }
+    if out.len() == 0 { return out }
+    for atom in structure.atoms {
+        if !is_drawn_atom(atom.name) { continue }
+        for k in 0..out.len() {
+            let r = structure.residues[out[k].place]
+            if atom.res_seq != r.res_seq || atom.ins_code != r.ins_code || atom.chain != r.chain || atom.res_name != r.res_name { continue }
+            let known = for a in out[k].atoms {
+                if a.name == atom.name { break true }
+            } else { false }
+            if !known { out[k].atoms.push(HeavyAtom { name: atom.name.clone(), pos: atom.pos }) }
+            break
+        }
+    }
+    out
+}

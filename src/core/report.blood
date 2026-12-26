@@ -51,6 +51,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
     if report.hits.len() == 0 {
         out.push("no hits\n")
     } else {
+        let n = query.residues.len()
         let id_width: u64 = 9
         for h in report.hits {
             if h.structure_id.len() > id_width { id_width = h.structure_id.len() }
@@ -58,7 +59,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         out.push(pad_start("#", 4))
         out.push("  ")
         out.push(pad_end("structure", id_width))
-        out.push("    rmsd  maxdev  ident  votes       z  mapping\n")
+        out.push("    rmsd  maxdev  match  aa_id  votes       z  mapping\n")
         for i in 0..report.hits.len() {
             let h = report.hits[i]
             out.push(pad_start("${i + 1}", 4))
@@ -66,9 +67,10 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
             out.push(pad_end(h.structure_id, id_width))
             out.push(pad_start(fixed(h.rmsd, 3), 8))
             out.push(pad_start(fixed(h.max_dist_dev, 3), 8))
-            out.push(pad_start(fixed(h.seq_identity, 2), 7))
+            out.push(pad_start("${h.matches.len()}/$n", 7))
+            out.push(pad_start(aa_id_text(h, n), 7))
             out.push(pad_start("${h.votes}", 7))
-            out.push(pad_start(fixed(h.zscore, 2), 8))
+            out.push(pad_start(if h.zscore is .Some(z) { fixed(z, 2) } else { "n/a" }, 8))
             out.push("  ")
             out.push(hit_mapping(h))
             out.push_byte('\n')
@@ -80,6 +82,16 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         out.push("warning: the seed limit was reached, so some hits may be missing\n")
     }
     out
+}
+
+/// How many of the motif's `motif_size` residues a hit matched with the same amino acid, out of
+/// how many: `3/3`. It speaks of the motif's residues only, not of the chains they sit in.
+pub fn aa_id_text(hit: MotifHit, motif_size: u64) -> str {
+    let same: u64 = 0
+    for m in hit.matches {
+        if m.query_aa == m.hit_aa { same += 1 }
+    }
+    "$same/$motif_size"
 }
 
 /// One matched residue pair of a hit, as JSON.
@@ -97,11 +109,17 @@ pub struct PairJson {
 @derive(std.Json)
 pub struct HitJson {
     pub structure: str,
+    /// The file the structure was indexed from; empty when the index does not know.
+    pub source: str,
     pub rmsd: f64,
     pub max_dist_dev: f64,
+    /// How many of the query's residues the hit matched: the length of `pairs`.
+    pub matched: u64,
+    /// Share of the query's residues matched with the same amino acid.
     pub seq_identity: f64,
     pub votes: u64,
-    pub zscore: f64,
+    /// `null` when fewer than 10 alignments were scored.
+    pub zscore: Option<f64>,
     pub rotation: Vec<f64>,
     pub translation: Vec<f64>,
     pub pairs: Vec<PairJson>,
@@ -140,8 +158,10 @@ pub fn hit_json(hit: MotifHit) -> HitJson {
     }
     HitJson {
         structure: hit.structure_id.clone(),
+        source: hit.source.clone(),
         rmsd: hit.rmsd,
         max_dist_dev: hit.max_dist_dev,
+        matched: hit.matches.len(),
         seq_identity: hit.seq_identity,
         votes: hit.votes,
         zscore: hit.zscore,

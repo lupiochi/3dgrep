@@ -1,0 +1,6774 @@
+{
+ "about": "3dgrep benchmark corpus; written by bench/fetch_benchmark.py",
+ "source": "RCSB PDB (search.rcsb.org, data.rcsb.org, files.rcsb.org)",
+ "released_by": "2023-12-31",
+ "sets": [
+  {
+   "name": "serine_pa",
+   "title": "PA clan serine proteases (trypsin/chymotrypsin/elastase fold)",
+   "role": "positive",
+   "structures": 13
+  },
+  {
+   "name": "serine_sb",
+   "title": "SB clan serine proteases (subtilisin/thermitase/proteinase K fold)",
+   "role": "positive",
+   "structures": 12
+  },
+  {
+   "name": "hydrolase_sc",
+   "title": "SC clan alpha/beta-hydrolases (lipases, esterases, cutinases)",
+   "role": "control",
+   "structures": 8
+  },
+  {
+   "name": "zinc_finger",
+   "title": "Cys2His2 zinc fingers",
+   "role": "positive",
+   "structures": 25
+  },
+  {
+   "name": "kinase",
+   "title": "Protein kinase domains",
+   "role": "positive",
+   "structures": 20
+  },
+  {
+   "name": "decoy",
+   "title": "Background: one structure per CATH homologous superfamily, none of them a serine protease, alpha/beta-hydrolase, zinc finger or protein kinase",
+   "role": "decoy",
+   "structures": 178
+  }
+ ],
+ "decoy_rule": {
+  "method": "X-RAY DIFFRACTION",
+  "max_resolution": 2.2,
+  "residues": [
+   100,
+   600
+  ],
+  "one_protein_entity": true,
+  "sequence_identity_clusters": 30,
+  "one_per_cath_superfamily": true,
+  "excluded_cath": [
+   "2.40.10.10",
+   "3.40.50.200",
+   "3.40.50.1820",
+   "3.30.160.60",
+   "1.10.510.10",
+   "3.30.200.20"
+  ],
+  "excluded_pfam": [
+   "PF00089",
+   "PF00082",
+   "PF00096",
+   "PF00069",
+   "PF07714",
+   "PF00561",
+   "PF01083",
+   "PF01764",
+   "PF00151",
+   "PF00135",
+   "PF07859",
+   "PF12697",
+   "PF13365",
+   "PF00326"
+  ],
+  "excluded_ec": [
+   "3.4",
+   "3.1.1",
+   "2.7.10",
+   "2.7.11",
+   "2.7.12",
+   "2.7.1.37",
+   "2.7.1.112"
+  ],
+  "excluded_words": "KINASE|ZINC[ -]?FINGER|SERINE[ -]PROTE|PROTEASE|PROTEINASE|PEPTIDASE|SUBTILISIN|TRYPSIN|ELASTASE|THROMBIN|LIPASE|ESTERASE|CUTINASE"
+ },
+ "queries": [
+  {
+   "name": "serine_triad",
+   "structure": "1SGT",
+   "residues": "A:57,A:102,A:195",
+   "expect": [
+    "HIS",
+    "ASP",
+    "SER"
+   ],
+   "positives": [
+    "serine_pa",
+    "serine_sb"
+   ],
+   "control": [
+    "hydrolase_sc"
+   ]
+  },
+  {
+   "name": "zinc_finger_4",
+   "structure": "1G2F",
+   "residues": "F:207,F:212,F:225,F:229",
+   "expect": [
+    "CYS",
+    "CYS",
+    "HIS",
+    "HIS"
+   ],
+   "positives": [
+    "zinc_finger"
+   ],
+   "control": []
+  },
+  {
+   "name": "zinc_finger_3",
+   "structure": "1G2F",
+   "residues": "F:207,F:225,F:229",
+   "expect": [
+    "CYS",
+    "HIS",
+    "HIS"
+   ],
+   "positives": [
+    "zinc_finger"
+   ],
+   "control": []
+  },
+  {
+   "name": "kinase_imatinib",
+   "structure": "1IEP",
+   "ligand": "STI",
+   "positives": [
+    "kinase"
+   ],
+   "control": []
+  },
+  {
+   "name": "kinase_atp",
+   "structure": "1ATP",
+   "ligand": "ATP",
+   "positives": [
+    "kinase"
+   ],
+   "control": []
+  }
+ ],
+ "total_structures": 256,
+ "structures": [
+  {
+   "id": "1ARB",
+   "title": "THE PRIMARY STRUCTURE AND STRUCTURAL CHARACTERISTICS OF ACHROMOBACTER LYTICUS PROTEASE I, A LYSINE-SPECIFIC SERINE PROTEASE",
+   "keywords": "HYDROLASE(SERINE PROTEASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.2,
+   "residues": 268,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1993-10-31",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF30586"
+   ],
+   "ec": [
+    "3.4.21.50"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1ARB.cif",
+   "sha256": "68982c8f5542514d24079a7ac5c86de4c923b5c34796682a8a373b6d1e73e5d3",
+   "bytes": 257621,
+   "modelled_residues": 263
+  },
+  {
+   "id": "1HCG",
+   "title": "STRUCTURE OF HUMAN DES(1-45) FACTOR XA AT 2.2 ANGSTROMS RESOLUTION",
+   "keywords": "COAGULATION FACTOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 292,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1995-05-08",
+   "cath": [
+    "2.10.25.10",
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089",
+    "PF14670"
+   ],
+   "ec": [],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1HCG.cif",
+   "sha256": "8a8f41f88e5c501251aab2ee1d97e60bf4d234767b08f0ce663d527741638d69",
+   "bytes": 300140,
+   "modelled_residues": 287
+  },
+  {
+   "id": "1HNE",
+   "title": "Structure of human neutrophil elastase in complex with a peptide chloromethyl ketone inhibitor at 1.84-angstroms resolution",
+   "keywords": "HYDROLASE/HYDROLASE INHIBITOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.84,
+   "residues": 224,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1989-10-15",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.37"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1HNE.cif",
+   "sha256": "27f8cc860b83f148c70939f889b58fe4fe42df18d26d5078c7adf5a61528afe9",
+   "bytes": 247273,
+   "modelled_residues": 221
+  },
+  {
+   "id": "1PPB",
+   "title": "THE REFINED 1.9 ANGSTROMS CRYSTAL STRUCTURE OF HUMAN ALPHA-THROMBIN: INTERACTION WITH D-PHE-PRO-ARG CHLOROMETHYLKETONE AND SIGNIFICANCE OF THE TYR-PRO-PRO-TRP INSERTION SEGMENT",
+   "keywords": "HYDROLASE/hydrolase inhibitor",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.92,
+   "residues": 295,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1994-01-31",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089",
+    "PF09396"
+   ],
+   "ec": [
+    "3.4.21.5"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1PPB.cif",
+   "sha256": "9a47616ba43963517a0371cc52a03fcc26945b7350768a84a510dad488f1b1b0",
+   "bytes": 349749,
+   "modelled_residues": 295
+  },
+  {
+   "id": "1SGT",
+   "title": "REFINED CRYSTAL STRUCTURE OF STREPTOMYCES GRISEUS TRYPSIN AT 1.7 ANGSTROMS RESOLUTION",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 223,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1988-07-16",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.4"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_pa/1SGT.cif",
+   "sha256": "8d796224a440b24031758444b94baf0498373673b3ccf7d42aa099ba699e669e",
+   "bytes": 238231,
+   "modelled_residues": 223
+  },
+  {
+   "id": "1TON",
+   "title": "RAT SUBMAXILLARY GLAND SERINE PROTEASE, TONIN. STRUCTURE SOLUTION AND REFINEMENT AT 1.8 ANGSTROMS RESOLUTION",
+   "keywords": "HYDROLASE(SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 235,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1988-01-16",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1TON.cif",
+   "sha256": "ac8e747238603a572e2385483e9602d6bb04d384f1b54d5258fbc3643c700507",
+   "bytes": 242124,
+   "modelled_residues": 227
+  },
+  {
+   "id": "1TRN",
+   "title": "CRYSTAL STRUCTURE OF HUMAN TRYPSIN 1: UNEXPECTED PHOSPHORYLATION OF TYROSINE 151",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 448,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1995-06-03",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.4"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/1TRN.cif",
+   "sha256": "8579e65095273f3903eee05c39b40a3bb94e961f70d2850531c89c16eb97d0c4",
+   "bytes": 419465,
+   "modelled_residues": 446
+  },
+  {
+   "id": "2ALP",
+   "title": "REFINED STRUCTURE OF ALPHA-LYTIC PROTEASE AT 1.7 ANGSTROMS RESOLUTION. ANALYSIS OF HYDROGEN BONDING AND SOLVENT STRUCTURE",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 198,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1985-07-17",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.12"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/2ALP.cif",
+   "sha256": "2c6c0b35c8695f4958f06229daffcd567bd93cb7c2e49cb43817a4d2c1b77ba2",
+   "bytes": 202791,
+   "modelled_residues": 198
+  },
+  {
+   "id": "2PTN",
+   "title": "ON THE DISORDERED ACTIVATION DOMAIN IN TRYPSINOGEN. CHEMICAL LABELLING AND LOW-TEMPERATURE CRYSTALLOGRAPHY",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.55,
+   "residues": 223,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1982-03-04",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.4"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_pa/2PTN.cif",
+   "sha256": "d673033910f21e5365a003b36068d83369f86c5d5d1fc8448e30c50e4e2a2f40",
+   "bytes": 227738,
+   "modelled_residues": 223
+  },
+  {
+   "id": "3EST",
+   "title": "STRUCTURE OF NATIVE PORCINE PANCREATIC ELASTASE AT 1.65 ANGSTROMS RESOLUTION",
+   "keywords": "HYDROLASE(SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 240,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1988-01-16",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.36"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_pa/3EST.cif",
+   "sha256": "24125292af7072189e3d56cfaf0ed3e4c62c9de8b8ff13f15474539d05be7d72",
+   "bytes": 255374,
+   "modelled_residues": 240
+  },
+  {
+   "id": "3RP2",
+   "title": "THE STRUCTURE OF RAT MAST CELL PROTEASE II AT 1.9-ANGSTROMS RESOLUTION",
+   "keywords": "SERINE PROTEINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 448,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1984-10-29",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/3RP2.cif",
+   "sha256": "11da2cad0234462015d31a01fa951388c088d7f7f91e01104d564503e103fc89",
+   "bytes": 407393,
+   "modelled_residues": 448
+  },
+  {
+   "id": "3SGB",
+   "title": "STRUCTURE OF THE COMPLEX OF STREPTOMYCES GRISEUS PROTEASE B AND THE THIRD DOMAIN OF THE TURKEY OVOMUCOID INHIBITOR AT 1.8 ANGSTROMS RESOLUTION",
+   "keywords": "COMPLEX(SERINE PROTEINASE-INHIBITOR)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 241,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1983-07-12",
+   "cath": [
+    "2.40.10.10",
+    "3.30.60.30"
+   ],
+   "pfam": [
+    "PF00050",
+    "PF00089"
+   ],
+   "ec": [],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_pa/3SGB.cif",
+   "sha256": "61579665a2ba5eb732218bf33fd5176260b05132ccd75a762ca02f3bd60c25ae",
+   "bytes": 235421,
+   "modelled_residues": 235
+  },
+  {
+   "id": "4CHA",
+   "title": "STRUCTURE OF ALPHA-*CHYMOTRYPSIN REFINED AT 1.68 ANGSTROMS RESOLUTION",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.68,
+   "residues": 482,
+   "protein_entities": 3,
+   "polymer_types": "Protein (only)",
+   "released": "1985-04-01",
+   "cath": [
+    "2.40.10.10"
+   ],
+   "pfam": [
+    "PF00089"
+   ],
+   "ec": [
+    "3.4.21.1"
+   ],
+   "set": "serine_pa",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_pa/4CHA.cif",
+   "sha256": "a30122fc95cd7eda323a7c8358b97be9182a8a733f7e348000a75c216a24ee7c",
+   "bytes": 396292,
+   "modelled_residues": 477
+  },
+  {
+   "id": "1BH6",
+   "title": "SUBTILISIN DY IN COMPLEX WITH THE SYNTHETIC INHIBITOR N-BENZYLOXYCARBONYL-ALA-PRO-PHE-CHLOROMETHYL KETONE",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 274,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1998-11-04",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1BH6.cif",
+   "sha256": "be9270fb5be96a50f198afd4b8b8c31a359c5c7e51a9573bcf7b382559340a3b",
+   "bytes": 286652,
+   "modelled_residues": 274
+  },
+  {
+   "id": "1CSE",
+   "title": "THE HIGH-RESOLUTION X-RAY CRYSTAL STRUCTURE OF THE COMPLEX FORMED BETWEEN SUBTILISIN CARLSBERG AND EGLIN C, AN ELASTASE INHIBITOR FROM THE LEECH HIRUDO MEDICINALIS. STRUCTURAL ANALYSIS, SUBTILISIN STRUCTURE AND INTERFACE GEOMETRY",
+   "keywords": "COMPLEX(SERINE PROTEINASE-INHIBITOR)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.2,
+   "residues": 344,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1988-07-16",
+   "cath": [
+    "3.30.10.10",
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_sb/1CSE.cif",
+   "sha256": "b5d7e7db068b277ddc72eb753e4a7b0ec424b2194a2814c169e832345e601ade",
+   "bytes": 349867,
+   "modelled_residues": 337
+  },
+  {
+   "id": "1GCI",
+   "title": "THE 0.78 ANGSTROMS STRUCTURE OF A SERINE PROTEASE-BACILLUS LENTUS SUBTILISIN",
+   "keywords": "SERINE PROTEASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.78,
+   "residues": 269,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1998-10-21",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_sb/1GCI.cif",
+   "sha256": "c69c4b51df71b65f7ad4a49458af228a0261893c00ab6bab0200570a7d20c5b5",
+   "bytes": 851322,
+   "modelled_residues": 269
+  },
+  {
+   "id": "1IC6",
+   "title": "STRUCTURE OF A SERINE PROTEASE PROTEINASE K FROM TRITIRACHIUM ALBUM LIMBER AT 0.98 A RESOLUTION",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.98,
+   "residues": 279,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-04-11",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.64"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1IC6.cif",
+   "sha256": "3bfd75aafdd381cf4e7fca3dc64fe5ad14429b02362badaa4f12a6af8dad4f9d",
+   "bytes": 504540,
+   "modelled_residues": 279
+  },
+  {
+   "id": "1MEE",
+   "title": "THE COMPLEX BETWEEN THE SUBTILISIN FROM A MESOPHILIC BACTERIUM AND THE LEECH INHIBITOR EGLIN-C",
+   "keywords": "COMPLEX(SERINE PROTEINASE-INHIBITOR)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 339,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1992-10-15",
+   "cath": [
+    "3.30.10.10",
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082",
+    "PF00280"
+   ],
+   "ec": [
+    "3.4.21.14"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1MEE.cif",
+   "sha256": "6c48b22bf430ca96c8572a87bb764fbcd23095aa3d39b99759fd16124ab94763",
+   "bytes": 337165,
+   "modelled_residues": 339
+  },
+  {
+   "id": "1SBT",
+   "title": "ATOMIC COORDINATES FOR SUBTILISIN BPN (OR NOVO)",
+   "keywords": "HYDROLASE (SERINE PROTEINASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.5,
+   "residues": 275,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1977-01-06",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.14"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_sb/1SBT.cif",
+   "sha256": "3244c9fdb29e57d8f7500cfaaef12cc91253e3fbc3e8460995617cab648deab2",
+   "bytes": 271645,
+   "modelled_residues": 275
+  },
+  {
+   "id": "1SCA",
+   "title": "ENZYME CRYSTAL STRUCTURE IN A NEAT ORGANIC SOLVENT",
+   "keywords": "SERINE PROTEASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 274,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1994-01-31",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1SCA.cif",
+   "sha256": "da5573d06d5345e11ec0b9d440226764f69437484615332cebf3ca64ff486b8c",
+   "bytes": 262334,
+   "modelled_residues": 274
+  },
+  {
+   "id": "1ST3",
+   "title": "THE CRYSTAL STRUCTURE OF THE BACILLUS LENTUS ALKALINE PROTEASE, SUBTILISIN BL, AT 1.4 ANGSTROMS RESOLUTION",
+   "keywords": "SERINE PROTEASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 269,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1994-01-31",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1ST3.cif",
+   "sha256": "485f7d389c05fe6723b2aa302c93034a05621383c567b893b44e1801d4e7350d",
+   "bytes": 257432,
+   "modelled_residues": 269
+  },
+  {
+   "id": "1SVN",
+   "title": "SAVINASE",
+   "keywords": "SERINE PROTEASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 269,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1996-10-14",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.62"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/1SVN.cif",
+   "sha256": "df5f3077929c2d36d3579892b5cef62718afc1c3ac3aec001d77d8018e05ebc2",
+   "bytes": 264346,
+   "modelled_residues": 269
+  },
+  {
+   "id": "1THM",
+   "title": "CRYSTAL STRUCTURE OF THERMITASE AT 1.4 ANGSTROMS RESOLUTION",
+   "keywords": "HYDROLASE(SERINE PROTEASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.37,
+   "residues": 279,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1994-01-31",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.66"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_sb/1THM.cif",
+   "sha256": "033a0f1eba59d4fa7bc85e7b2861179a2b30a4310642b1a085bce0d629a21700",
+   "bytes": 283941,
+   "modelled_residues": 279
+  },
+  {
+   "id": "2PRK",
+   "title": "SYNCHROTRON X-RAY DATA COLLECTION AND RESTRAINED LEAST-SQUARES REFINEMENT OF THE CRYSTAL STRUCTURE OF PROTEINASE K AT 1.5 ANGSTROMS RESOLUTION",
+   "keywords": "SERINE PROTEINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 279,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1988-04-16",
+   "cath": [
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.14"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/serine_sb/2PRK.cif",
+   "sha256": "33820d7ceb694898522177120c3f9c4d6134ecde531d1b418cb471fbf25e99f3",
+   "bytes": 283646,
+   "modelled_residues": 279
+  },
+  {
+   "id": "2TEC",
+   "title": "MOLECULAR DYNAMICS REFINEMENT OF A THERMITASE-EGLIN-C COMPLEX AT 1.98 ANGSTROMS RESOLUTION AND COMPARISON OF TWO CRYSTAL FORMS THAT DIFFER IN CALCIUM CONTENT",
+   "keywords": "COMPLEX(SERINE PROTEINASE-INHIBITOR)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.98,
+   "residues": 349,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1992-01-15",
+   "cath": [
+    "3.30.10.10",
+    "3.40.50.200"
+   ],
+   "pfam": [
+    "PF00082"
+   ],
+   "ec": [
+    "3.4.21.66"
+   ],
+   "set": "serine_sb",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/serine_sb/2TEC.cif",
+   "sha256": "db06044b613ce1b5a651531e5d50b50474915c326671652d7f0588437f250cd0",
+   "bytes": 332459,
+   "modelled_residues": 342
+  },
+  {
+   "id": "1CEX",
+   "title": "STRUCTURE OF CUTINASE",
+   "keywords": "SERINE ESTERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.0,
+   "residues": 214,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1997-08-20",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF01083"
+   ],
+   "ec": [
+    "3.1.1"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1CEX.cif",
+   "sha256": "09e73e24a2fa01fae6598bd673d049146f5fc8d5156dda14ed03cb040eccffec",
+   "bytes": 361086,
+   "modelled_residues": 197
+  },
+  {
+   "id": "1CRL",
+   "title": "INSIGHTS INTO INTERFACIAL ACTIVATION FROM AN 'OPEN' STRUCTURE OF CANDIDA RUGOSA LIPASE",
+   "keywords": "HYDROLASE(CARBOXYLIC ESTERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.06,
+   "residues": 534,
+   "protein_entities": 1,
+   "polymer_types": "Protein/Oligosaccharide",
+   "released": "1994-01-31",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF00135"
+   ],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1CRL.cif",
+   "sha256": "34a59a11bdae1b6824cedb91a8e1d3903593847c40f1077dc20e76cf7ba8681f",
+   "bytes": 485028,
+   "modelled_residues": 534
+  },
+  {
+   "id": "1EA5",
+   "title": "NATIVE ACETYLCHOLINESTERASE (E.C. 3.1.1.7) FROM TORPEDO CALIFORNICA at 1.8A resolution",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 537,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2000-11-08",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF00135"
+   ],
+   "ec": [
+    "3.1.1.7"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1EA5.cif",
+   "sha256": "7ec11de02d4239db83c8c99518f2f4d91ae3e8b502b7bf81e64f40ba3ed302ac",
+   "bytes": 581615,
+   "modelled_residues": 532
+  },
+  {
+   "id": "1EX9",
+   "title": "CRYSTAL STRUCTURE OF THE PSEUDOMONAS AERUGINOSA LIPASE COMPLEXED WITH RC-(RP,SP)-1,2-DIOCTYLCARBAMOYL-GLYCERO-3-O-OCTYLPHOSPHONATE",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.54,
+   "residues": 285,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2000-10-18",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF00561"
+   ],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1EX9.cif",
+   "sha256": "9de9aea33877485173708171a40801b233da08ece83e756099826e762e8dc85d",
+   "bytes": 287345,
+   "modelled_residues": 285
+  },
+  {
+   "id": "1LPB",
+   "title": "THE 2.46 ANGSTROMS RESOLUTION STRUCTURE OF THE PANCREATIC LIPASE COLIPASE COMPLEX INHIBITED BY A C11 ALKYL PHOSPHONATE",
+   "keywords": "HYDROLASE(CARBOXYLIC ESTERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.46,
+   "residues": 544,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1994-11-01",
+   "cath": [
+    "2.10.80.10",
+    "2.60.60.20",
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF00151",
+    "PF01477",
+    "PF02740"
+   ],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1LPB.cif",
+   "sha256": "fc3afea0e99a703a12594a635bc04fd911d9f24c18d80040b1fc5c0f221d5e42",
+   "bytes": 675830,
+   "modelled_residues": 534
+  },
+  {
+   "id": "1TCA",
+   "title": "THE SEQUENCE, CRYSTAL STRUCTURE DETERMINATION AND REFINEMENT OF TWO CRYSTAL FORMS OF LIPASE B FROM CANDIDA ANTARCTICA",
+   "keywords": "HYDROLASE(CARBOXYLIC ESTERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.55,
+   "residues": 317,
+   "protein_entities": 1,
+   "polymer_types": "Protein/Oligosaccharide",
+   "released": "1994-05-31",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1TCA.cif",
+   "sha256": "88fafb4883ea52441b577751848b49bbee4ad0a5643047900b0ab1fe7416fc89",
+   "bytes": 315964,
+   "modelled_residues": 317
+  },
+  {
+   "id": "1THG",
+   "title": "1.8 ANGSTROMS REFINED STRUCTURE OF THE LIPASE FROM GEOTRICHUM CANDIDUM",
+   "keywords": "HYDROLASE(CARBOXYLIC ESTERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 544,
+   "protein_entities": 1,
+   "polymer_types": "Protein/Oligosaccharide",
+   "released": "1993-10-31",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF00135"
+   ],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/1THG.cif",
+   "sha256": "2ab67d6f146bbf5cf5219318b6bf389de1d33f38daa6d1ba50779ef503be20d7",
+   "bytes": 522971,
+   "modelled_residues": 543
+  },
+  {
+   "id": "3TGL",
+   "title": "STRUCTURE AND MOLECULAR MODEL REFINEMENT OF RHIZOMUCOR MIEHEI TRIACYLGLYCERIDE LIPASE: A CASE STUDY OF THE USE OF SIMULATED ANNEALING IN PARTIAL MODEL REFINEMENT",
+   "keywords": "HYDROLASE(CARBOXYLIC ESTERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 269,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1993-07-15",
+   "cath": [
+    "3.40.50.1820"
+   ],
+   "pfam": [
+    "PF01764"
+   ],
+   "ec": [
+    "3.1.1.3"
+   ],
+   "set": "hydrolase_sc",
+   "role": "control",
+   "chosen_by": "curated",
+   "path": "data/structures/hydrolase_sc/3TGL.cif",
+   "sha256": "334cc39bd5f82e3f4c898a122ce6d673d0fc8d600246039c270581d17f6302e9",
+   "bytes": 291438,
+   "modelled_residues": 265
+  },
+  {
+   "id": "1A1F",
+   "title": "DSNR (ZIF268 VARIANT) ZINC FINGER-DNA COMPLEX (GACC SITE)",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 112,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1998-06-10",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1A1F.cif",
+   "sha256": "d70f98db3998173b79bdbcbb550f292fdcd6d131e46e9c4d7900d484eb858ffe",
+   "bytes": 172256,
+   "modelled_residues": 84
+  },
+  {
+   "id": "1AAY",
+   "title": "ZIF268 ZINC FINGER-DNA COMPLEX",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 112,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1997-04-21",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/zinc_finger/1AAY.cif",
+   "sha256": "41b8a72426810c08997e89928f8fb8dc897120dabff4011760bc0864aa8afe28",
+   "bytes": 182954,
+   "modelled_residues": 85
+  },
+  {
+   "id": "1F2I",
+   "title": "COCRYSTAL STRUCTURE OF SELECTED ZINC FINGER DIMER BOUND TO DNA",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.35,
+   "residues": 522,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2001-09-14",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1F2I.cif",
+   "sha256": "40b75c7bdf80c14f3b341a36a863f8eb18c18db9522b129b7c6b0c593c6929ae",
+   "bytes": 653998,
+   "modelled_residues": 393
+  },
+  {
+   "id": "1G2D",
+   "title": "STRUCTURE OF A CYS2HIS2 ZINC FINGER/TATA BOX COMPLEX (CLONE #2)",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 244,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2001-09-07",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1G2D.cif",
+   "sha256": "5102c67f6e02bfa79a757417047f9a06ff72b02698fadc26f8b1d04e380f16f3",
+   "bytes": 389135,
+   "modelled_residues": 177
+  },
+  {
+   "id": "1G2F",
+   "title": "STRUCTURE OF A CYS2HIS2 ZINC FINGER/TATA BOX COMPLEX (TATAZF;CLONE #6)",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 244,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2001-09-07",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/zinc_finger/1G2F.cif",
+   "sha256": "a22ef2dc17029881b743e3bea4cc4a2843bd9a949de93ff1a39452adbef7cfda",
+   "bytes": 389202,
+   "modelled_residues": 176
+  },
+  {
+   "id": "1JK1",
+   "title": "Zif268 D20A Mutant Bound to WT DNA Site",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 112,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2001-10-19",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1JK1.cif",
+   "sha256": "77dafeb4a2ed312be03bc48a338742db4bb1f8303c57338328fd2b463de908b7",
+   "bytes": 207605,
+   "modelled_residues": 85
+  },
+  {
+   "id": "1LLM",
+   "title": "Crystal Structure of a Zif23-GCN4 Chimera Bound to DNA",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 202,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2003-09-30",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096",
+    "PF07716"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1LLM.cif",
+   "sha256": "aba1fd078aa465107e6c8f6c31b3a900112f953ae7b46deb720a64a8198816aa",
+   "bytes": 316676,
+   "modelled_residues": 172
+  },
+  {
+   "id": "1MEY",
+   "title": "CRYSTAL STRUCTURE OF A DESIGNED ZINC FINGER PROTEIN BOUND TO DNA",
+   "keywords": "TRANSFERASE/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 313,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1997-03-12",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/1MEY.cif",
+   "sha256": "c19bc33f1fe414874a375da7f6e224f0511a5b36573f793445368bb5dd779704",
+   "bytes": 369492,
+   "modelled_residues": 195
+  },
+  {
+   "id": "1P47",
+   "title": "Crystal Structure of tandem Zif268 molecules complexed to DNA",
+   "keywords": "Transcription/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 218,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2003-06-24",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/zinc_finger/1P47.cif",
+   "sha256": "f7a0e6edbc8a053059644342835d8e778b4f3d5dac363738cf0960d810e1bc2e",
+   "bytes": 389700,
+   "modelled_residues": 171
+  },
+  {
+   "id": "1UBD",
+   "title": "CO-CRYSTAL STRUCTURE OF HUMAN YY1 ZINC FINGER DOMAIN BOUND TO THE ADENO-ASSOCIATED VIRUS P5 INITIATOR ELEMENT",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.5,
+   "residues": 164,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1996-12-23",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/zinc_finger/1UBD.cif",
+   "sha256": "516eec3f2305c9bab49f3c90f5888a9cf4320e69c2e8b07da1ca3a13a2432775",
+   "bytes": 271061,
+   "modelled_residues": 114
+  },
+  {
+   "id": "1ZAA",
+   "title": "ZINC FINGER-DNA RECOGNITION: CRYSTAL STRUCTURE OF A ZIF268-DNA COMPLEX AT 2.1 ANGSTROMS",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 109,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1993-10-31",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/zinc_finger/1ZAA.cif",
+   "sha256": "29c509a5d71c5918b2dec89adb99f32ea23698f8593f5c278f434f6f25d13c18",
+   "bytes": 204213,
+   "modelled_residues": 85
+  },
+  {
+   "id": "2DRP",
+   "title": "THE CRYSTAL STRUCTURE OF A TWO ZINC-FINGER PEPTIDE REVEALS AN EXTENSION TO THE RULES FOR ZINC-FINGER/DNA RECOGNITION",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.8,
+   "residues": 208,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1994-08-31",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/2DRP.cif",
+   "sha256": "daca1d780e73234d3a724527cb2cfbd566dc58718ea68906e6a18f0c8d517442",
+   "bytes": 354452,
+   "modelled_residues": 128
+  },
+  {
+   "id": "2GLI",
+   "title": "FIVE-FINGER GLI/DNA COMPLEX",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.6,
+   "residues": 197,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "1993-11-09",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096",
+    "PF23561"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/2GLI.cif",
+   "sha256": "e672db00f6366385acd2ea07ed1fb5da2e7bf1f18764c017d5bc4459cbf398f0",
+   "bytes": 316922,
+   "modelled_residues": 155
+  },
+  {
+   "id": "2I13",
+   "title": "Aart, a six finger zinc finger designed to recognize ANN triplets",
+   "keywords": "DNA BINDING PROTEIN/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.96,
+   "residues": 468,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2006-10-03",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/2I13.cif",
+   "sha256": "536492fe2393b3dcdfd0835af4c104c6a3eb695f1855f7d19ffca5dae5f12dfc",
+   "bytes": 592922,
+   "modelled_residues": 295
+  },
+  {
+   "id": "2J7J",
+   "title": "Invariance of the zinc finger module: a comparison of the free structure with those in nucleic-acid complexes",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 85,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-10-09",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096",
+    "PF22110"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "search",
+   "path": "data/structures/zinc_finger/2J7J.cif",
+   "sha256": "c8df14f4a6bfa88edec8fd6aa5f80b184be4adbd58d2d58ad0e00609e9b72d0e",
+   "bytes": 142456,
+   "modelled_residues": 85
+  },
+  {
+   "id": "2WBS",
+   "title": "Crystal structure of the zinc finger domain of Klf4 bound to its target DNA",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 103,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2010-04-07",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/2WBS.cif",
+   "sha256": "613075517457b09583bf58a385093533e5be93b7dfb41c2874eb20ef297ab2c2",
+   "bytes": 199553,
+   "modelled_residues": 87
+  },
+  {
+   "id": "3UK3",
+   "title": "Crystal structure of ZNF217 bound to DNA",
+   "keywords": "DNA/METAL BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 154,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2012-12-05",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/3UK3.cif",
+   "sha256": "d6a08e4e789aa3c7bdd5cdfb5afbfe93bb6264ce89af5a58a74c01f207981420",
+   "bytes": 421355,
+   "modelled_residues": 106
+  },
+  {
+   "id": "3W5K",
+   "title": "Crystal structure of Snail1 and importin beta complex",
+   "keywords": "NUCLEAR PROTEIN/METAL BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.6,
+   "residues": 1140,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "2014-03-05",
+   "cath": [
+    "1.25.10.10"
+   ],
+   "pfam": [
+    "PF00096",
+    "PF00514",
+    "PF03810",
+    "PF13912",
+    "PF25574"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "search",
+   "path": "data/structures/zinc_finger/3W5K.cif",
+   "sha256": "3d721c45c8a2e7239837fb039c43d8b8b4b67bfad09b70513bf176dc1047af60",
+   "bytes": 1466834,
+   "modelled_residues": 969
+  },
+  {
+   "id": "4GZN",
+   "title": "Mouse ZFP57 zinc fingers in complex with methylated DNA",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.99,
+   "residues": 82,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2012-10-17",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "search",
+   "path": "data/structures/zinc_finger/4GZN.cif",
+   "sha256": "f3d0652df0b7388cc3297b02aa6074dfb89cb6804ea96cc6ac9a96a5b979381b",
+   "bytes": 355092,
+   "modelled_residues": 59
+  },
+  {
+   "id": "4M9E",
+   "title": "Structure of Klf4 zinc finger DNA binding domain in complex with methylated DNA",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.851,
+   "residues": 108,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2014-02-12",
+   "cath": [],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/4M9E.cif",
+   "sha256": "544d43ddf37d53a64b67f39d078eaaa2f969852b7c53753d2687f853de68a337",
+   "bytes": 330013,
+   "modelled_residues": 85
+  },
+  {
+   "id": "4R2A",
+   "title": "Egr1/Zif268 zinc fingers in complex with methylated DNA",
+   "keywords": "DNA Binding Protein/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.591,
+   "residues": 116,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2014-10-08",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/4R2A.cif",
+   "sha256": "c74bce716f8ac8a0dc73e72e2d9450a9387ec5b52c5c03ffe32e70e729a4cd66",
+   "bytes": 343012,
+   "modelled_residues": 86
+  },
+  {
+   "id": "4R2Q",
+   "title": "Wilms Tumor Protein (WT1) zinc fingers in complex with formylated DNA",
+   "keywords": "DNA Binding Protein/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.54,
+   "residues": 115,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2014-10-08",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "search",
+   "path": "data/structures/zinc_finger/4R2Q.cif",
+   "sha256": "d3c853148891f8d9e47a269705b3df1788b77d33683fd734b6a949076774557b",
+   "bytes": 356924,
+   "modelled_residues": 88
+  },
+  {
+   "id": "4X9J",
+   "title": "EGR-1 with Doubly Methylated DNA",
+   "keywords": "Transcription Regulator/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.412,
+   "residues": 111,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2015-05-13",
+   "cath": [
+    "3.30.160.60"
+   ],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/4X9J.cif",
+   "sha256": "359d74894cb6f89d7eda6dbe594311e81a5161c05e5a45d93358309b2e5291e4",
+   "bytes": 445729,
+   "modelled_residues": 86
+  },
+  {
+   "id": "5EI9",
+   "title": "Human PRDM9 allele-A ZnF Domain with Associated Recombination Hotspot DNA Sequence I",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.921,
+   "residues": 372,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2016-02-17",
+   "cath": [],
+   "pfam": [
+    "PF00096"
+   ],
+   "ec": [
+    "2.1.1.43"
+   ],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "search",
+   "path": "data/structures/zinc_finger/5EI9.cif",
+   "sha256": "f09e5b1272806ceb0d69ad025344d297bb6e5814fd90d1b1548a97392f853957",
+   "bytes": 501405,
+   "modelled_residues": 221
+  },
+  {
+   "id": "5KKQ",
+   "title": "Homo sapiens CCCTC-binding factor (CTCF) ZnF3-7 and DNA complex structure",
+   "keywords": "TRANSCRIPTION/DNA",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.744,
+   "residues": 368,
+   "protein_entities": 1,
+   "polymer_types": "Protein/NA",
+   "released": "2017-05-24",
+   "cath": [],
+   "pfam": [
+    "PF00096",
+    "PF23611"
+   ],
+   "ec": [],
+   "set": "zinc_finger",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/zinc_finger/5KKQ.cif",
+   "sha256": "429518ea49bfb491073a061eecadacd8b8c7d2c8f5a6e343be65cf3e6bb681d4",
+   "bytes": 1208622,
+   "modelled_residues": 292
+  },
+  {
+   "id": "1A06",
+   "title": "CALMODULIN-DEPENDENT PROTEIN KINASE FROM RAT",
+   "keywords": "KINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.5,
+   "residues": 332,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1998-04-08",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069"
+   ],
+   "ec": [
+    "2.7.1.123"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1A06.cif",
+   "sha256": "01e80669bc2f3cb98c2d3328242ed9e16636f1c53938a33966dcdc3e5a17eb63",
+   "bytes": 277456,
+   "modelled_residues": 279
+  },
+  {
+   "id": "1ATP",
+   "title": "2.2 angstrom refined crystal structure of the catalytic subunit of cAMP-dependent protein kinase complexed with MNATP and a peptide inhibitor",
+   "keywords": "TRANSFERASE(PHOSPHOTRANSFERASE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 370,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1993-04-15",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069"
+   ],
+   "ec": [
+    "2.7.1.37"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/1ATP.cif",
+   "sha256": "66a0587c6a3b95e73a87e3e9d764eb3318ec13f8514b22242af682097babb4f2",
+   "bytes": 391464,
+   "modelled_residues": 354
+  },
+  {
+   "id": "1CSN",
+   "title": "BINARY COMPLEX OF CASEIN KINASE-1 WITH MGATP",
+   "keywords": "PHOSPHOTRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 298,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1995-07-31",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069"
+   ],
+   "ec": [
+    "2.7.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1CSN.cif",
+   "sha256": "48bbf96b2d8e439e114d7d14e69c3d96047f9bb8e9c88a669c458bc10a7a7074",
+   "bytes": 313827,
+   "modelled_residues": 293
+  },
+  {
+   "id": "1FGK",
+   "title": "CRYSTAL STRUCTURE OF THE TYROSINE KINASE DOMAIN OF FIBROBLAST GROWTH FACTOR RECEPTOR 1",
+   "keywords": "PHOSPHOTRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 620,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1997-07-23",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1FGK.cif",
+   "sha256": "badb2cd693ca1e9af37ca090cd8041138b7258e9439a6a918c595de4ca0869ed",
+   "bytes": 495519,
+   "modelled_residues": 550
+  },
+  {
+   "id": "1FIN",
+   "title": "CYCLIN A-CYCLIN-DEPENDENT KINASE 2 COMPLEX",
+   "keywords": "COMPLEX (TRANSFERASE/CYCLIN)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.3,
+   "residues": 1116,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1997-01-27",
+   "cath": [
+    "1.10.472.10",
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069",
+    "PF00134",
+    "PF02984"
+   ],
+   "ec": [
+    "2.7.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1FIN.cif",
+   "sha256": "dfe5da37b2e28d3d74eefa0edee97d57ea127538beead9e68a8a42a5c363a1ac",
+   "bytes": 999052,
+   "modelled_residues": 1116
+  },
+  {
+   "id": "1HCK",
+   "title": "HUMAN CYCLIN-DEPENDENT KINASE 2",
+   "keywords": "PROTEIN KINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 298,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1996-12-07",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069"
+   ],
+   "ec": [
+    "2.7.1.37"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1HCK.cif",
+   "sha256": "62807748b242e7e8026668edbc4242d1e46de8770e784bcfdf97b73219976d5a",
+   "bytes": 323524,
+   "modelled_residues": 294
+  },
+  {
+   "id": "1IEP",
+   "title": "CRYSTAL STRUCTURE OF THE C-ABL KINASE DOMAIN IN COMPLEX WITH STI-571.",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 586,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-04-18",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/1IEP.cif",
+   "sha256": "0929a6fae4aa67875ed0c8d06b650f0a4ec7bb104011abfc7c8ee402c672ca27",
+   "bytes": 526113,
+   "modelled_residues": 548
+  },
+  {
+   "id": "1IR3",
+   "title": "PHOSPHORYLATED INSULIN RECEPTOR TYROSINE KINASE IN COMPLEX WITH PEPTIDE SUBSTRATE AND ATP ANALOG",
+   "keywords": "COMPLEX (TRANSFERASE/SUBSTRATE)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 324,
+   "protein_entities": 2,
+   "polymer_types": "Protein (only)",
+   "released": "1998-01-07",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1IR3.cif",
+   "sha256": "ba5a5a830e322a285c35c252501843b664fd240ac9f0db52b5cd9bd65afdbd58",
+   "bytes": 353369,
+   "modelled_residues": 306
+  },
+  {
+   "id": "1JNK",
+   "title": "THE C-JUN N-TERMINAL KINASE (JNK3S) COMPLEXED WITH MGAMP-PNP",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.3,
+   "residues": 423,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1999-06-08",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069"
+   ],
+   "ec": [
+    "2.7.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1JNK.cif",
+   "sha256": "5394762dc8d8070b975495da21d2aede5b815987343de788e196d3a1f97da1c4",
+   "bytes": 379349,
+   "modelled_residues": 346
+  },
+  {
+   "id": "1M17",
+   "title": "Epidermal Growth Factor Receptor tyrosine kinase domain with 4-anilinoquinazoline inhibitor erlotinib",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.6,
+   "residues": 333,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2002-09-04",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/1M17.cif",
+   "sha256": "849bd2548dffb7ddcb7229a05202c1e2e41019a1fd69ec39483654cf984fc4d0",
+   "bytes": 307709,
+   "modelled_residues": 312
+  },
+  {
+   "id": "1OPJ",
+   "title": "Structural basis for the auto-inhibition of c-Abl tyrosine kinase",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 586,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-04-08",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1OPJ.cif",
+   "sha256": "baa51a2a1d0a46d691ce1f93cba84d3e348e624959f2cf9d8b4d3d5e02830d91",
+   "bytes": 542099,
+   "modelled_residues": 575
+  },
+  {
+   "id": "1QMZ",
+   "title": "PHOSPHORYLATED CDK2-CYCLYIN A-SUBSTRATE PEPTIDE COMPLEX",
+   "keywords": "CELL CYCLE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 1130,
+   "protein_entities": 3,
+   "polymer_types": "Protein (only)",
+   "released": "1999-12-14",
+   "cath": [
+    "1.10.472.10",
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF00069",
+    "PF00134",
+    "PF02984"
+   ],
+   "ec": [
+    "2.7.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1QMZ.cif",
+   "sha256": "a91252930d6c523ef5a83ef6424a2dc4b9ea0272fa3d3bb9ed034544eb6955b8",
+   "bytes": 1098751,
+   "modelled_residues": 1122
+  },
+  {
+   "id": "1XKK",
+   "title": "EGFR kinase domain complexed with a quinazoline inhibitor- GW572016",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.4,
+   "residues": 352,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-12-07",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/1XKK.cif",
+   "sha256": "72b40baf2b78e319e025a81243c61d0fe69ca835b9e4bf3cc736c6c7d7de5b34",
+   "bytes": 296182,
+   "modelled_residues": 289
+  },
+  {
+   "id": "2GQG",
+   "title": "X-ray Crystal Structure of Dasatinib (BMS-354825) Bound to Activated ABL Kinase Domain",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.4,
+   "residues": 556,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-11-21",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.10.2"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/2GQG.cif",
+   "sha256": "811b5256aa68712b6b6cc0f61f64438b1d2a1d7dbec121e84e6d621d7e3802b3",
+   "bytes": 538171,
+   "modelled_residues": 553
+  },
+  {
+   "id": "2HYY",
+   "title": "Human Abl kinase domain in complex with imatinib (STI571, Glivec)",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.4,
+   "residues": 1092,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-01-16",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.10.2"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/2HYY.cif",
+   "sha256": "4845da16db0c39e36f8531657c955dff7e92b78be02fa55c4d50eed4425de018",
+   "bytes": 899620,
+   "modelled_residues": 1054
+  },
+  {
+   "id": "2SRC",
+   "title": "CRYSTAL STRUCTURE OF HUMAN TYROSINE-PROTEIN KINASE C-SRC, IN COMPLEX WITH AMP-PNP",
+   "keywords": "TYROSINE-PROTEIN KINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 452,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1999-07-22",
+   "cath": [
+    "1.10.510.10",
+    "2.30.30.40",
+    "3.30.200.20",
+    "3.30.505.10"
+   ],
+   "pfam": [
+    "PF00017",
+    "PF00018",
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/2SRC.cif",
+   "sha256": "e23344d75e7bd39c81791547b257e1fb8d9e267a74c3b39b4173d5d4d4477d05",
+   "bytes": 461738,
+   "modelled_residues": 449
+  },
+  {
+   "id": "3CS9",
+   "title": "Human ABL kinase in complex with nilotinib",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.21,
+   "residues": 1108,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-04-22",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.10.2"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/3CS9.cif",
+   "sha256": "78d740d81dc4c7f922b77bc388c4711f9ebb99ef37a3657674fcc4ccca5e391a",
+   "bytes": 900805,
+   "modelled_residues": 1017
+  },
+  {
+   "id": "3LCK",
+   "title": "THE KINASE DOMAIN OF HUMAN LYMPHOCYTE KINASE (LCK), ACTIVATED FORM (AUTO-PHOSPHORYLATED ON TYR394)",
+   "keywords": "TYROSINE-PROTEIN KINASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 271,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1997-12-03",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.1.112"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/3LCK.cif",
+   "sha256": "c32ac20e30e8ca2ba3dad3e62767d7fb60ad02392990844e2a6a440d65225a50",
+   "bytes": 325288,
+   "modelled_residues": 270
+  },
+  {
+   "id": "3PP0",
+   "title": "Crystal Structure of the Kinase domain of Human HER2 (erbB2).",
+   "keywords": "TRANSFERASE/TRANSFERASE INHIBITOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.25,
+   "residues": 676,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-03-30",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.10.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "required",
+   "path": "data/structures/kinase/3PP0.cif",
+   "sha256": "6f2d1098f08299ed9bf474e3852fef8850aee80bcacb09f43e41f0ab262b21be",
+   "bytes": 979203,
+   "modelled_residues": 582
+  },
+  {
+   "id": "4ASD",
+   "title": "Crystal Structure of VEGFR2 (Juxtamembrane and Kinase Domains) in Complex with SORAFENIB (BAY 43-9006)",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.03,
+   "residues": 353,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-09-26",
+   "cath": [
+    "1.10.510.10",
+    "3.30.200.20"
+   ],
+   "pfam": [
+    "PF07714"
+   ],
+   "ec": [
+    "2.7.10.1"
+   ],
+   "set": "kinase",
+   "role": "positive",
+   "chosen_by": "curated",
+   "path": "data/structures/kinase/4ASD.cif",
+   "sha256": "c4209ea41f42105fce920b7f8f52d5513dae09f8eef5d3041547d7d79ae18f48",
+   "bytes": 357753,
+   "modelled_residues": 305
+  },
+  {
+   "id": "1E9G",
+   "title": "STRUCTURE OF INORGANIC PYROPHOSPHATASE",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.15,
+   "residues": 572,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-03-19",
+   "cath": [
+    "3.90.80.10"
+   ],
+   "pfam": [
+    "PF00719"
+   ],
+   "ec": [
+    "3.6.1.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1E9G.cif",
+   "sha256": "ef1428a38ccc16e3f383508480452cf7c55aa8bbc5fac8ac44fdbe65d072417a",
+   "bytes": 2079045,
+   "modelled_residues": 567
+  },
+  {
+   "id": "1ECA",
+   "title": "STRUCTURE OF ERYTHROCRUORIN IN DIFFERENT LIGAND STATES REFINED AT 1.4 ANGSTROMS RESOLUTION",
+   "keywords": "OXYGEN TRANSPORT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 136,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1979-07-05",
+   "cath": [
+    "1.10.490.10"
+   ],
+   "pfam": [
+    "PF00042"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1ECA.cif",
+   "sha256": "f8be906540f5c495500362be6bcc5db71713fad2de26e77f6a07ece62fc3a2da",
+   "bytes": 178357,
+   "modelled_residues": 136
+  },
+  {
+   "id": "1EE8",
+   "title": "CRYSTAL STRUCTURE OF MUTM (FPG) PROTEIN FROM THERMUS THERMOPHILUS HB8",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 532,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-01-31",
+   "cath": [
+    "1.10.8.50",
+    "3.20.190.10"
+   ],
+   "pfam": [
+    "PF01149",
+    "PF06827",
+    "PF06831"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1EE8.cif",
+   "sha256": "f31f8a09012c1761aefc77504c9745e13a89475f0e07c3ad04477267bb2aae55",
+   "bytes": 492441,
+   "modelled_residues": 532
+  },
+  {
+   "id": "1F32",
+   "title": "CRYSTAL STRUCTURE OF ASCARIS PEPSIN INHIBITOR-3",
+   "keywords": "HYDROLASE INHIBITOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 149,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-02-01",
+   "cath": [
+    "3.30.1120.50"
+   ],
+   "pfam": [
+    "PF06394"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1F32.cif",
+   "sha256": "a9fe58271c474b4aba436c3ce2bf67d3e58907c02ef585818d7409af677f10b6",
+   "bytes": 165448,
+   "modelled_residues": 127
+  },
+  {
+   "id": "1G8E",
+   "title": "CRYSTAL STRUCTURE OF FLHD FROM ESCHERICHIA COLI",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 232,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-03-07",
+   "cath": [
+    "1.10.4000.10"
+   ],
+   "pfam": [
+    "PF05247"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1G8E.cif",
+   "sha256": "3b98d011a88ae7e2886b4d2a4492a0ae03347fd5e182838c2e6c08a61e6c69f9",
+   "bytes": 198412,
+   "modelled_residues": 178
+  },
+  {
+   "id": "1G9R",
+   "title": "CRYSTAL STRUCTURE OF GALACTOSYLTRANSFERASE LGTC IN COMPLEX WITH MN AND UDP-2F-GALACTOSE",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 311,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2001-02-14",
+   "cath": [
+    "3.90.550.10"
+   ],
+   "pfam": [],
+   "ec": [
+    "2.4.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1G9R.cif",
+   "sha256": "4a607b218d81a9c608871afae4b3e85ad160167e71854f0be7b0d97b48dcebd9",
+   "bytes": 321109,
+   "modelled_residues": 271
+  },
+  {
+   "id": "1GV2",
+   "title": "CRYSTAL STRUCTURE OF C-MYB R2R3",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.68,
+   "residues": 105,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-03",
+   "cath": [
+    "1.10.10.60"
+   ],
+   "pfam": [
+    "PF00249"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1GV2.cif",
+   "sha256": "057a20abfd5b9bc32524a6397f2999158d8155e5e1f43cd3123d1a3bad7f1a6f",
+   "bytes": 147820,
+   "modelled_residues": 102
+  },
+  {
+   "id": "1KZQ",
+   "title": "crystal structure of a parasite protein",
+   "keywords": "IMMUNE SYSTEM",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 578,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2002-07-31",
+   "cath": [
+    "2.60.40.1320"
+   ],
+   "pfam": [
+    "PF04092"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1KZQ.cif",
+   "sha256": "be2429a4edac138b2ac0f75e1e047a5cc39fe99cc2210ff9a67f0dccb1410444",
+   "bytes": 488315,
+   "modelled_residues": 506
+  },
+  {
+   "id": "1L8R",
+   "title": "Structure of the Retinal Determination Protein Dachshund Reveals a DNA-Binding Motif",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 202,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2002-06-26",
+   "cath": [
+    "3.10.260.20"
+   ],
+   "pfam": [
+    "PF02437"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1L8R.cif",
+   "sha256": "2021f9e37bf67ac55f59bf33b223e966676cb4f4679e1edd4098b36b51d59377",
+   "bytes": 215356,
+   "modelled_residues": 198
+  },
+  {
+   "id": "1LNI",
+   "title": "CRYSTAL STRUCTURE ANALYSIS OF A RIBONUCLEASE FROM STREPTOMYCES AUREOFACIENS AT ATOMIC RESOLUTION (1.0 A)",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.0,
+   "residues": 192,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2002-07-31",
+   "cath": [
+    "3.10.450.30"
+   ],
+   "pfam": [
+    "PF00545"
+   ],
+   "ec": [
+    "3.1.27.3"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1LNI.cif",
+   "sha256": "fe4ec0338c8d6556688f05fa8cf9730fc3dd490cd19426c9cba6cbd96369970e",
+   "bytes": 476296,
+   "modelled_residues": 192
+  },
+  {
+   "id": "1M40",
+   "title": "ULTRA HIGH RESOLUTION CRYSTAL STRUCTURE OF TEM-1",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.85,
+   "residues": 263,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2002-07-17",
+   "cath": [
+    "3.40.710.10"
+   ],
+   "pfam": [
+    "PF13354"
+   ],
+   "ec": [
+    "3.5.2.6"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1M40.cif",
+   "sha256": "b448c0e12f3b79718a3ed977b147d2b25dde54c6f56bc4c5f2abb62fcb0f9d33",
+   "bytes": 1045909,
+   "modelled_residues": 263
+  },
+  {
+   "id": "1NC5",
+   "title": "Structure of Protein of Unknown Function of YteR from Bacillus Subtilis",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 373,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-15",
+   "cath": [
+    "1.50.10.10"
+   ],
+   "pfam": [
+    "PF07470"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NC5.cif",
+   "sha256": "2e761b8004792c3647e44664a5219918833d696b95a607d8516eeab775f62db4",
+   "bytes": 390169,
+   "modelled_residues": 363
+  },
+  {
+   "id": "1NG6",
+   "title": "Structure of Cytosolic Protein of Unknown Function YqeY from Bacillus subtilis",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 148,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-15",
+   "cath": [
+    "1.10.10.410",
+    "1.10.1510.10"
+   ],
+   "pfam": [
+    "PF09424"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NG6.cif",
+   "sha256": "dcbc32be7db6655dc3622c1db5a86be0985c2b38124e217090f079d0da4f57e5",
+   "bytes": 187511,
+   "modelled_residues": 148
+  },
+  {
+   "id": "1NN7",
+   "title": "Crystal Structure Of The Tetramerization Domain Of The Shal Voltage-Gated Potassium Channel",
+   "keywords": "MEMBRANE PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 105,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-15",
+   "cath": [
+    "3.30.710.10"
+   ],
+   "pfam": [
+    "PF02214"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NN7.cif",
+   "sha256": "6e4ddfe7ad293dcf993d34e766c91e9cd024fa558942692d27c30a4a69acf134",
+   "bytes": 149986,
+   "modelled_residues": 105
+  },
+  {
+   "id": "1NOA",
+   "title": "CRYSTAL STRUCTURE OF APO-NEOCARZINOSTATIN AT 0.15 NM RESOLUTION",
+   "keywords": "ANTIBACTERIAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 113,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1993-10-31",
+   "cath": [
+    "2.60.40.230"
+   ],
+   "pfam": [
+    "PF00960"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NOA.cif",
+   "sha256": "01464f067da57f7be1e6e89d0a74e6e1bad9cffdbd6332478dcdba57dda91474",
+   "bytes": 131526,
+   "modelled_residues": 113
+  },
+  {
+   "id": "1NRI",
+   "title": "Crystal Structure of Putative Phosphosugar Isomerase HI0754 from Haemophilus influenzae",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 306,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-29",
+   "cath": [
+    "3.40.50.10490"
+   ],
+   "pfam": [
+    "PF20741",
+    "PF22645"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NRI.cif",
+   "sha256": "79e7dc11555dade0415e4de8aac13d12cb0b91e43b043c8aac01a37683e3fa05",
+   "bytes": 264971,
+   "modelled_residues": 240
+  },
+  {
+   "id": "1NUW",
+   "title": "Fructose-1,6-Bisphosphatase Complex with Magnesium, Fructose-6-Phosphate and Phosphate at pH 9.6",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 337,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-08",
+   "cath": [
+    "3.30.540.10",
+    "3.40.190.80"
+   ],
+   "pfam": [
+    "PF00316",
+    "PF18913"
+   ],
+   "ec": [
+    "3.1.3.11"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1NUW.cif",
+   "sha256": "8b65a6d312cc0da052274e08c547c683d1c80d8de6c55b3082a94372d24e1881",
+   "bytes": 592925,
+   "modelled_residues": 328
+  },
+  {
+   "id": "1OCY",
+   "title": "Structure of the receptor-binding domain of the bacteriophage T4 short tail fibre",
+   "keywords": "STRUCTURAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 198,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2003-07-24",
+   "cath": [
+    "3.90.1340.10",
+    "4.10.1070.10"
+   ],
+   "pfam": [
+    "PF07484",
+    "PF14928"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1OCY.cif",
+   "sha256": "21dfc0e50646be28c311e4cf921ab098ec1bc4b125bc6ac9a043a2b39cac0a0b",
+   "bytes": 464455,
+   "modelled_residues": 198
+  },
+  {
+   "id": "1QCS",
+   "title": "N-TERMINAL DOMAIN OF N-ETHYLMALEIMIDE SENSITIVE FACTOR (NSF)",
+   "keywords": "FUSION PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 211,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1999-05-18",
+   "cath": [
+    "2.40.40.20",
+    "3.10.330.10"
+   ],
+   "pfam": [
+    "PF02359",
+    "PF02933"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1QCS.cif",
+   "sha256": "4bf22e23c50f0642e02217e0abf8303efc68664e1fc638ccc3e58ebfb919093b",
+   "bytes": 226556,
+   "modelled_residues": 190
+  },
+  {
+   "id": "1RHC",
+   "title": "F420-dependent secondary alcohol dehydrogenase in complex with an F420-acetone adduct",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 330,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-03-30",
+   "cath": [
+    "3.20.20.30"
+   ],
+   "pfam": [],
+   "ec": [
+    "1.1.99"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1RHC.cif",
+   "sha256": "1da582eb425e3339a2fd79119cd344a6361d4ea996d58a736acaf79db07e7413",
+   "bytes": 350520,
+   "modelled_residues": 330
+  },
+  {
+   "id": "1RK6",
+   "title": "The enzyme in complex with 50mM CdCl2",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.43,
+   "residues": 496,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-04-20",
+   "cath": [
+    "2.30.40.10",
+    "3.20.20.140",
+    "3.30.1490.130"
+   ],
+   "pfam": [],
+   "ec": [
+    "3.5.1.81"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1RK6.cif",
+   "sha256": "39cddb4e860ce42c6cb141b4e211c044801e1084fe6bde3ad175758d67aa2a70",
+   "bytes": 456923,
+   "modelled_residues": 474
+  },
+  {
+   "id": "1RU4",
+   "title": "Crystal structure of pectate lyase Pel9A",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 400,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-04-13",
+   "cath": [
+    "2.160.20.10"
+   ],
+   "pfam": [
+    "PF13229"
+   ],
+   "ec": [
+    "4.2.2.2"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1RU4.cif",
+   "sha256": "65af61c99e5d5bfff13fd29947bf2926308a040f1ab223729c7e7e93e9d589f4",
+   "bytes": 418980,
+   "modelled_residues": 400
+  },
+  {
+   "id": "1RUT",
+   "title": "Complex of LMO4 LIM domains 1 and 2 with the ldb1 LID domain",
+   "keywords": "PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 188,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-10-12",
+   "cath": [
+    "2.10.110.10"
+   ],
+   "pfam": [
+    "PF17916"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1RUT.cif",
+   "sha256": "4ba48cd6003ee5cff87366da877d5d85c0e434a5abfaf7b66fec722aae4a6ac2",
+   "bytes": 334550,
+   "modelled_residues": 157
+  },
+  {
+   "id": "1S2D",
+   "title": "Purine 2'-Deoxyribosyl complex with arabinoside: Ribosylated Intermediate (AraA)",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 501,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-03-30",
+   "cath": [
+    "3.40.50.450"
+   ],
+   "pfam": [],
+   "ec": [
+    "2.4.2.6"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1S2D.cif",
+   "sha256": "5cb6df2475465f79f6751c27daf9b2211c5fc8cef4f05c64508969d22938747c",
+   "bytes": 471227,
+   "modelled_residues": 499
+  },
+  {
+   "id": "1TMX",
+   "title": "Crystal structure of hydroxyquinol 1,2-dioxygenase from Nocardioides Simplex 3E",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 586,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-03-22",
+   "cath": [
+    "2.60.130.10"
+   ],
+   "pfam": [
+    "PF00775",
+    "PF04444"
+   ],
+   "ec": [
+    "1.13.11.37"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1TMX.cif",
+   "sha256": "40ab1bde0a788e36c16fd7da5d0df969a2f7f03485099ab4515b0b35ada62405",
+   "bytes": 619329,
+   "modelled_residues": 579
+  },
+  {
+   "id": "1V33",
+   "title": "Crystal structure of DNA primase from Pyrococcus horikoshii",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 366,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-03-23",
+   "cath": [
+    "1.10.8.160",
+    "3.90.920.10"
+   ],
+   "pfam": [
+    "PF01896",
+    "PF39233"
+   ],
+   "ec": [
+    "2.7.7"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1V33.cif",
+   "sha256": "3e6c777507667c4741e4dbd50fcbea51ee4611fecf03fb56e0f44dce5646e1a0",
+   "bytes": 353176,
+   "modelled_residues": 346
+  },
+  {
+   "id": "1VZY",
+   "title": "Crystal structure of the Bacillus subtilis HSP33",
+   "keywords": "CHAPERONE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.97,
+   "residues": 582,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-10-06",
+   "cath": [
+    "3.55.30.10",
+    "3.90.1280.10"
+   ],
+   "pfam": [
+    "PF01430"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1VZY.cif",
+   "sha256": "542127ed6edf545c16a2bf822047f726b4754b19a9972befce748075d091f468",
+   "bytes": 530907,
+   "modelled_residues": 576
+  },
+  {
+   "id": "1WDY",
+   "title": "Crystal structure of ribonuclease",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 285,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2004-10-05",
+   "cath": [
+    "1.25.40.20"
+   ],
+   "pfam": [
+    "PF00023"
+   ],
+   "ec": [
+    "3.1.26"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1WDY.cif",
+   "sha256": "34d65756c012e1e0faf95d450e5cd23d062ab34573342d1739aa029546fb37ea",
+   "bytes": 316800,
+   "modelled_residues": 285
+  },
+  {
+   "id": "1WQ6",
+   "title": "The tetramer structure of the nervy homolgy two (NHR2) domain of AML1-ETO is critical for AML1-ETO'S activity",
+   "keywords": "ONCOPROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 144,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-10-04",
+   "cath": [
+    "6.10.250.230"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1WQ6.cif",
+   "sha256": "f580a76af9aa9842483dc09d54f3fd9986901a5d8e3214645e584495eefe2eff",
+   "bytes": 160534,
+   "modelled_residues": 114
+  },
+  {
+   "id": "1YQH",
+   "title": "Structure of domain of unknown function DUF77 from Bacillus cereus",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 218,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-03-15",
+   "cath": [
+    "3.30.70.930"
+   ],
+   "pfam": [
+    "PF01910"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1YQH.cif",
+   "sha256": "e443e2123fdd18d50f17dcb673226ac383eb1e8f74fed0014809872a66d1320d",
+   "bytes": 251111,
+   "modelled_residues": 199
+  },
+  {
+   "id": "1YWM",
+   "title": "Crystal structure of the N-terminal domain of group B Streptococcus alpha C protein",
+   "keywords": "SURFACE ACTIVE PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.86,
+   "residues": 200,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-03-08",
+   "cath": [
+    "1.20.1270.150",
+    "2.60.500.10"
+   ],
+   "pfam": [
+    "PF08829",
+    "PF17480"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1YWM.cif",
+   "sha256": "ac88a577a7f629f7bbcd659b44cca9c5281902fc213084935c252b5224fece7a",
+   "bytes": 224796,
+   "modelled_residues": 180
+  },
+  {
+   "id": "1YZV",
+   "title": "HYPOTHETICAL PROTEIN FROM TRYPANOSOMA CRUZI",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.001,
+   "residues": 204,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-03-08",
+   "cath": [
+    "3.40.50.850"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1YZV.cif",
+   "sha256": "d6bee1466336756c345f2545384ca0518b0cb3d5d21dc0021aa4ef5a30b24cde",
+   "bytes": 225230,
+   "modelled_residues": 195
+  },
+  {
+   "id": "1Z2U",
+   "title": "The 1.1A crystallographic structure of ubiquitin-conjugating enzyme (ubc-2) from Caenorhabditis elegans: functional and evolutionary significance",
+   "keywords": "LIGASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.1,
+   "residues": 150,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-03-22",
+   "cath": [
+    "3.10.110.10"
+   ],
+   "pfam": [
+    "PF00179"
+   ],
+   "ec": [
+    "6.3.2.19"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1Z2U.cif",
+   "sha256": "43ff52b125ab1786273159fec871cae2fa91b628a23b6e28fa191565aca9bf66",
+   "bytes": 332001,
+   "modelled_residues": 150
+  },
+  {
+   "id": "1Z3N",
+   "title": "Human aldose reductase in complex with NADP+ and the inhibitor lidorestat at 1.04 angstrom",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.04,
+   "residues": 319,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-03-14",
+   "cath": [
+    "3.20.20.100"
+   ],
+   "pfam": [
+    "PF00248"
+   ],
+   "ec": [
+    "1.1.1.21"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/1Z3N.cif",
+   "sha256": "b3c74c1570865cb26fb2a4abe4fe2a32291a4d4bd7659d13b01640e8d489cccc",
+   "bytes": 698222,
+   "modelled_residues": 316
+  },
+  {
+   "id": "2AE0",
+   "title": "Crystal structure of MltA from Escherichia coli reveals a unique lytic transglycosylase fold",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 345,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-10-04",
+   "cath": [
+    "2.40.240.50",
+    "2.40.40.10"
+   ],
+   "pfam": [
+    "PF03562",
+    "PF06725"
+   ],
+   "ec": [
+    "3.2.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2AE0.cif",
+   "sha256": "379b27d3a06014493dbd953c23f465b75e0f3b4b1857de0b7d3db55abb013d12",
+   "bytes": 340236,
+   "modelled_residues": 335
+  },
+  {
+   "id": "2AEU",
+   "title": "MJ0158, apo form",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 374,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-10-04",
+   "cath": [
+    "3.40.640.10",
+    "3.90.1150.70"
+   ],
+   "pfam": [
+    "PF03841",
+    "PF22583"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2AEU.cif",
+   "sha256": "11c4cdf3d0d636b72fa0dd064d3b46f90070709735eb1316e6680957fef638f3",
+   "bytes": 384317,
+   "modelled_residues": 366
+  },
+  {
+   "id": "2AUD",
+   "title": "Unliganded HincII",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 257,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2005-10-04",
+   "cath": [
+    "3.40.600.10"
+   ],
+   "pfam": [
+    "PF09226"
+   ],
+   "ec": [
+    "3.1.21.4"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2AUD.cif",
+   "sha256": "a2e50ff9ef81e909f411ea64327b7355eb89f38958aaf85b39209f1325cfebf8",
+   "bytes": 296820,
+   "modelled_residues": 242
+  },
+  {
+   "id": "2FU2",
+   "title": "Crystal structure of protein SPy2152 from Streptococcus pyogenes",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.15,
+   "residues": 102,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-03-07",
+   "cath": [
+    "1.20.1440.50"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2FU2.cif",
+   "sha256": "3f9f72181f1620a6f7425b4f37c8fb29f98381bf61098de40364dbd205063525",
+   "bytes": 125672,
+   "modelled_residues": 77
+  },
+  {
+   "id": "2FZ6",
+   "title": "Crystal structure of hydrophobin HFBI",
+   "keywords": "SURFACE ACTIVE PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 300,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-08-15",
+   "cath": [
+    "3.20.120.10"
+   ],
+   "pfam": [
+    "PF06766"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2FZ6.cif",
+   "sha256": "2a66363aa72e8d9731374728f3982264ed06e45660310eda4c1f4b215d165ee1",
+   "bytes": 265732,
+   "modelled_residues": 281
+  },
+  {
+   "id": "2GTI",
+   "title": "mutation of MHV coronavirus non-structural protein nsp15 (F307L)",
+   "keywords": "VIRAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.15,
+   "residues": 370,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-08-15",
+   "cath": [
+    "3.30.160.820",
+    "3.40.50.11580"
+   ],
+   "pfam": [
+    "PF19215",
+    "PF19216",
+    "PF19219"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2GTI.cif",
+   "sha256": "88f45b1c3764ead09dde4fa9748ff70dfe0916a0cc7cbbe075a7db99371874fb",
+   "bytes": 369229,
+   "modelled_residues": 343
+  },
+  {
+   "id": "2HD9",
+   "title": "Crystal structure of PH1033 from Pyrococcus horikoshii OT3",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.35,
+   "residues": 145,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-12-20",
+   "cath": [
+    "3.10.590.10"
+   ],
+   "pfam": [
+    "PF01878"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2HD9.cif",
+   "sha256": "fab025fb5617f0492753914bd0bd532f5cb9a8c4e1324e59c622680e93cfcc4f",
+   "bytes": 212179,
+   "modelled_residues": 145
+  },
+  {
+   "id": "2HSB",
+   "title": "Crystal structure of a hepn domain containing protein (af_0298) from archaeoglobus fulgidus at 1.95 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.95,
+   "residues": 126,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-08-15",
+   "cath": [
+    "1.20.120.330"
+   ],
+   "pfam": [
+    "PF05168"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2HSB.cif",
+   "sha256": "3cd0d56b48280d939c0f58ee434d0f7ab323c4d4abf18d48b50e07254a2f719c",
+   "bytes": 175452,
+   "modelled_residues": 122
+  },
+  {
+   "id": "2II2",
+   "title": "Crystal Structure of Alpha-11 Giardin",
+   "keywords": "METAL BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.1,
+   "residues": 310,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-17",
+   "cath": [
+    "1.10.220.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2II2.cif",
+   "sha256": "c9ef80d83749ec1661b32f3ae7cf254138d7d8661d199b6a2a7b661e6f187df5",
+   "bytes": 644650,
+   "modelled_residues": 304
+  },
+  {
+   "id": "2IMQ",
+   "title": "Crystal structure of ferrous cimex nitrophorin",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 282,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-08-21",
+   "cath": [
+    "3.60.10.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2IMQ.cif",
+   "sha256": "061ffee36dd430dd949cc13e8bff0d0d22efb4321ab2d47bfc26be9342e5e212",
+   "bytes": 518952,
+   "modelled_residues": 280
+  },
+  {
+   "id": "2NUW",
+   "title": "2-keto-3-deoxygluconate aldolase from Sulfolobus acidocaldarius, native structure at 1.8 A resolution",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 576,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-10",
+   "cath": [
+    "3.20.20.70"
+   ],
+   "pfam": [
+    "PF00701"
+   ],
+   "ec": [
+    "4.1.2.14"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2NUW.cif",
+   "sha256": "680a93812b0ec8ca2ef23d97c20e46a339d7dfc57d34d95c4f6484784b3e3c32",
+   "bytes": 563192,
+   "modelled_residues": 576
+  },
+  {
+   "id": "2NX8",
+   "title": "The crystal structure of the tRNA-specific adenosine deaminase from Streptococcus pyogenes",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 179,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-08-21",
+   "cath": [
+    "3.40.140.10"
+   ],
+   "pfam": [
+    "PF14437"
+   ],
+   "ec": [
+    "3.5.4"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2NX8.cif",
+   "sha256": "f12c8ce1d3fb6f6322fe7b6aab00d0d8b36af5de796fbc2c1e41f45bba6af5c4",
+   "bytes": 203556,
+   "modelled_residues": 168
+  },
+  {
+   "id": "2NZC",
+   "title": "The structure of uncharacterized protein TM1266 from Thermotoga maritima.",
+   "keywords": "Structural Genomics/Unknown Function",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.95,
+   "residues": 344,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-12-19",
+   "cath": [
+    "3.30.70.1150"
+   ],
+   "pfam": [
+    "PF21699"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2NZC.cif",
+   "sha256": "dcc8eda9d7ac72b7551b3c844191fe417ada9e0b3a02644f2e6bbd2f4e1e447a",
+   "bytes": 347184,
+   "modelled_residues": 318
+  },
+  {
+   "id": "2O0Q",
+   "title": "X-ray Crystal Structure of Protein CC0527 from Caulobacter crescentus. Northeast Structural Genomics Consortium Target CcR55",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 115,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-12-12",
+   "cath": [
+    "3.20.170.20"
+   ],
+   "pfam": [
+    "PF06108"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2O0Q.cif",
+   "sha256": "15ba8e8f9433a3b46078b23cd2163311d26ea43e9294dde102ac836ffa5d54e4",
+   "bytes": 152017,
+   "modelled_residues": 114
+  },
+  {
+   "id": "2O11",
+   "title": "Mycobacterium tuberculosis Chorismate synthase",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 407,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-04-08",
+   "cath": [
+    "3.60.150.10"
+   ],
+   "pfam": [
+    "PF01264"
+   ],
+   "ec": [
+    "4.2.3.5"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2O11.cif",
+   "sha256": "0ff46ae69d28ecba6064137aaa00edb7d572fab8e47bf952a1889366eaec8981",
+   "bytes": 420668,
+   "modelled_residues": 383
+  },
+  {
+   "id": "2O16",
+   "title": "Crystal structure of a putative acetoin utilization protein (AcuB) from Vibrio cholerae",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 320,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-12-12",
+   "cath": [
+    "3.10.580.10"
+   ],
+   "pfam": [
+    "PF00571"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2O16.cif",
+   "sha256": "787b39d7bd90b68690db9bcf7811f8f40b9dd1ae9d7dc09125c23350ddde8342",
+   "bytes": 293282,
+   "modelled_residues": 267
+  },
+  {
+   "id": "2O6F",
+   "title": "Structure of metal- free rTp34 from Treponema pallidum",
+   "keywords": "MEMBRANE PROTEIN, PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.63,
+   "residues": 378,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2006-12-26",
+   "cath": [
+    "2.60.40.2480"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2O6F.cif",
+   "sha256": "aac4d07e2845d4f8171a67e1ee3a1ccdf049604f9904a8def3468b23378c8726",
+   "bytes": 339377,
+   "modelled_residues": 314
+  },
+  {
+   "id": "2O7A",
+   "title": "T4 lysozyme C-terminal fragment",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.84,
+   "residues": 124,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-10",
+   "cath": [
+    "1.10.530.40"
+   ],
+   "pfam": [],
+   "ec": [
+    "3.2.1.17"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2O7A.cif",
+   "sha256": "03df16d3c852fe375a2f84fdd7fefcfa042319025dc90a3b873d43717c76160a",
+   "bytes": 342249,
+   "modelled_residues": 115
+  },
+  {
+   "id": "2OYA",
+   "title": "Crystal structure analysis of the dimeric form of the SRCR domain of mouse MARCO",
+   "keywords": "LIGAND BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.77,
+   "residues": 204,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-17",
+   "cath": [
+    "3.10.250.10"
+   ],
+   "pfam": [
+    "PF00530"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2OYA.cif",
+   "sha256": "c155c6dc51ac435da04629eab8c51010457e41564d543cff41a2d2668e0293bb",
+   "bytes": 238282,
+   "modelled_residues": 204
+  },
+  {
+   "id": "2P3H",
+   "title": "Crystal structure of the CorC_HlyC domain of a putative Corynebacterium glutamicum hemolysin",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 101,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-10",
+   "cath": [
+    "3.30.465.10"
+   ],
+   "pfam": [
+    "PF03471"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2P3H.cif",
+   "sha256": "8a323b0d67594bc48b864af648091547568c41f125e4a2f0af982b2e2950c719",
+   "bytes": 170620,
+   "modelled_residues": 98
+  },
+  {
+   "id": "2PBC",
+   "title": "FK506-binding protein 2",
+   "keywords": "ISOMERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 408,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-04-10",
+   "cath": [
+    "3.10.50.40"
+   ],
+   "pfam": [
+    "PF00254"
+   ],
+   "ec": [
+    "5.2.1.8"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2PBC.cif",
+   "sha256": "2debfe76cb02330818c2d0445b3132aab80331612a120d808b588542eb2e6ae3",
+   "bytes": 665913,
+   "modelled_residues": 398
+  },
+  {
+   "id": "2PTZ",
+   "title": "Crystal Structure of the T. brucei enolase complexed with phosphonoacetohydroxamate (PAH), His156-out conformation",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 432,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-20",
+   "cath": [
+    "3.20.20.120",
+    "3.30.390.10"
+   ],
+   "pfam": [
+    "PF00113",
+    "PF03952"
+   ],
+   "ec": [
+    "4.2.1.11"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2PTZ.cif",
+   "sha256": "9a122e0f297eb78218909f7df70604e546de920bebbc0306b95a34781f09fddf",
+   "bytes": 763789,
+   "modelled_residues": 431
+  },
+  {
+   "id": "2Q12",
+   "title": "Crystal Structure of BAR domain of APPL1",
+   "keywords": "PROTEIN TRANSPORT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.79,
+   "residues": 265,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-08-14",
+   "cath": [
+    "1.20.1270.60"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2Q12.cif",
+   "sha256": "17746a78d618e34bd82be1ff62374fc8cea0ce2cd31864ce1110e2de1bd812c8",
+   "bytes": 263454,
+   "modelled_residues": 231
+  },
+  {
+   "id": "2QSW",
+   "title": "Crystal structure of C-terminal domain of ABC transporter / ATP-binding protein from Enterococcus faecalis",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 100,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-08-21",
+   "cath": [
+    "3.30.70.260"
+   ],
+   "pfam": [
+    "PF09383"
+   ],
+   "ec": [
+    "3.6.3"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2QSW.cif",
+   "sha256": "1bc5afcd4b13ecd20227a738f9a80379628ac5c6038fa0cdec3be8a969bea40d",
+   "bytes": 234698,
+   "modelled_residues": 89
+  },
+  {
+   "id": "2QV5",
+   "title": "Crystal structure of uncharacterized protein ATU2773 from Agrobacterium tumefaciens C58",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 522,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-08-21",
+   "cath": [
+    "3.20.20.370"
+   ],
+   "pfam": [
+    "PF04748"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2QV5.cif",
+   "sha256": "94bf991dcbcc8fadc3b4222d91a678279553f50381917697b46c4ac9feec9159",
+   "bytes": 449305,
+   "modelled_residues": 492
+  },
+  {
+   "id": "2R32",
+   "title": "Crystal Structure of human GITRL variant",
+   "keywords": "IMMUNE SYSTEM",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.95,
+   "residues": 166,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-20",
+   "cath": [
+    "1.20.5.170",
+    "2.60.120.40"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2R32.cif",
+   "sha256": "2ef63c32efd3c3ba4d7f464a22955be40869833a290cbf1c88d6132e48162f19",
+   "bytes": 176245,
+   "modelled_residues": 140
+  },
+  {
+   "id": "2VVW",
+   "title": "Structure of Vaccinia virus protein A52",
+   "keywords": "VIRAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 324,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-08-26",
+   "cath": [
+    "1.10.437.20"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2VVW.cif",
+   "sha256": "94cd77231b9eb06ca50367526d65668307e757f23da7b89921751618adfdb29d",
+   "bytes": 536426,
+   "modelled_residues": 300
+  },
+  {
+   "id": "2WJ5",
+   "title": "Rat alpha crystallin domain",
+   "keywords": "CHAPERONE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.12,
+   "residues": 101,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-11",
+   "cath": [
+    "2.60.40.790"
+   ],
+   "pfam": [
+    "PF00011"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2WJ5.cif",
+   "sha256": "cd1ef99bf6085a518ef4c98577ddc205ece9b693fb2f00e9ae4157aa5ad4408c",
+   "bytes": 245311,
+   "modelled_residues": 96
+  },
+  {
+   "id": "2XSQ",
+   "title": "Crystal structure of human Nudix motif 16 (NUDT16) in complex with IMP and magnesium",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.72,
+   "residues": 217,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-17",
+   "cath": [
+    "3.90.79.10"
+   ],
+   "pfam": [
+    "PF22327"
+   ],
+   "ec": [
+    "3.6.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2XSQ.cif",
+   "sha256": "dcca69598ca943be684358b8e4a8d1f8c8e86aa57598b209550f18ebbdfb24ad",
+   "bytes": 251459,
+   "modelled_residues": 179
+  },
+  {
+   "id": "2XVS",
+   "title": "Crystal structure of human TTC5 (Strap) C-terminal OB domain",
+   "keywords": "ANTITUMOR PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 166,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-17",
+   "cath": [
+    "2.40.50.550"
+   ],
+   "pfam": [
+    "PF16669"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2XVS.cif",
+   "sha256": "0636cb6bf75794cc75e923e9cbc0f68bcdf0d25d4e45a44fde298c0537d30585",
+   "bytes": 310073,
+   "modelled_residues": 166
+  },
+  {
+   "id": "2YD6",
+   "title": "Crystal structure of the N-terminal Ig1-2 module of Human Receptor Protein Tyrosine Phosphatase Delta",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.35,
+   "residues": 212,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-04-13",
+   "cath": [
+    "2.60.40.10"
+   ],
+   "pfam": [
+    "PF07679"
+   ],
+   "ec": [
+    "3.1.3.48"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2YD6.cif",
+   "sha256": "0345e51de2a8d708eca5933dda1bf83b36947861cf73e3d6fc053de6d729bbf1",
+   "bytes": 426186,
+   "modelled_residues": 195
+  },
+  {
+   "id": "2YJ3",
+   "title": "Conformational changes in the catalytic domain of the CPx-ATPase CopB- B upon nucleotide binding",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.2,
+   "residues": 263,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-05-30",
+   "cath": [
+    "3.40.1110.10",
+    "3.40.50.1000"
+   ],
+   "pfam": [
+    "PF00702"
+   ],
+   "ec": [
+    "3.6.3.10"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2YJ3.cif",
+   "sha256": "8527c5c036134208c8e117b2b93cef41fce81bc537a8225dc65cba2c70d19fd4",
+   "bytes": 379252,
+   "modelled_residues": 236
+  },
+  {
+   "id": "2YJL",
+   "title": "Structural characterization of a secretin pilot protein from the type III secretion system (T3SS) of Pseudomonas aeruginosa",
+   "keywords": "LIPID BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.81,
+   "residues": 375,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-08-10",
+   "cath": [
+    "2.60.40.2990"
+   ],
+   "pfam": [
+    "PF09619"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2YJL.cif",
+   "sha256": "0035c5e1375f73ecc8624277acdd05de8571cfacf5c3eb1d2f9ef54d92f88971",
+   "bytes": 579181,
+   "modelled_residues": 327
+  },
+  {
+   "id": "2Z5Y",
+   "title": "Crystal Structure of Human Monoamine Oxidase A (G110A) with Harmine",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.17,
+   "residues": 513,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-04-01",
+   "cath": [
+    "3.50.50.60",
+    "3.90.660.10",
+    "6.10.250.130"
+   ],
+   "pfam": [
+    "PF01593"
+   ],
+   "ec": [
+    "1.4.3.4"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2Z5Y.cif",
+   "sha256": "19e736ffdc62e59ef0dc62ba91f169dffe34542a403dfbd81a4ff0e3fc03ce97",
+   "bytes": 519110,
+   "modelled_residues": 513
+  },
+  {
+   "id": "2ZQM",
+   "title": "Crystal structure of the prefoldin beta subunit from Thermococcus strain KS-1",
+   "keywords": "CHAPERONE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 117,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-08-26",
+   "cath": [
+    "1.10.287.370"
+   ],
+   "pfam": [
+    "PF01920"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/2ZQM.cif",
+   "sha256": "9c77deb93466865d54f325666478fe60789257c183346e46461995fad7b57425",
+   "bytes": 160467,
+   "modelled_residues": 114
+  },
+  {
+   "id": "3AMR",
+   "title": "Crystal Structures of Bacillus subtilis Alkaline Phytase in Complex with Ca2+, Co2+, Ni2+, Mg2+ and myo-Inositol Hexasulfate",
+   "keywords": "Hydrolase/HYDROLASE INHIBITOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.25,
+   "residues": 355,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-04-13",
+   "cath": [
+    "2.120.10.30"
+   ],
+   "pfam": [],
+   "ec": [
+    "3.1.3.8"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3AMR.cif",
+   "sha256": "7e60a3dfc7d1a507a8b1018e00047a4927893e77823c704165383a5d5bb41bd2",
+   "bytes": 786368,
+   "modelled_residues": 352
+  },
+  {
+   "id": "3B9W",
+   "title": "The 1.3 A resolution structure of Nitrosomonas europaea Rh50 and mechanistic implications for NH3 transport by Rhesus family proteins",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 407,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-20",
+   "cath": [
+    "1.10.3430.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3B9W.cif",
+   "sha256": "207750240c1bf2e99a8e75986cb3af1c338c3ebe09f836d289158424a644df9b",
+   "bytes": 656753,
+   "modelled_residues": 362
+  },
+  {
+   "id": "3BCW",
+   "title": "Crystal structure of a duf861 family protein with a rmlc-like cupin fold (bb1179) from bordetella bronchiseptica rb50 at 1.60 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 246,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-27",
+   "cath": [
+    "2.60.120.10"
+   ],
+   "pfam": [
+    "PF05899"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3BCW.cif",
+   "sha256": "6326d4e59e581be168bf5de7d0efa29375d04cdbf79cf8983dca8bc38a5c4996",
+   "bytes": 298656,
+   "modelled_residues": 233
+  },
+  {
+   "id": "3BDE",
+   "title": "Crystal structure of a dabb family protein with a ferredoxin-like fold (mll5499) from mesorhizobium loti maff303099 at 1.79 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.79,
+   "residues": 240,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-27",
+   "cath": [
+    "3.30.70.100"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3BDE.cif",
+   "sha256": "c1790c0e4bcdd9b28358657b8f36819871075d554b8860f6e44b06dceeb423d9",
+   "bytes": 270763,
+   "modelled_residues": 195
+  },
+  {
+   "id": "3BE3",
+   "title": "Crystal structure of a protein belonging to pfam DUF1653 from Bordetella bronchiseptica",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.04,
+   "residues": 182,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2007-11-27",
+   "cath": [
+    "2.30.30.320"
+   ],
+   "pfam": [
+    "PF07866"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3BE3.cif",
+   "sha256": "b13e7be3ae011dd15a8cbff5f1751839620e65860ba78a4980a27306a1ccf1a2",
+   "bytes": 193747,
+   "modelled_residues": 151
+  },
+  {
+   "id": "3C2C",
+   "title": "REFINEMENT OF THE CRYSTAL STRUCTURE OF OXIDIZED RHODOSPIRILLUM RUBRUM CYTOCHROME C2",
+   "keywords": "ELECTRON TRANSPORT PROTEIN (CYTOCHROME)",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.68,
+   "residues": 112,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "1984-02-02",
+   "cath": [
+    "1.10.760.10"
+   ],
+   "pfam": [
+    "PF00034"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3C2C.cif",
+   "sha256": "0b9305b9193d56ed3c5cbc3aee97c576c97c7e52a939d0d5c86bd4e1bfcabaf1",
+   "bytes": 167702,
+   "modelled_residues": 112
+  },
+  {
+   "id": "3C90",
+   "title": "The 1.25 A Resolution Structure of Phosphoribosyl-ATP Pyrophosphohydrolase from Mycobacterium tuberculosis, crystal form II",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.79,
+   "residues": 368,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-04-01",
+   "cath": [
+    "1.10.287.1080"
+   ],
+   "pfam": [
+    "PF01503"
+   ],
+   "ec": [
+    "3.6.1.31"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3C90.cif",
+   "sha256": "fa690a16466337a35955fa56d00085675a5f0d73941df82e40481626eb2401aa",
+   "bytes": 329552,
+   "modelled_residues": 348
+  },
+  {
+   "id": "3CQN",
+   "title": "Crystal Structure of the Lipocalin domain of Violaxanthin de-epoxidase (VDE) at pH7",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 370,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-04-21",
+   "cath": [
+    "2.40.128.20"
+   ],
+   "pfam": [],
+   "ec": [
+    "1.10.99.3"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3CQN.cif",
+   "sha256": "3f99dd62997b17adc3281ff5184508e1efefca68af2c4a59746d2cabb03bdd01",
+   "bytes": 332324,
+   "modelled_residues": 323
+  },
+  {
+   "id": "3F2E",
+   "title": "Crystal structure of Yellowstone SIRV coat protein C-terminus",
+   "keywords": "VIRAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.668,
+   "residues": 100,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-04-21",
+   "cath": [
+    "1.20.58.800"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3F2E.cif",
+   "sha256": "d49a78c0b996d821fe131142a80d7eb101fc068434883dcd6666d029e87f7dc6",
+   "bytes": 117118,
+   "modelled_residues": 83
+  },
+  {
+   "id": "3F85",
+   "title": "Structure of fusion complex of homo trimeric major pilin subunits CfaB of CFA/I fimbirae from ETEC E. coli",
+   "keywords": "CELL ADHESION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 463,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-11",
+   "cath": [
+    "2.60.40.2040"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3F85.cif",
+   "sha256": "a97ead8224838c194cb002e944201a661af24ddd09f37ebe923b2d98f0a447a3",
+   "bytes": 401301,
+   "modelled_residues": 456
+  },
+  {
+   "id": "3FDH",
+   "title": "Crystal structure of a susd/ragb family protein (bt_2033) from bacteroides thetaiotaomicron vpi-5482 at 1.75 A resolution",
+   "keywords": "SUGAR BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 499,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-12-16",
+   "cath": [
+    "1.25.40.390"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3FDH.cif",
+   "sha256": "e36e6e6dbc4617064c46087e79cd84e682aaa4f7a061b562ae0b01936a3b1e19",
+   "bytes": 498412,
+   "modelled_residues": 462
+  },
+  {
+   "id": "3FH1",
+   "title": "Crystal structure of a ntf2-like protein of unknown function (mll8193) from mesorhizobium loti at 1.60 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 129,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2008-12-23",
+   "cath": [
+    "3.10.450.50"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3FH1.cif",
+   "sha256": "feed436e58fdcdcfb510c08a9ed56edf8b4e8723f7dfaf3170030da8c0a27424",
+   "bytes": 183929,
+   "modelled_residues": 118
+  },
+  {
+   "id": "3FHD",
+   "title": "Crystal structure of the Shutoff and Exonuclease Protein from Kaposis Sarcoma Associated Herpesvirus",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.85,
+   "residues": 508,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-11-24",
+   "cath": [
+    "1.20.120.860"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3FHD.cif",
+   "sha256": "06e0149873ae295d3768eb50e1f9aa30587e435cadadba2a4313ccb91286374d",
+   "bytes": 435773,
+   "modelled_residues": 456
+  },
+  {
+   "id": "3GZM",
+   "title": "Crystal Structure of holo PfACP Reduced Monomer",
+   "keywords": "BIOSYNTHETIC PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 162,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-04-21",
+   "cath": [
+    "1.10.1200.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3GZM.cif",
+   "sha256": "1deaca42b2cc0dbb33b081b88077baecf166d1aaf3c1a2b1f7fd276655f0a003",
+   "bytes": 205438,
+   "modelled_residues": 159
+  },
+  {
+   "id": "3H05",
+   "title": "The Crystal Structure of a Putative Nicotinate-nucleotide Adenylyltransferase from Vibrio parahaemolyticus",
+   "keywords": "structural genomics, unknown function",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 354,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-04-21",
+   "cath": [
+    "3.40.50.620"
+   ],
+   "pfam": [
+    "PF01467"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3H05.cif",
+   "sha256": "4f7e3e10a79f65adb460d478205e20d54d7e320b299737f61b99e1ffb5fc4796",
+   "bytes": 344599,
+   "modelled_residues": 318
+  },
+  {
+   "id": "3ICL",
+   "title": "X-Ray Structure of Protein (EAL/GGDEF domain protein) from M.capsulatus, Northeast Structural Genomics Consortium Target McR174C",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 342,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-04",
+   "cath": [
+    "3.30.70.270"
+   ],
+   "pfam": [
+    "PF00990"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3ICL.cif",
+   "sha256": "82c109b747754238a4216f3894a7e348d3d3b82874c61aeefef680e106ec81a6",
+   "bytes": 539325,
+   "modelled_residues": 312
+  },
+  {
+   "id": "3IEE",
+   "title": "Crystal structure of an alpha helical protein (BF3319) from Bacteroides fragilis NCTC 9343 at 1.70 A resolution",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 270,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-11",
+   "cath": [
+    "1.20.120.930",
+    "1.20.58.820"
+   ],
+   "pfam": [
+    "PF20893",
+    "PF22219"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3IEE.cif",
+   "sha256": "f594613fd64155329f550c11bd5d65e815dc6866fd7b9242abb2a0081405e0ac",
+   "bytes": 319931,
+   "modelled_residues": 247
+  },
+  {
+   "id": "3IHS",
+   "title": "Crystal Structure of a Phosphocarrier Protein HPr from Bacillus anthracis str. Ames",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.15,
+   "residues": 212,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-11",
+   "cath": [
+    "3.30.1340.10"
+   ],
+   "pfam": [
+    "PF00381"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3IHS.cif",
+   "sha256": "423e7cf0190e0365f8a6a3c2c5753db071e537b816ac4295061c4a117a404646",
+   "bytes": 352335,
+   "modelled_residues": 161
+  },
+  {
+   "id": "3IHU",
+   "title": "Crystal structure of DNA binding protein (YP_298823.1) from Ralstonia eutropha JMP134 at 1.92 A resolution",
+   "keywords": "TRANSCRIPTION REGULATOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.92,
+   "residues": 444,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-08-11",
+   "cath": [
+    "1.10.10.10",
+    "1.20.120.530"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3IHU.cif",
+   "sha256": "f37e30cebfa7e57be6bd8fbbc8aae8f5195fecd85ffea3f86c303e4ddb7c2107",
+   "bytes": 400458,
+   "modelled_residues": 399
+  },
+  {
+   "id": "3JYZ",
+   "title": "Crystal structure of Pseudomonas aeruginosa (strain: Pa110594) typeIV pilin in space group P41212",
+   "keywords": "STRUCTURAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.55,
+   "residues": 150,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-11-24",
+   "cath": [
+    "3.30.700.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3JYZ.cif",
+   "sha256": "f9bb63be016121b6508e7cac0c03ae7fc65db5c8ea90adf9c761f468439e6a1d",
+   "bytes": 284713,
+   "modelled_residues": 147
+  },
+  {
+   "id": "3KGY",
+   "title": "Crystal structure of Putative dihydrofolate reductase (YP_001636057.1) from CHLOROFLEXUS AURANTIACUS J-10-FL at 1.50 A resolution",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 462,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-11-24",
+   "cath": [
+    "3.40.430.10"
+   ],
+   "pfam": [
+    "PF01872"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3KGY.cif",
+   "sha256": "721578600e9fe07257a7b739611af7f20f9aec80c3288671ad5f65608390448d",
+   "bytes": 531089,
+   "modelled_residues": 420
+  },
+  {
+   "id": "3KKZ",
+   "title": "Crystal structure of the Q5LES9_BACFN protein from Bacteroides fragilis. Northeast Structural Genomics Consortium Target BfR250.",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.677,
+   "residues": 534,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2009-11-24",
+   "cath": [
+    "3.40.50.150"
+   ],
+   "pfam": [
+    "PF13649"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3KKZ.cif",
+   "sha256": "bbafb6e6562b6dd4fab1669b4df5bf7dbd63e1ad32e02b4386583ab1d6c6dd3a",
+   "bytes": 944020,
+   "modelled_residues": 496
+  },
+  {
+   "id": "3KM5",
+   "title": "Crystal Structure Analysis of the K2 Cleaved Adhesin Domain of Lys-gingipain (Kgp)",
+   "keywords": "CELL INVASION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 360,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-03-31",
+   "cath": [
+    "2.60.120.200"
+   ],
+   "pfam": [
+    "PF07675"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3KM5.cif",
+   "sha256": "11a5ea2e17fa2260339275fb266875b0e24c4bb3cc10c7e9310c6dcf01d9f87b",
+   "bytes": 374873,
+   "modelled_residues": 352
+  },
+  {
+   "id": "3KMA",
+   "title": "Crystal Structure of vSET under Condition A",
+   "keywords": "VIRAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 238,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-10",
+   "cath": [
+    "2.170.270.10"
+   ],
+   "pfam": [
+    "PF00856"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3KMA.cif",
+   "sha256": "8adaf31b8bb83932cf0bcccfc7f9d8eac14d9607f443ff08503bbd92635ec6ae",
+   "bytes": 235703,
+   "modelled_residues": 210
+  },
+  {
+   "id": "3KZ5",
+   "title": "Structure of cdomain",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.58,
+   "residues": 156,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-03-31",
+   "cath": [
+    "6.10.140.1550"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3KZ5.cif",
+   "sha256": "568dd71369325f1b2bdc71e0c7e3b498ca006ba374dfb91e48ff5c6d82e8202d",
+   "bytes": 176789,
+   "modelled_residues": 142
+  },
+  {
+   "id": "3LW3",
+   "title": "Crystal structure of HP0420-homologue from Helicobacter felis",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 290,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-04-07",
+   "cath": [
+    "3.10.129.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3LW3.cif",
+   "sha256": "e607c2acb21448dbd959b1b42d9521253875f0887f35b2d77c6f988580cd896c",
+   "bytes": 267041,
+   "modelled_residues": 258
+  },
+  {
+   "id": "3M6J",
+   "title": "Crystal structure of unknown function protein from Leptospirillum rubarum",
+   "keywords": "structural genomics, unknown function",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 580,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-03-31",
+   "cath": [
+    "1.20.1260.40"
+   ],
+   "pfam": [
+    "PF18536"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3M6J.cif",
+   "sha256": "afa173cf27508b87a03fa97b24c682cd679231087f62c5ef9e8556546aa1f54e",
+   "bytes": 530969,
+   "modelled_residues": 518
+  },
+  {
+   "id": "3NEQ",
+   "title": "Crystal structure of the chimeric muscarinic toxin MT7 with loop 3 from MT1",
+   "keywords": "TOXIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.25,
+   "residues": 132,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-08-24",
+   "cath": [
+    "2.10.60.10"
+   ],
+   "pfam": [
+    "PF21947"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3NEQ.cif",
+   "sha256": "d1ba45400bf217b9f3c831cbf8a7c91242e13e0cf38526b1d29b94a3cea8b629",
+   "bytes": 338457,
+   "modelled_residues": 132
+  },
+  {
+   "id": "3NQH",
+   "title": "Crystal structure of a glycosyl hydrolase (BT_2959) from BACTEROIDES THETAIOTAOMICRON VPI-5482 at 2.11 A resolution",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.11,
+   "residues": 441,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-07-28",
+   "cath": [
+    "2.115.10.20",
+    "2.60.120.260"
+   ],
+   "pfam": [
+    "PF04616"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3NQH.cif",
+   "sha256": "25db44da852cf976a310c9aaa8acd8cb32b865c133bc4a46b42ba45158c9cd87",
+   "bytes": 747618,
+   "modelled_residues": 426
+  },
+  {
+   "id": "3NZT",
+   "title": "2.0 Angstrom Crystal structure of Glutamate--Cysteine Ligase (gshA) ftom Francisella tularensis in Complex with AMP",
+   "keywords": "LIGASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 525,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-07-28",
+   "cath": [
+    "3.30.590.20"
+   ],
+   "pfam": [
+    "PF04262"
+   ],
+   "ec": [
+    "6.3.2.2"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3NZT.cif",
+   "sha256": "7b64606dc3af639b546a8384841a752dba855fb5b6f07be560ab6d53698ede38",
+   "bytes": 899182,
+   "modelled_residues": 498
+  },
+  {
+   "id": "3P9Z",
+   "title": "Crystal structure of uroporphyrinogen-III synthetase from Helicobacter pylori 26695",
+   "keywords": "LIGASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.1,
+   "residues": 229,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-03",
+   "cath": [
+    "3.40.50.10090"
+   ],
+   "pfam": [
+    "PF02602"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3P9Z.cif",
+   "sha256": "ca8eb63e327110ed1e2b03535755344bff10a567211eb63a657246d52cf8f7b1",
+   "bytes": 236984,
+   "modelled_residues": 210
+  },
+  {
+   "id": "3PE7",
+   "title": "Oligogalacturonate lyase in complex with manganese",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 388,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-03",
+   "cath": [
+    "2.130.10.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3PE7.cif",
+   "sha256": "36f961166cd80f0de1a0158d1ec588902953970e4c1f1c5aff185c05d94cdb44",
+   "bytes": 418917,
+   "modelled_residues": 376
+  },
+  {
+   "id": "3PF0",
+   "title": "Crystal structure of an Imelysin-like protein (Psyc_1802) from PSYCHROBACTER ARCTICUM 273-4 at 2.15 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.15,
+   "residues": 364,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2010-11-10",
+   "cath": [
+    "1.20.1420.20"
+   ],
+   "pfam": [
+    "PF09375"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3PF0.cif",
+   "sha256": "06dee2ac7fec3399883d0957f9b148a89a39f00ce32aecb8e7116ed748446ef3",
+   "bytes": 528862,
+   "modelled_residues": 311
+  },
+  {
+   "id": "3Q6B",
+   "title": "The high-resolution and new form crystal structure of BamA POTRA4-5 from E.coli",
+   "keywords": "PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.5,
+   "residues": 189,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-08-10",
+   "cath": [
+    "3.10.20.310"
+   ],
+   "pfam": [
+    "PF07244"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3Q6B.cif",
+   "sha256": "a227708b898d1501b2a939f6dcbcc6a281b0cfadc68a1bb5478ff63b24450f7d",
+   "bytes": 313330,
+   "modelled_residues": 155
+  },
+  {
+   "id": "3QTA",
+   "title": "Crystal structure of a CheC-like protein (rrnAC0528) from Haloarcula marismortui ATCC 43049 at 2.00 A resolution",
+   "keywords": "ATTRACTANT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 466,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2011-04-06",
+   "cath": [
+    "3.40.1550.10"
+   ],
+   "pfam": [
+    "PF13690"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3QTA.cif",
+   "sha256": "41c1f86125f00d4fd1d16cd18751acb1db6d0e04b8eed13effb82f956487ea3b",
+   "bytes": 715315,
+   "modelled_residues": 394
+  },
+  {
+   "id": "3TOJ",
+   "title": "Structure of the SPRY domain of human Ash2L",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.07,
+   "residues": 426,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-01-25",
+   "cath": [
+    "2.60.120.920"
+   ],
+   "pfam": [
+    "PF00622"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3TOJ.cif",
+   "sha256": "d3bb499657e283716bfb5bc892f62e63ca32d7e7cd3302a2d798c79cec7dffae",
+   "bytes": 668635,
+   "modelled_residues": 393
+  },
+  {
+   "id": "3UMZ",
+   "title": "Crystal Structure of the human MDC1 FHA Domain",
+   "keywords": "PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 226,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-01-25",
+   "cath": [
+    "2.60.200.20"
+   ],
+   "pfam": [
+    "PF00498"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3UMZ.cif",
+   "sha256": "ee941e66ce31c1bca12aad63a83d30489f1aa77deecdcff372a64114dd4d9667",
+   "bytes": 228374,
+   "modelled_residues": 210
+  },
+  {
+   "id": "3VCX",
+   "title": "Crystal structure of a putative glyoxalase/bleomycin resistance protein from Rhodopseudomonas palustris CGA009",
+   "keywords": "STRUCTURAL GENOMICS, UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.39,
+   "residues": 328,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-01-18",
+   "cath": [
+    "3.30.720.110",
+    "3.30.720.120"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/3VCX.cif",
+   "sha256": "2ded6314dd2da863c7c751af950058f22b64c139f0421e94495854a9e64dea7e",
+   "bytes": 503196,
+   "modelled_residues": 239
+  },
+  {
+   "id": "4A14",
+   "title": "HUMAN KIF7, A KINESIN INVOLVED IN HEDGEHOG SIGNALLING",
+   "keywords": "MOTOR PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 344,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-01-25",
+   "cath": [
+    "3.40.850.10"
+   ],
+   "pfam": [
+    "PF00225"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4A14.cif",
+   "sha256": "328dea2dcc4e85205467b860f2a5fbcdda15a28ff16522db606efc26071e0276",
+   "bytes": 562182,
+   "modelled_residues": 296
+  },
+  {
+   "id": "4A4Y",
+   "title": "Structure of the Cytosolic Domain of the Shigella T3SS component MxiG",
+   "keywords": "PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.57,
+   "residues": 146,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-01-25",
+   "cath": [
+    "2.60.200.50"
+   ],
+   "pfam": [
+    "PF09480"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4A4Y.cif",
+   "sha256": "3e40f19b2fcdbb6aa696eec1005fcf17140d4f780315ec1dbaa232a73f269a61",
+   "bytes": 275986,
+   "modelled_residues": 128
+  },
+  {
+   "id": "4BFC",
+   "title": "Crystal structure of the C-terminal CMP-Kdo binding domain of WaaA from Acinetobacter baumannii",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 235,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-04-02",
+   "cath": [
+    "3.40.50.2000"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4BFC.cif",
+   "sha256": "86e272f9ffcc94a4a93bbdd90a405c7c4b5bfe1310210eaa6e9d0cab42e77b45",
+   "bytes": 243021,
+   "modelled_residues": 193
+  },
+  {
+   "id": "4BHQ",
+   "title": "Structure of the periplasmic domain of the PilN type IV pilus biogenesis protein from Thermus thermophilus",
+   "keywords": "CELL ADHESION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.05,
+   "residues": 326,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-20",
+   "cath": [
+    "3.30.70.2830"
+   ],
+   "pfam": [
+    "PF18222"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4BHQ.cif",
+   "sha256": "978f7c66b0d1cf22553dfe48a30d578da19880d50569a7a0886d53448950a825",
+   "bytes": 243432,
+   "modelled_residues": 218
+  },
+  {
+   "id": "4CD5",
+   "title": "The structure of GH26 beta-mannanase CjMan26C from Cellvibrio japonicus in complex with ManMIm",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.1,
+   "residues": 419,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-04-02",
+   "cath": [
+    "3.20.20.80"
+   ],
+   "pfam": [
+    "PF02156"
+   ],
+   "ec": [
+    "3.2.1.78"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4CD5.cif",
+   "sha256": "c177441a945fe9a91be13d53592d02e89e6a27d636309d0a94b36484e0eae31e",
+   "bytes": 754999,
+   "modelled_residues": 367
+  },
+  {
+   "id": "4CDP",
+   "title": "Improved coordinates for Escherichia coli O157:H7 heme degrading enzyme ChuS.",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.45,
+   "residues": 354,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "3.40.1570.10"
+   ],
+   "pfam": [
+    "PF05171"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4CDP.cif",
+   "sha256": "5595fc5847435189c0c032f6461542af88718b4f9bcf0fa5a7e5f1a41b3d179a",
+   "bytes": 674249,
+   "modelled_residues": 333
+  },
+  {
+   "id": "4CV7",
+   "title": "Crystal structure of Rhodococcus equi VapB",
+   "keywords": "TOXIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 113,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-04-02",
+   "cath": [
+    "2.40.128.480"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4CV7.cif",
+   "sha256": "9f6fda317633b7e2a8ab00885d4e868a5bfbbe5e793b49ceca58a4892673dc4a",
+   "bytes": 242867,
+   "modelled_residues": 111
+  },
+  {
+   "id": "4DZD",
+   "title": "Crystal structure of the CRISPR-associated protein Cas6e from Escherichia coli str. K-12",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.999,
+   "residues": 218,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-03-06",
+   "cath": [
+    "3.30.70.1200",
+    "3.30.70.1210"
+   ],
+   "pfam": [
+    "PF08798"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4DZD.cif",
+   "sha256": "00b35c6525739c75b9c9666d34e8bf281d2fd0c95cc11e23c9045739ee3eab90",
+   "bytes": 223056,
+   "modelled_residues": 193
+  },
+  {
+   "id": "4EBG",
+   "title": "Crystal structure of a DUF4467 family protein (SAV0303) from Staphylococcus aureus subsp. aureus Mu50 at 1.35 A resolution",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.2,
+   "residues": 202,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-05-23",
+   "cath": [
+    "3.10.450.560"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4EBG.cif",
+   "sha256": "9300298cbfb2078dd699dde44807706d6e8836b75f4a13f0b024e0ffd488cba0",
+   "bytes": 444924,
+   "modelled_residues": 190
+  },
+  {
+   "id": "4ESP",
+   "title": "Crystal Structure of Peanut Allergen Ara h 5",
+   "keywords": "ALLERGEN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.1,
+   "residues": 130,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-03-06",
+   "cath": [
+    "3.30.450.30"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4ESP.cif",
+   "sha256": "43888f59307f37031bf467ec54b17c6125ac65d345b845feb1db189987c19437",
+   "bytes": 302200,
+   "modelled_residues": 130
+  },
+  {
+   "id": "4EVU",
+   "title": "Crystal structure of C-terminal domain of putative periplasmic protein ydgH from S. enterica",
+   "keywords": "Structural Genomics, Unknown Function",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.45,
+   "residues": 144,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-05-30",
+   "cath": [
+    "3.30.1660.10"
+   ],
+   "pfam": [
+    "PF07338"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4EVU.cif",
+   "sha256": "6fb86b6fdfdad1df7616bd1fb0144d078dee7b800c4f2d56aead7573e907013a",
+   "bytes": 293134,
+   "modelled_residues": 127
+  },
+  {
+   "id": "4EXJ",
+   "title": "Crystal structure of glutathione s-transferase like protein lelg_03239 (target efi-501752) from lodderomyces elongisporus",
+   "keywords": "Structural Genomics, Unknown Function",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.64,
+   "residues": 476,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-05-23",
+   "cath": [
+    "1.20.1050.10",
+    "3.40.30.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4EXJ.cif",
+   "sha256": "bc04ce859b5472f119f86a28395ded1d379fb615e8ee9bcd20e2f9e2a2e14827",
+   "bytes": 462420,
+   "modelled_residues": 443
+  },
+  {
+   "id": "4EXO",
+   "title": "Revised, rerefined crystal structure of PDB entry 2QHK, methyl accepting chemotaxis protein",
+   "keywords": "SIGNALING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 146,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-05-30",
+   "cath": [
+    "3.30.450.20"
+   ],
+   "pfam": [
+    "PF17200"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4EXO.cif",
+   "sha256": "9b19a0f58539a33e8fe9f80f0dca09807c35f3f337c302670caa34d3bc387680",
+   "bytes": 193143,
+   "modelled_residues": 142
+  },
+  {
+   "id": "4EYC",
+   "title": "Crystal structure of the cathelin-like domain of human cathelicidin LL-37 (hCLD)",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 214,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-02-27",
+   "cath": [
+    "3.10.450.10"
+   ],
+   "pfam": [
+    "PF00666"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4EYC.cif",
+   "sha256": "0128f31658fbc2e231952da5d2fec95c2a6deaabe12a8dab1c84ec24a326af48",
+   "bytes": 221434,
+   "modelled_residues": 202
+  },
+  {
+   "id": "4FUV",
+   "title": "Crystal Structure of Acinetobacter baumannii CarO",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.151,
+   "residues": 233,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-07-10",
+   "cath": [
+    "2.40.160.170"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4FUV.cif",
+   "sha256": "53756cd3eac000c2ad38784b0dd6e764a4870ea020cffa9d3326ef3f066fbaef",
+   "bytes": 405958,
+   "modelled_residues": 213
+  },
+  {
+   "id": "4G26",
+   "title": "Crystal Structure of proteinaceous RNase P 1 (PRORP1) from A. thaliana with Ca",
+   "keywords": "RNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 501,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-09-26",
+   "cath": [
+    "1.25.40.10",
+    "3.40.50.11980"
+   ],
+   "pfam": [
+    "PF16953"
+   ],
+   "ec": [
+    "3.1.26.5"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4G26.cif",
+   "sha256": "c34668e4f1be84c6da740f490ec152b91ca90fc80c399cc723ecb5885ebc69ea",
+   "bytes": 687155,
+   "modelled_residues": 476
+  },
+  {
+   "id": "4H3T",
+   "title": "Crystal structure of CRISPR-associated protein Cse1 from Acidimicrobium ferrooxidans",
+   "keywords": "CELL INVASION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.03,
+   "residues": 543,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-09-26",
+   "cath": [
+    "1.10.132.100"
+   ],
+   "pfam": [
+    "PF09481"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4H3T.cif",
+   "sha256": "ec03cd57fc2ccee4343dac52627ae6444f39a91fff674e074f8f976a57a8a466",
+   "bytes": 854501,
+   "modelled_residues": 512
+  },
+  {
+   "id": "4H89",
+   "title": "The Structure of a GCN5-Related N-Acetyltransferase from Kribbella flavida",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.37,
+   "residues": 173,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2012-10-10",
+   "cath": [
+    "3.40.630.30"
+   ],
+   "pfam": [
+    "PF00583"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4H89.cif",
+   "sha256": "fa6bfc1661b9f39591b7e89b93785b64c1ed26f202e20b375d14079b02df8496",
+   "bytes": 373107,
+   "modelled_residues": 163
+  },
+  {
+   "id": "4HKE",
+   "title": "Crystal Structure of MoxT of Bacillus anthracis",
+   "keywords": "TOXIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.87,
+   "residues": 240,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "2.30.30.110"
+   ],
+   "pfam": [
+    "PF02452"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4HKE.cif",
+   "sha256": "e4b8ea043ca15631cef6e6726437f994c8ecedc3262d49a9041afc6bc37d7a2c",
+   "bytes": 254220,
+   "modelled_residues": 240
+  },
+  {
+   "id": "4HO1",
+   "title": "The Crystal structure of Haemophilus influenzae O-acetylserine sulfhydrylase at 1.85A resolution",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.856,
+   "residues": 316,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "3.40.50.1100"
+   ],
+   "pfam": [
+    "PF00291"
+   ],
+   "ec": [
+    "2.5.1.47"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4HO1.cif",
+   "sha256": "73532cb621f0cac07e83f5f15035525e9a1b244e9d7e5fcf129a352c08fd75fb",
+   "bytes": 317517,
+   "modelled_residues": 309
+  },
+  {
+   "id": "4I6R",
+   "title": "High Resolution Crystal Structure of the Wild-Type Restriction-Modification Controller Protein C.Esp1396I (Triclinic form)",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.38,
+   "residues": 164,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "1.10.260.40"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4I6R.cif",
+   "sha256": "ff4020e3356bb4480c31e32dd70fd3381f2c65d3a0066e3989b8a4a5d5934843",
+   "bytes": 314732,
+   "modelled_residues": 154
+  },
+  {
+   "id": "4IIL",
+   "title": "Crystal Structure of RfuA (TP0298) of T. pallidum Bound to Riboflavin",
+   "keywords": "MEMBRANE PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 346,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-02-27",
+   "cath": [
+    "3.40.50.2300"
+   ],
+   "pfam": [
+    "PF02608"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4IIL.cif",
+   "sha256": "e2a4d337ff5f9da5174e1ae3676f634d1ada985c7adc4975927a57808de40b51",
+   "bytes": 909254,
+   "modelled_residues": 314
+  },
+  {
+   "id": "4IKV",
+   "title": "Crystal structure of peptide transporter POT",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 507,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-07-10",
+   "cath": [
+    "1.20.1250.20"
+   ],
+   "pfam": [
+    "PF00854"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4IKV.cif",
+   "sha256": "dd2c9a3cef69ed401c292b6c67f1a94d34253d7ffe7e47d3d288fdb2cc2a38bc",
+   "bytes": 779940,
+   "modelled_residues": 492
+  },
+  {
+   "id": "4INW",
+   "title": "Structure of Pheromone-binding protein 1 in complex with (11Z,13Z)-hexadecadienal",
+   "keywords": "pheromone-binding protein",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.14,
+   "residues": 140,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-03-06",
+   "cath": [
+    "1.10.238.20"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4INW.cif",
+   "sha256": "3b73ef282d1b8855c02910502b73280a00d4a66bb0a81022c9648feb907ce2bb",
+   "bytes": 300801,
+   "modelled_residues": 140
+  },
+  {
+   "id": "4JKZ",
+   "title": "Crystal structure of ms6564 from mycobacterium smegmatis",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 194,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-06-26",
+   "cath": [
+    "1.10.357.10"
+   ],
+   "pfam": [
+    "PF00440",
+    "PF16859"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4JKZ.cif",
+   "sha256": "a3d9d89d57feec85818180abde07e30e020b34ebf5d045d2b779f15804db49a6",
+   "bytes": 192257,
+   "modelled_residues": 179
+  },
+  {
+   "id": "4JOB",
+   "title": "Crystal structure of human lysophosphatidic acid phosphatase type 6 complexed with L-(+)-tartrate",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.171,
+   "residues": 396,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-07-10",
+   "cath": [
+    "3.40.50.1240"
+   ],
+   "pfam": [
+    "PF00328"
+   ],
+   "ec": [
+    "3.1.3.2"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4JOB.cif",
+   "sha256": "3860f625e23c922c81c5aa1e4fe1f0c446354937d2f5ad03d5b6dede5ef4acd2",
+   "bytes": 614656,
+   "modelled_residues": 369
+  },
+  {
+   "id": "4KAG",
+   "title": "Crystal structure analysis of a single amino acid deletion mutation in EGFP",
+   "keywords": "FLUORESCENT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.12,
+   "residues": 236,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-06",
+   "cath": [
+    "2.40.155.10"
+   ],
+   "pfam": [
+    "PF01353"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4KAG.cif",
+   "sha256": "9b7d937c2950bafd9e492f23bd567ba09587dee25e23d02755a54a63a46ae326",
+   "bytes": 491808,
+   "modelled_residues": 224
+  },
+  {
+   "id": "4KOQ",
+   "title": "Crystal Structure of WHY3 from Arabidopsis thaliana",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.85,
+   "residues": 180,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "2.30.31.10"
+   ],
+   "pfam": [
+    "PF08536"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4KOQ.cif",
+   "sha256": "f6df97603a711cfddb0d72201da056190b14e29a2b07a53a0881a3286ed5f775",
+   "bytes": 321191,
+   "modelled_residues": 169
+  },
+  {
+   "id": "4LJ1",
+   "title": "RipD (Rv1566c) from Mycobacterium tuberculosis: a non-catalytic NlpC/p60 domain protein with two penta-peptide repeat units (PVQQA-PVQPA)",
+   "keywords": "CELL INVASION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.17,
+   "residues": 147,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-06",
+   "cath": [
+    "3.90.1720.10"
+   ],
+   "pfam": [
+    "PF00877"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4LJ1.cif",
+   "sha256": "bda2e0ec9d776c08f47d26614e9e98fc876816cfc871e779644608eeeac7f2d9",
+   "bytes": 266519,
+   "modelled_residues": 135
+  },
+  {
+   "id": "4M1X",
+   "title": "Tetrameric ring structure of 201phi2-1p060 from Pseudomonas phage 201phi2-1",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.3,
+   "residues": 396,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-06",
+   "cath": [
+    "3.30.1360.240"
+   ],
+   "pfam": [
+    "PF20764"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4M1X.cif",
+   "sha256": "bc2d460635fa123d45b63687b9da1bb1f2f5b2a94427731e395a21116784a988",
+   "bytes": 911379,
+   "modelled_residues": 289
+  },
+  {
+   "id": "4N6A",
+   "title": "Soybean Serine Acetyltransferase Apoenzyme",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.75,
+   "residues": 572,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "1.10.3130.10",
+    "2.160.10.10"
+   ],
+   "pfam": [],
+   "ec": [
+    "2.3.1.30"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4N6A.cif",
+   "sha256": "ac365e111a8a3310740523fe3eb77167c219bde7d521277300d8915ede625737",
+   "bytes": 793903,
+   "modelled_residues": 484
+  },
+  {
+   "id": "4N6K",
+   "title": "Crystal structure of a TRAP periplasmic solute binding protein from Desulfovibrio salexigens DSM2638, Target EFI-510113 (Desal_0342), complex with diglycerolphosphate",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.2,
+   "residues": 351,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-13",
+   "cath": [
+    "3.40.190.170"
+   ],
+   "pfam": [
+    "PF03480"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4N6K.cif",
+   "sha256": "8398c3a784190d6e9c230ac0de1cacf8cd649f08faf6be048bf529bc43490e87",
+   "bytes": 790430,
+   "modelled_residues": 311
+  },
+  {
+   "id": "4NLC",
+   "title": "Crystal structure of the catalytic core of RRP6 from Trypanosoma brucei, mutant C496S",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.15,
+   "residues": 373,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-03-26",
+   "cath": [
+    "1.10.150.80",
+    "3.30.420.10"
+   ],
+   "pfam": [
+    "PF00570",
+    "PF01612"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4NLC.cif",
+   "sha256": "4c6649880ef43f3ec7bfe8eafbb576cb428f09b7190258b5777d8b2dae8fa9fe",
+   "bytes": 599153,
+   "modelled_residues": 355
+  },
+  {
+   "id": "4O65",
+   "title": "Crystal structure of the cupredoxin domain of amoB from Nitrosocaldus yellowstonii",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.796,
+   "residues": 166,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-04-02",
+   "cath": [
+    "2.60.120.570"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4O65.cif",
+   "sha256": "b539f421d03d3590f29ec563ce4d8524a3744998fe57e0df3262e005156458bc",
+   "bytes": 318694,
+   "modelled_residues": 153
+  },
+  {
+   "id": "4OVJ",
+   "title": "Extracellular solute-binding protein family 1 from Alicyclobacillus acidocaldarius subsp. acidocaldarius DSM 446",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 418,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2013-11-06",
+   "cath": [
+    "3.40.190.10"
+   ],
+   "pfam": [
+    "PF01547"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4OVJ.cif",
+   "sha256": "a919de23e9bf0fe1bf16f381aec8e49f18a328fb71e40903ee8c62727c9f5c5c",
+   "bytes": 760690,
+   "modelled_residues": 389
+  },
+  {
+   "id": "4P27",
+   "title": "Structure of Schistosoma mansoni venom allergen-like protein 4 (SmVAL4)",
+   "keywords": "ALLERGEN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.16,
+   "residues": 162,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-06",
+   "cath": [
+    "3.40.33.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4P27.cif",
+   "sha256": "8a0f8e4d029465c153b8ff7d11a46015d81bbd233a5047cc18c150cfb3e23513",
+   "bytes": 196590,
+   "modelled_residues": 155
+  },
+  {
+   "id": "4PHJ",
+   "title": "The Structural Basis of Differential Inhibition of Human Calpain by Indole and Phenyl alpha-Mercaptoacrylic Acids: Human unliganded protein",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 346,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-13",
+   "cath": [
+    "1.10.238.10"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4PHJ.cif",
+   "sha256": "94734ef13cce9e23bb9f1efa62bd2c11829242709f81da7c42b39e0dd56a8e61",
+   "bytes": 706517,
+   "modelled_residues": 346
+  },
+  {
+   "id": "4QOS",
+   "title": "CRYSTAL STRUCTURE OF PSPF(1-265) E108Q MUTANT bound to ADP",
+   "keywords": "TRANSCRIPTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.42,
+   "residues": 265,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-06",
+   "cath": [
+    "1.10.8.60",
+    "3.40.50.300"
+   ],
+   "pfam": [
+    "PF00158",
+    "PF25601"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4QOS.cif",
+   "sha256": "30b637e2cfd05303aeb08867b778e99884f87f5b267eb04a3510fb5552b93028",
+   "bytes": 485633,
+   "modelled_residues": 241
+  },
+  {
+   "id": "4TZC",
+   "title": "Crystal Structure of Murine Cereblon in Complex with Thalidomide",
+   "keywords": "LIGASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.88,
+   "residues": 432,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-08-06",
+   "cath": [
+    "2.170.150.20"
+   ],
+   "pfam": [
+    "PF03226"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4TZC.cif",
+   "sha256": "0387398667c254178b0d34729327f8994a361b673957337b337a6e04f5b3d536",
+   "bytes": 700511,
+   "modelled_residues": 391
+  },
+  {
+   "id": "4U5U",
+   "title": "IMPORTIN-ALPHA MINOR NLS SITE INHIBITOR",
+   "keywords": "TRANSPORT PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.96,
+   "residues": 426,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2015-05-13",
+   "cath": [
+    "1.25.10.10"
+   ],
+   "pfam": [
+    "PF00514",
+    "PF01749",
+    "PF16186"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4U5U.cif",
+   "sha256": "f7b083e2d180974f40db06b76dad9294797a07f361e5e01c910f888f78b1d931",
+   "bytes": 415269,
+   "modelled_residues": 426
+  },
+  {
+   "id": "4X0J",
+   "title": "Trypanosoma brucei haptoglobin-haemoglobin receptor",
+   "keywords": "PROTEIN TRANSPORT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.85,
+   "residues": 530,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2014-12-24",
+   "cath": [
+    "1.20.1260.80"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4X0J.cif",
+   "sha256": "7f631c236ab951dacc3565ce9687021674b6911ff409058e39a8ca3ba8e1e1c8",
+   "bytes": 472609,
+   "modelled_residues": 523
+  },
+  {
+   "id": "4X5P",
+   "title": "Crystal structure of FimH in complex with a benzoyl-amidophenyl alpha-D-mannopyranoside",
+   "keywords": "SUGAR BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 0.997,
+   "residues": 160,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2015-05-20",
+   "cath": [
+    "2.60.40.1090"
+   ],
+   "pfam": [
+    "PF09160"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4X5P.cif",
+   "sha256": "68cf7f00b9bfb3a506ef9256998243d05b46c60359283673845186b38d9da795",
+   "bytes": 493773,
+   "modelled_residues": 158
+  },
+  {
+   "id": "4YIV",
+   "title": "Crystal structure of engineered TgAMA1 lacking the DII loop",
+   "keywords": "IMMUNE SYSTEM",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.93,
+   "residues": 419,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2015-05-20",
+   "cath": [
+    "3.50.4.10"
+   ],
+   "pfam": [
+    "PF02430"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4YIV.cif",
+   "sha256": "fff892e91cd627ca6c6cc7e25c4799bbdc9e79f419f1d2f3892b4ee1476619c9",
+   "bytes": 404742,
+   "modelled_residues": 374
+  },
+  {
+   "id": "4ZJU",
+   "title": "Structure of a NADH-dependent enoyl-ACP reductase from Acinetobacter baumannii in complex with NAD",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.2,
+   "residues": 275,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2015-05-13",
+   "cath": [
+    "3.40.50.720"
+   ],
+   "pfam": [
+    "PF13561"
+   ],
+   "ec": [
+    "1.3.1.9"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/4ZJU.cif",
+   "sha256": "950d26c9359102f696ab8043fcfbc991c19c1ed7d24638ba9235f9ac4ac246f2",
+   "bytes": 543052,
+   "modelled_residues": 260
+  },
+  {
+   "id": "5C17",
+   "title": "Crystal structure of the mercury-bound form of MerB2",
+   "keywords": "LYASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.24,
+   "residues": 209,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2016-02-03",
+   "cath": [
+    "3.30.450.410"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5C17.cif",
+   "sha256": "c4e6e17d29b33242247210e722aac3fd2452b0473b35c3567e2b0620d8140786",
+   "bytes": 570685,
+   "modelled_residues": 206
+  },
+  {
+   "id": "5COF",
+   "title": "Crystal structure of Uncharacterised protein Q1R1X2 from Escherichia coli UTI89",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.35,
+   "residues": 173,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2016-02-03",
+   "cath": [
+    "1.20.120.450"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5COF.cif",
+   "sha256": "53b3c6726c13cc65e3bddccbe6b5b89e6b00f32c0bee674e7cb06c2ce49e66e8",
+   "bytes": 691628,
+   "modelled_residues": 167
+  },
+  {
+   "id": "5G1E",
+   "title": "The complex structure of syntenin-1 PDZ domain with c-terminal extension",
+   "keywords": "SIGNALING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.92,
+   "residues": 402,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2016-11-23",
+   "cath": [
+    "2.30.42.10"
+   ],
+   "pfam": [
+    "PF00595"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5G1E.cif",
+   "sha256": "839d11c7dbd6bdd6bbce109ce26e3d47cc2d4455d8633cd5e195b7b08581ef39",
+   "bytes": 322009,
+   "modelled_residues": 333
+  },
+  {
+   "id": "5H7E",
+   "title": "Crystal Structure of native drCPDase",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.6,
+   "residues": 182,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-09-27",
+   "cath": [
+    "3.90.1140.10"
+   ],
+   "pfam": [],
+   "ec": [
+    "3.1.4"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5H7E.cif",
+   "sha256": "54899cf953bff85e64dfd2b3230e1f447e7e3436228eafd1948031144b70daf7",
+   "bytes": 342398,
+   "modelled_residues": 182
+  },
+  {
+   "id": "5HQH",
+   "title": "1.32 Angstrom Crystal Structure of Ybbr like Domain of lmo2119 Protein from Listeria monocytogenes.",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.32,
+   "residues": 109,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2016-02-03",
+   "cath": [
+    "2.170.120.30"
+   ],
+   "pfam": [
+    "PF07949"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5HQH.cif",
+   "sha256": "bc43daea619cf015eb5a242d1e3b3abc2cd9f5b4accb61dd23a69cd75b45c721",
+   "bytes": 244230,
+   "modelled_residues": 96
+  },
+  {
+   "id": "5LAU",
+   "title": "Oceanobacillus iheyensis macrodomain mutant G37V with ADPR",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.35,
+   "residues": 208,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-05-03",
+   "cath": [
+    "3.40.220.10"
+   ],
+   "pfam": [
+    "PF01661"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5LAU.cif",
+   "sha256": "8b47320f584cefbe3dda88696f2f0983af5a4abc356f66ed6fcca562a31145fc",
+   "bytes": 391081,
+   "modelled_residues": 186
+  },
+  {
+   "id": "5LZN",
+   "title": "-TIP microtubule-binding domain",
+   "keywords": "STRUCTURAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 119,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-10-04",
+   "cath": [
+    "3.10.20.360"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5LZN.cif",
+   "sha256": "78aee1e18f09a5766156ad9d0277443e1644b55f54bce181d41bfc4c0d55a33b",
+   "bytes": 236319,
+   "modelled_residues": 111
+  },
+  {
+   "id": "5Q22",
+   "title": "PanDDA analysis group deposition -- Crystal Structure of DCLRE1A in complex with FMOPL000728a",
+   "keywords": "CELL CYCLE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.18,
+   "residues": 343,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2018-08-08",
+   "cath": [
+    "3.40.50.12650",
+    "3.60.15.10"
+   ],
+   "pfam": [
+    "PF07522"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5Q22.cif",
+   "sha256": "0a0a67b5a7639d1a2405ac2f48923db077a65e9c964624a1bc81b7c265e30ee8",
+   "bytes": 643404,
+   "modelled_residues": 341
+  },
+  {
+   "id": "5TC6",
+   "title": "Crystal structure of human 5'-deoxy-5'-methylthioadenosine phosphorylase in complex with propylthio-immucillin-A",
+   "keywords": "TRANSFERASE/TRANSFERASE INHIBITOR",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.48,
+   "residues": 297,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-10-11",
+   "cath": [
+    "3.40.50.1580"
+   ],
+   "pfam": [
+    "PF01048"
+   ],
+   "ec": [
+    "2.4.2.28"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5TC6.cif",
+   "sha256": "a11e2c0cf0a7f826ac6f2a28b2088a78a1cd654f0ae972b8dcb4f833029446f3",
+   "bytes": 328890,
+   "modelled_residues": 273
+  },
+  {
+   "id": "5TK2",
+   "title": "Crystal Structure of Uncharacterized Cupredoxin-like domain protein from Bacillus anthracis",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 400,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2016-11-16",
+   "cath": [
+    "2.60.40.420"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5TK2.cif",
+   "sha256": "c5df55e80e0da42ad691a076c282658d0eda03de31570d1f5f9af0ed392da9ca",
+   "bytes": 654039,
+   "modelled_residues": 347
+  },
+  {
+   "id": "5TZD",
+   "title": "Structure of the WT S. venezulae BldD-(CTD-c-di-GMP)2 assembly intermediate",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.749,
+   "residues": 364,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-04-19",
+   "cath": [
+    "1.10.10.1930"
+   ],
+   "pfam": [
+    "PF21179"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5TZD.cif",
+   "sha256": "1e0a36eafcaef71ca3bb7448212cca9acc1b26fc342ad2952b454bed7e81a415",
+   "bytes": 805389,
+   "modelled_residues": 296
+  },
+  {
+   "id": "5V7M",
+   "title": "PCNA mutant L126A/I128A Protein Defective in Gene Silencing",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.93,
+   "residues": 265,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2018-03-14",
+   "cath": [
+    "3.70.10.10"
+   ],
+   "pfam": [
+    "PF00705",
+    "PF02747"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5V7M.cif",
+   "sha256": "f0073b23347db322ac106fee199a4d8ae74de915ef27f4589e005a05c7d231ae",
+   "bytes": 470338,
+   "modelled_residues": 255
+  },
+  {
+   "id": "5YZP",
+   "title": "Crystal structure of p204 HINa domain",
+   "keywords": "IMMUNE SYSTEM",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.581,
+   "residues": 210,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2018-12-19",
+   "cath": [
+    "2.40.50.140"
+   ],
+   "pfam": [
+    "PF02760"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/5YZP.cif",
+   "sha256": "f3afe3693da64b479a38fe6ec61df8ae33c2ed511106bda534bd7f60be2ee56a",
+   "bytes": 385122,
+   "modelled_residues": 195
+  },
+  {
+   "id": "6ANJ",
+   "title": "Synaptotagmin-7, C2A domain",
+   "keywords": "PROTEIN BINDING",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.698,
+   "residues": 148,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2017-09-20",
+   "cath": [
+    "2.60.40.150"
+   ],
+   "pfam": [
+    "PF00168"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6ANJ.cif",
+   "sha256": "6828bfa77f5365cd77da113a4390f316941801083a52c3aaa44cb946e830886c",
+   "bytes": 428457,
+   "modelled_residues": 138
+  },
+  {
+   "id": "6EKZ",
+   "title": "Direct-evolutioned unspecific peroxygenase from Agrocybe aegerita, in complex with propranolol",
+   "keywords": "OXIDOREDUCTASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.08,
+   "residues": 328,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2018-12-12",
+   "cath": [
+    "1.10.489.10"
+   ],
+   "pfam": [
+    "PF01328"
+   ],
+   "ec": [
+    "1.11.2.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6EKZ.cif",
+   "sha256": "807770d75c42316f6c11e7f1dc5a4530626f88929f8c48eb61a7a2fd4503c6e4",
+   "bytes": 424075,
+   "modelled_residues": 325
+  },
+  {
+   "id": "6I3H",
+   "title": "Crystal structure of influenza A virus M1 N-terminal domain (G18A mutation)",
+   "keywords": "VIRAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.9,
+   "residues": 354,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2019-09-18",
+   "cath": [
+    "1.10.10.180"
+   ],
+   "pfam": [
+    "PF00598"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6I3H.cif",
+   "sha256": "f44dd654457da2ef54c5bc43315ed1f93303e4153a19701dd32a02491aabf413",
+   "bytes": 533676,
+   "modelled_residues": 322
+  },
+  {
+   "id": "6J3P",
+   "title": "Crystal structure of the human GCN5 bromodomain in complex with compound (R,R)-36n",
+   "keywords": "TRANSFERASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.598,
+   "residues": 270,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2019-05-01",
+   "cath": [
+    "1.20.920.10"
+   ],
+   "pfam": [
+    "PF00439"
+   ],
+   "ec": [
+    "2.3.1",
+    "2.3.1.48"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6J3P.cif",
+   "sha256": "a07a4ff63bb71af25fb33b5d633fa5e5b5f482ade424047cdceab777f93416ac",
+   "bytes": 283276,
+   "modelled_residues": 211
+  },
+  {
+   "id": "6KD6",
+   "title": "Shuguo PWWP domain",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.58,
+   "residues": 340,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2020-07-01",
+   "cath": [
+    "2.30.30.140"
+   ],
+   "pfam": [
+    "PF00855"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6KD6.cif",
+   "sha256": "cf09d5a851b62d10f25ba4111db1d8f383c2efec85771409349747e0ec80e72c",
+   "bytes": 360433,
+   "modelled_residues": 325
+  },
+  {
+   "id": "6KOS",
+   "title": "Crystal structure of SUWA (Super WA20), a hyper-stable de novo protein with a dimeric bisecting topology",
+   "keywords": "DE NOVO PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.0,
+   "residues": 408,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2020-01-29",
+   "cath": [
+    "1.20.1480.30"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6KOS.cif",
+   "sha256": "a908b5b73525f1add1cf99dcc0591e6dd7b044ed2f8deb83b98f82ec14f80d8a",
+   "bytes": 702428,
+   "modelled_residues": 390
+  },
+  {
+   "id": "6MM2",
+   "title": "Carbon regulatory PII-like protein SbtB from Cyanobium sp. 7001 bound to ATP and calcium",
+   "keywords": "SIGNALING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.04,
+   "residues": 104,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2019-09-18",
+   "cath": [
+    "3.30.70.120"
+   ],
+   "pfam": [],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/6MM2.cif",
+   "sha256": "e9d05880acad2b7fcd767eaf3c6e4e4a775775bbd00c3bdc23ed43bffd2bb3b3",
+   "bytes": 362907,
+   "modelled_residues": 99
+  },
+  {
+   "id": "7BNR",
+   "title": "Crystal structure of a ParB Q52A mutant from Myxococcus xanthus bound to CTPyS",
+   "keywords": "DNA BINDING PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.7,
+   "residues": 424,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2021-09-08",
+   "cath": [
+    "1.10.10.2830"
+   ],
+   "pfam": [
+    "PF02195",
+    "PF17762"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/7BNR.cif",
+   "sha256": "4bf6d1b2a4790fe7c2bac10a010b04bcb1ac616150b97d4f579fcab08b3c9a01",
+   "bytes": 753393,
+   "modelled_residues": 391
+  },
+  {
+   "id": "7BWH",
+   "title": "Soluble cytochrome b5 from Ramazzottius varieornatus",
+   "keywords": "ELECTRON TRANSPORT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.4,
+   "residues": 112,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2020-06-10",
+   "cath": [
+    "3.10.120.10"
+   ],
+   "pfam": [
+    "PF00173"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/7BWH.cif",
+   "sha256": "ddf377a97cb5bc7e2e210db5f3993bcf99e182c95cc22abacfe58638b9f20efe",
+   "bytes": 287983,
+   "modelled_residues": 88
+  },
+  {
+   "id": "7KOB",
+   "title": "Crystal structure of antigen 43b from Escherichia coli CFT073",
+   "keywords": "MICROBIAL PROTEIN",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 2.08,
+   "residues": 367,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2022-03-09",
+   "cath": [
+    "2.160.20.20"
+   ],
+   "pfam": [
+    "PF16168"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/7KOB.cif",
+   "sha256": "1f4534e2c4a9c0b62d9a61288588d03303f428ebda89c78eb962d3c3a192af9a",
+   "bytes": 566829,
+   "modelled_residues": 361
+  },
+  {
+   "id": "7W89",
+   "title": "The structure of Deinococcus radiodurans Yqgf",
+   "keywords": "HYDROLASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.50006105724,
+   "residues": 136,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2022-08-17",
+   "cath": [
+    "3.30.420.140"
+   ],
+   "pfam": [
+    "PF03652"
+   ],
+   "ec": [
+    "3.1"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/7W89.cif",
+   "sha256": "1f20cc0c5a9abd371688c5b06f16b23dcdb9fced9a487477fa22ea18dc4c2872",
+   "bytes": 277038,
+   "modelled_residues": 123
+  },
+  {
+   "id": "8ES5",
+   "title": "Aha1 domain protein from Pseudomonas aeruginosa",
+   "keywords": "UNKNOWN FUNCTION",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.97,
+   "residues": 330,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2023-01-11",
+   "cath": [
+    "3.30.530.20"
+   ],
+   "pfam": [
+    "PF08327"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/8ES5.cif",
+   "sha256": "4c736654b91f03d7b47e694ef4e26ebe4f4638356db8cd95bc01defa75e631a5",
+   "bytes": 570130,
+   "modelled_residues": 292
+  },
+  {
+   "id": "8T5N",
+   "title": "Crystal Structure of Glycine--tRNA ligase from Mycobacterium tuberculosis (AMP-Mg bound)",
+   "keywords": "LIGASE",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.65,
+   "residues": 476,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2023-06-28",
+   "cath": [
+    "3.30.930.10"
+   ],
+   "pfam": [
+    "PF00587",
+    "PF03129"
+   ],
+   "ec": [
+    "6.1.1.14"
+   ],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/8T5N.cif",
+   "sha256": "82db06f9126d3f9bebc982d29bc311ec264dce2970c2cdecff43a927f00f1965",
+   "bytes": 755251,
+   "modelled_residues": 398
+  },
+  {
+   "id": "8T5T",
+   "title": "Crystal structure of outer membrane lipoprotein carrier protein (LolA) from Borrelia burgdorferi (steric acid bound)",
+   "keywords": "LIPID TRANSPORT",
+   "method": "X-RAY DIFFRACTION",
+   "resolution": 1.8,
+   "residues": 208,
+   "protein_entities": 1,
+   "polymer_types": "Protein (only)",
+   "released": "2023-06-28",
+   "cath": [
+    "2.50.20.10"
+   ],
+   "pfam": [
+    "PF03548"
+   ],
+   "ec": [],
+   "set": "decoy",
+   "role": "decoy",
+   "chosen_by": "search",
+   "path": "data/structures/decoy/8T5T.cif",
+   "sha256": "ed139e73977c9ec01cbc5383c475a36b490c0581585a161dd57e2f6850c86331",
+   "bytes": 379171,
+   "modelled_residues": 195
+  }
+ ],
+ "rejected": [
+  {
+   "id": "1TAH",
+   "set": "hydrolase_sc",
+   "why": "resolution 3.0 \u00c5 is past 2.8 \u00c5"
+  },
+  {
+   "id": "1TF6",
+   "set": "zinc_finger",
+   "why": "resolution 3.1 \u00c5 is past 3.0 \u00c5"
+  },
+  {
+   "id": "2PRT",
+   "set": "zinc_finger",
+   "why": "resolution 3.15 \u00c5 is past 3.0 \u00c5"
+  },
+  {
+   "id": "5V3G",
+   "set": "zinc_finger",
+   "why": "no 3.30.160.60/PF00096 annotation (CATH [], Pfam [])"
+  },
+  {
+   "id": "1ERK",
+   "set": "kinase",
+   "why": "not in the archive"
+  },
+  {
+   "id": "1P38",
+   "set": "kinase",
+   "why": "not in the archive"
+  },
+  {
+   "id": "1UWH",
+   "set": "kinase",
+   "why": "resolution 2.95 \u00c5 is past 2.8 \u00c5"
+  }
+ ]
+}

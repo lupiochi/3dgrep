@@ -70,6 +70,11 @@ priv fn first_hit_in(report: SearchReport, id: str) -> Option<u64> {
 }
 
 /// True when every query residue is matched to the residue with its own label.
+/// A hit's z-score, or 0 when the search scored too few alignments to give one.
+priv fn z_or_zero(hit: MotifHit) -> f64 {
+    if hit.zscore is .Some(z) { z } else { 0.0 }
+}
+
 priv fn maps_onto_itself(hit: MotifHit) -> bool {
     for m in hit.matches {
         if m.query_label != m.hit_label { return false }
@@ -122,7 +127,7 @@ test "test_se3_invariance: search finds a rotated, shifted and reordered pocket 
     let n = t.uint_span(3, 8)
     let pocket = gen_pocket(mut t, n, 3)
     // The index only holds triplets inside its CA-CA window; a pocket needs one to be found.
-    if !has_triple_within(pocket, 3.2, 13.8) { return }
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.2, DEFAULT_MAX_DIST - 0.2) { return }
     let motion = gen_rigid(mut t)
     let decoy1 = gen_pocket(mut t, n + 2, 3)
     let decoy2 = moved_pocket(gen_pocket(mut t, n + 2, 3), gen_rigid(mut t))
@@ -178,7 +183,7 @@ test "test_chirality_rejection: search never reports a mirror image as a match o
     let first = t.pick(20)
     // No two residues share an amino acid, so the only possible mapping is residue i onto i.
     let pocket = with_distinct_types(gen_pocket(mut t, n, 3), first)
-    if !has_triple_within(pocket, 3.2, 13.8) { return }
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.2, DEFAULT_MAX_DIST - 0.2) { return }
     let points = frame_points(pocket, .CaCb)
     let count = points.len().to_f64()
     let c3 = smallest_scatter_eigenvalue(points)
@@ -274,7 +279,7 @@ test "search: hits come back best first, z-scores in step, and max_hits cuts the
     let first = t.pick(20)
     let pocket = with_distinct_types(gen_pocket(mut t, n, 3), first)
     // Room for 0.6 Å of distance change on either side of the index window.
-    if !has_triple_within(pocket, 3.7, 13.3) { return }
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.7, DEFAULT_MAX_DIST - 0.7) { return }
     let exact = moved_pocket(pocket, gen_rigid(mut t))
     let near = moved_pocket(jittered_pocket(mut t, pocket, 0.15), gen_rigid(mut t))
     let far = moved_pocket(jittered_pocket(mut t, pocket, 0.30), gen_rigid(mut t))
@@ -292,12 +297,15 @@ test "search: hits come back best first, z-scores in step, and max_hits cuts the
     assert !report.truncated
     assert report.hits[0].structure_id == "exact"
     assert report.hits[0].rmsd < 1.0e-4
-    assert report.hits[0].zscore > 0.0
+    // Three structures are too few alignments for a z-score, unless a pocket happened to align
+    // in many ways: either every hit has one or none has.
+    let scored_enough = report.candidates >= MIN_Z_SAMPLE
     for i in 0..3 {
         assert maps_onto_itself(report.hits[i])
+        assert (report.hits[i].zscore is .Some(_)) == scored_enough
         if i > 0 {
             assert report.hits[i - 1].rmsd <= report.hits[i].rmsd
-            assert report.hits[i - 1].zscore >= report.hits[i].zscore
+            assert z_or_zero(report.hits[i - 1]) >= z_or_zero(report.hits[i])
         }
     }
     let near_at = first_hit_in(report, "near")
@@ -317,6 +325,56 @@ test "search: hits come back best first, z-scores in step, and max_hits cuts the
     let partial = search(index, query, starved)?
     assert partial.truncated
     assert partial.seeds == 1
+}
+
+test "search: a z-score needs ten scored alignments, and then runs best hit first" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(4, 6)
+    let first = t.pick(20)
+    let pocket = with_distinct_types(gen_pocket(mut t, n, 3), first)
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.7, DEFAULT_MAX_DIST - 0.7) { return }
+    // Twelve structures: one exact copy and eleven with growing noise.
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "s00", residues: moved_pocket(pocket, gen_rigid(mut t)) }]
+    for k in 1..12 {
+        let noisy = jittered_pocket(mut t, pocket, 0.02 * k.to_f64())
+        structures.push(MotifQuery { id: if k < 10 { "s0$k" } else { "s$k" }, residues: moved_pocket(noisy, gen_rigid(mut t)) })
+    }
+    let few: Vec<MotifQuery> = [structures[0].clone(), structures[5].clone()]
+    let query = MotifQuery { id: "query", residues: pocket.clone() }
+
+    let image = build_index(structures, BuildOptions {})?
+    let report = search(IndexView.open(image.view_of())?, query, SearchOptions.new())?
+    assert report.candidates >= MIN_Z_SAMPLE
+    assert report.hits.len() == 12
+    assert report.hits[0].structure_id == "s00"
+    assert z_or_zero(report.hits[0]) > 0.0
+    for i in 0..report.hits.len() {
+        assert report.hits[i].zscore is .Some(_)
+        if i > 0 { assert z_or_zero(report.hits[i - 1]) >= z_or_zero(report.hits[i]) }
+    }
+    // The table has a number in the z column of every row, and the JSON a number too.
+    let table = render_text(query, report, 0)
+    assert table.contains("  aa_id  votes       z  mapping\n") && !table.contains("ident")
+    assert !table.contains("n/a")
+    let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
+    assert json.hits.len() == 12 && json.hits[0].zscore is .Some(z) && z > 0.0
+
+    // Two structures: the two-point +1 / -1 is not reported.
+    let small = build_index(few, BuildOptions {})?
+    let thin = search(IndexView.open(small.view_of())?, query, SearchOptions.new())?
+    assert thin.hits.len() == 2
+    if thin.candidates < MIN_Z_SAMPLE {
+        for h in thin.hits { assert h.zscore is .None }
+        // `n/a` in each row of the table, `null` in the JSON.
+        let thin_table = render_text(query, thin, 0)
+        assert thin_table.split("n/a").len() == 3
+        assert !thin_table.contains("+1.00") && !thin_table.contains("-1.00")
+        let thin_text = render_json(query, thin, 0)
+        assert thin_text.contains("null")
+        let thin_json = std.json.decode<ReportJson>(thin_text)?
+        assert thin_json.hits.len() == 2
+        for h in thin_json.hits { assert h.zscore is .None }
+    }
 }
 
 test "search: a default triad query costs at most 256 hash probes per triangle" {
@@ -416,7 +474,7 @@ test "search: the whole hit list, in order, is the same for any residue order" (
     let n = t.uint_span(3, 7)
     // Amino acids repeat freely here: tied vertex orders and alternative mappings are in play.
     let pocket = gen_pocket(mut t, n, 3)
-    if !has_triple_within(pocket, 3.7, 13.3) { return }
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.7, DEFAULT_MAX_DIST - 0.7) { return }
     // Two copies inside one structure, 300 Å apart, on chains A and B.
     let pair: Vec<ResidueFrame> = moved_pocket(pocket, gen_rigid(mut t))
     let apart = Rigid { rot: gen_rotation(mut t), shift: Vec3.new(300.0, 0.0, 0.0) }
@@ -445,6 +503,7 @@ test "search: the whole hit list, in order, is the same for any residue order" (
     for i in 0..report.hits.len() {
         assert same_hit(report.hits[i], again.hits[i], 0.0)
         assert again.hits[i].zscore == report.hits[i].zscore
+        assert (again.hits[i].zscore is .Some(_)) == (report.candidates >= MIN_Z_SAMPLE)
         // Matches are listed in the order this query was given.
         for j in 0..n {
             assert again.hits[i].matches[j].query_index == j
@@ -558,8 +617,13 @@ test "index: bad windows and duplicate ids are refused, an empty index is fine" 
     let gone = try index.structure_id(0)
     assert gone is .Err(_)
 
-    let short = try IndexView.open(b"3DGIDX02")
+    let short = try IndexView.open(b"3DGIDX03")
     assert short is .Err(_)
+    // So is one from before structure rows named their source file.
+    let older: Vec<u8> = [image.view_of()[i] for i in 0..image.len()]
+    older[7] = '2'
+    let sourceless = try IndexView.open(older)
+    assert sourceless is .Err(e) && e.why.contains("rebuild") && e.why.contains("source")
     // An image from before the bins changed is named as such, not as a foreign file.
     let old: Vec<u8> = [image.view_of()[i] for i in 0..image.len()]
     old[7] = '1'
@@ -590,7 +654,7 @@ test "index: the image does not depend on input order and gives back what went i
     let view = IndexView.open(image.view_of())?
     assert view.n_structures == k
     assert view.groups == opts.groups
-    assert view.min_dist == 3.0 && view.max_dist == 14.0
+    assert view.min_dist == 3.0 && view.max_dist == 12.0
     let g: u64 = 0
     let posted_total: u64 = 0
     for s in 0..k {

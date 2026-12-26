@@ -162,6 +162,16 @@ test "mcp: search_ligand_pocket turns the residues around a ligand into the quer
         assert mcp_text(hit, "structure")? == "small"
         assert mcp_number(hit, "rmsd")? < 1.0e-6
 
+        // The whole pocket can be asked for, and a share of it that is no share is refused.
+        let whole = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"coverage":1.0}"#)?
+        assert whole.get_view("isError") is .None
+        let whole_hit = whole.get("structuredContent")?.get("hits")?.at(0)?
+        assert mcp_text(whole_hit, "structure")? == "small" && mcp_number(whole_hit, "matched")? == 3.0
+        let no_share = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"coverage":0}"#)?
+        assert mcp_error_text(no_share)?.contains("coverage")
+        let too_much = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:HIS1,A:2,A:3,A:LEU4","coverage":1.5}"#)?
+        assert mcp_error_text(too_much)?.contains("coverage")
+
         let absent = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"ZZZ"}"#)?
         assert mcp_error_text(absent)?.contains("ZZZ")
         let tight = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":4.0}"#)?

@@ -29,3 +29,26 @@
 
 # macOS
 .DS_Store
+
+# Benchmark (bench/): the downloaded corpus, the indexes built from it and the runner's raw
+# output stay out of git. The scripts, bench/manifest.json and bench/RESULTS.md are tracked.
+/bench/data/
+/bench/*.3dg
+/bench/*.json.part
+/bench/results.json
+/bench/raw/
+/bench/tmp/
+/bench/__pycache__/
+# Third-party baselines (Folddisco, Foldseek) installed for the comparison, their indexes, and
+# the 1,000-structure corpus: all local, none of it tracked.
+/bench/bin/
+/bench/.env/
+/bench/.conda_env/
+/bench/data_1k/
+/bench/index/
+/bench/comparison.json
+!/bench/*.py
+!/bench/manifest.json
+!/bench/RESULTS.md
+!/bench/mcsa_manifest.json
+!/bench/FOLDDISCO_COMPARISON.md

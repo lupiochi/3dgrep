@@ -1,0 +1,253 @@
+namespace grep3d
+
+priv fn sgt_structure() -> Structure fails { ParseError } {
+    let data = bytes_of(sgt_excerpt())
+    parse_structure("1SGT", data.view_of())?
+}
+
+/// The residue labelled `label` among `residues`.
+priv fn heavy_residue(residues: [HeavyResidue], label: str) -> Option<HeavyResidue> {
+    for res in residues {
+        if res.label == label { return .Some(res.clone()) }
+    }
+    .None
+}
+
+/// The atom names a bond table mentions, each once, in order of first mention.
+priv fn bond_table_atoms(table: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if table.len() == 0 { return out }
+    for pair in table.split(" ") {
+        for name in pair.split("-") {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn bond_table_len(table: str) -> u64 {
+    if table.len() == 0 { 0 } else { table.split(" ").len() }
+}
+
+/// `res` with atom `name` moved by `by`.
+priv fn with_atom_moved(res: HeavyResidue, name: str, by: Vec3) -> HeavyResidue {
+    let out = res.clone()
+    for i in 0..out.atoms.len() {
+        if out.atoms[i].name == name { out.atoms[i].pos = out.atoms[i].pos.add(by) }
+    }
+    out
+}
+
+test "heavy atoms: motif residues come with three neighbours either side, in structure order" {
+    let s = sgt_structure()?
+    let triad: [str; 3] = ["A:SER195", "A:HIS57", "A:ASP102"]
+    let all = heavy_atoms_around(s, triad, FLANK_RESIDUES)
+    // 7 residues around each of the three, none shared.
+    assert all.len() == 21
+    assert all[0].label == "A:THR54" && all[3].label == "A:HIS57" && all[20].label == "A:PRO198"
+    let motif: Vec<str> = []
+    for res in all {
+        if res.motif { motif.push(res.label.clone()) }
+    }
+    assert motif.len() == 3 && motif[0] == "A:HIS57" && motif[1] == "A:ASP102" && motif[2] == "A:SER195"
+    for i in 1..all.len() { assert all[i].place == all[i - 1].place + 1 }
+
+    // Every heavy atom of each residue, backbone first, nothing twice.
+    let .Some(his) = heavy_residue(all, "A:HIS57") else {
+        assert false
+        return
+    }
+    assert his.atoms.len() == 10 && his.aa == aa_index("HIS")
+    let names: Vec<str> = [a.name.clone() for a in his.atoms]
+    for name in ["N", "CA", "C", "O", "CB", "CG", "ND1", "CD2", "CE1", "NE2"] { assert names.contains(name) }
+    let .Some(trp) = heavy_residue(all, "A:TRP103") else {
+        assert false
+        return
+    }
+    assert trp.atoms.len() == 14 && !trp.motif
+
+    // One neighbour either side; a label the structure lacks is passed over.
+    let near = heavy_atoms_around(s, ["A:HIS57", "A:TYR999", "A:SER195"], 1)
+    assert near.len() == 6
+    assert near[0].label == "A:ALA56" && near[2].label == "A:CYS58" && near[3].label == "A:ASP194"
+    let none = heavy_atoms_around(s, ["B:HIS57"], FLANK_RESIDUES)
+    assert none.len() == 0
+    let alone = heavy_atoms_around(s, ["A:HIS57"], 0)
+    assert alone.len() == 1 && alone[0].motif
+}
+
+test "heavy atoms: hydrogens, OXT and other chains are left out, and neighbours stop at the chain's end" {
+    let text: str = "HEADER    TWO CHAINS\n"
+    text.push("ATOM      1  N   ALA A   1       0.000   1.458   0.000  1.00  0.00           N\n")
+    text.push("ATOM      2  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\n")
+    text.push("ATOM      3  C   ALA A   1       1.420  -0.540   0.000  1.00  0.00           C\n")
+    text.push("ATOM      4  O   ALA A   1       2.400   0.200   0.000  1.00  0.00           O\n")
+    text.push("ATOM      5  CB  ALA A   1      -0.760  -0.530  -1.210  1.00  0.00           C\n")
+    text.push("ATOM      6  OXT ALA A   1       1.500  -1.800   0.300  1.00  0.00           O\n")
+    text.push("ATOM      7  N   SER B   2      11.500  -1.860   0.000  1.00  0.00           N\n")
+    text.push("ATOM      8  H   SER B   2      11.400  -2.800   0.000  1.00  0.00           H\n")
+    text.push("ATOM      9  CA  SER B   2      12.800  -2.500   0.000  1.00  0.00           C\n")
+    text.push("ATOM     10  HA  SER B   2      12.900  -3.100   0.900  1.00  0.00           H\n")
+    text.push("ATOM     11  C   SER B   2      13.900  -1.500   0.300  1.00  0.00           C\n")
+    text.push("ATOM     12  O   SER B   2      13.700  -0.300   0.500  1.00  0.00           O\n")
+    text.push("ATOM     13  CB  SER B   2      12.900  -3.300  -1.300  1.00  0.00           C\n")
+    text.push("ATOM     14  OG  SER B   2      12.000  -4.400  -1.300  1.00  0.00           O\n")
+    text.push("ATOM     15  HG  SER B   2      12.100  -4.900  -2.100  1.00  0.00           H\n")
+    text.push("ATOM     16  N   GLY B   3      15.100  -2.000   0.300  1.00  0.00           N\n")
+    text.push("ATOM     17  CA  GLY B   3      16.300  -1.200   0.600  1.00  0.00           C\n")
+    text.push("ATOM     18  C   GLY B   3      17.500  -2.100   0.900  1.00  0.00           C\n")
+    text.push("ATOM     19  O   GLY B   3      17.400  -3.300   0.700  1.00  0.00           O\n")
+    text.push("END\n")
+    let data = bytes_of(text)
+    let s = parse_structure("two", data.view_of())?
+    assert s.residues.len() == 3
+
+    let around = heavy_atoms_around(s, ["B:SER2"], FLANK_RESIDUES)
+    // The alanine is next in the file but on chain A: not a neighbour.
+    assert around.len() == 2
+    assert around[0].label == "B:SER2" && around[0].motif && around[0].chain == "B"
+    assert around[1].label == "B:GLY3" && !around[1].motif
+    let names: Vec<str> = [a.name.clone() for a in around[0].atoms]
+    assert names.len() == 6
+    assert !names.contains("H") && !names.contains("HA") && !names.contains("HG")
+    assert names.contains("OG")
+    let ala = heavy_atoms_around(s, ["A:ALA1"], FLANK_RESIDUES)
+    assert ala.len() == 1 && ala[0].atoms.len() == 5
+
+    assert is_drawn_atom("CH2") && is_drawn_atom("NE1") && is_drawn_atom("SD")
+    assert !is_drawn_atom("OXT") && !is_drawn_atom("H") && !is_drawn_atom("HB2") && !is_drawn_atom("ZN") && !is_drawn_atom("")
+}
+
+// Chemistry the table has to agree with: how many side-chain heavy atoms each amino acid has,
+// and how many rings its bonds close (bonds − atoms + 1 for a connected graph).
+test "bonds: all 20 side chains have the right atoms, and only HIS PHE TYR TRP PRO close rings" {
+    let names: [str; 20] = ["ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU", "MET", "ASN", "PRO", "GLN", "ARG", "SER", "THR", "VAL", "TRP", "TYR"]
+    let heavy: [u64; 20] = [1, 2, 4, 5, 7, 0, 6, 4, 5, 4, 4, 4, 3, 5, 7, 2, 3, 3, 10, 8]
+    let rings: [u64; 20] = [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 1]
+    for i in 0..20 {
+        let aa = aa_index(names[i])
+        assert aa.to_u64() == i
+        let table = side_chain_bonds(aa)
+        let atoms = bond_table_atoms(table)
+        let bonds = bond_table_len(table)
+        for name in atoms { assert is_drawn_atom(name) }
+        if i == 5 {
+            assert table.len() == 0
+            continue
+        }
+        // The table starts from CA (and a proline's ring comes back to N).
+        assert atoms.contains("CA")
+        let anchors: u64 = if atoms.contains("N") { 2 } else { 1 }
+        assert atoms.len() - anchors == heavy[i]
+        // A proline's ring is closed through the backbone's N–CA, which is in the other table.
+        let closing: u64 = if atoms.contains("N") { 1 } else { 0 }
+        assert bonds + closing + 1 - atoms.len() == rings[i]
+    }
+    assert side_chain_bonds(20).len() == 0 && side_chain_bonds(255).len() == 0
+    for name in bond_table_atoms(BACKBONE_BONDS) { assert is_drawn_atom(name) }
+    assert bond_table_len(BACKBONE_BONDS) == 3 && bond_table_len(TRACE_BONDS) == 2
+
+    // Named rings: the imidazole's five bonds and the carboxylate's fork.
+    let his = side_chain_bonds(aa_index("HIS"))
+    for bond in ["CG-ND1", "ND1-CE1", "CE1-NE2", "NE2-CD2", "CD2-CG"] { assert his.contains(bond) }
+    let asp = side_chain_bonds(aa_index("ASP"))
+    assert asp.contains("CG-OD1") && asp.contains("CG-OD2")
+    let glu = side_chain_bonds(aa_index("GLU"))
+    assert glu.contains("CD-OE1") && glu.contains("CD-OE2")
+}
+
+test "bonds: real residues draw every bond at a real length, rings closed" {
+    let s = sgt_structure()?
+    let all = heavy_atoms_around(s, ["A:HIS57", "A:ASP102", "A:SER195"], FLANK_RESIDUES)
+    // Residue: bonds expected = 3 backbone + its side chain's.
+    let expect: [(str, u64); 7] = [
+        ("A:HIS57", 10), ("A:ASP102", 7), ("A:SER195", 5), ("A:TRP103", 15),
+        ("A:PRO198", 7), ("A:GLY196", 3), ("A:LYS101", 8),
+    ]
+    for (label, count) in expect {
+        let .Some(res) = heavy_residue(all, label) else {
+            assert false
+            return
+        }
+        let bonds = residue_bonds(res)
+        assert bonds.len() == count
+        for bond in bonds {
+            let d = bond.a.dist(bond.b)
+            assert d > 1.15 && d < 1.9
+        }
+        assert backbone_trace(res).len() == 2
+    }
+
+    // The imidazole ring is a closed pentagon: each ring atom ends exactly two ring bonds.
+    let .Some(his) = heavy_residue(all, "A:HIS57") else {
+        assert false
+        return
+    }
+    let bonds = residue_bonds(his)
+    for name in ["CG", "ND1", "CE1", "NE2", "CD2"] {
+        let .Some(p) = his.atom(name) else {
+            assert false
+            return
+        }
+        let ends: u64 = 0
+        for bond in bonds {
+            if bond.a.dist(p) < 1.0e-9 || bond.b.dist(p) < 1.0e-9 { ends += 1 }
+        }
+        // CG also holds CB.
+        assert ends == (if name == "CG" { 3 } else { 2 })
+    }
+    assert his.atom("OG") is .None
+}
+
+test "bonds: atoms too far apart are not joined, inside a residue or between two" {
+    let s = sgt_structure()?
+    let all = heavy_atoms_around(s, ["A:HIS57", "A:ASP102", "A:SER195"], FLANK_RESIDUES)
+    let .Some(his) = heavy_residue(all, "A:HIS57") else {
+        assert false
+        return
+    }
+    // NE2 flung 40 Å away: its two ring bonds go, the other eight stay.
+    let broken = with_atom_moved(his, "NE2", Vec3.new(40.0, 0.0, 0.0))
+    assert residue_bonds(broken).len() == 8
+    // A little stretch is still a bond; past 2.1 Å it is not. A serine's OG hangs off CB alone.
+    let .Some(ser) = heavy_residue(all, "A:SER195") else {
+        assert false
+        return
+    }
+    let .Some(cb) = ser.atom("CB") else {
+        assert false
+        return
+    }
+    let .Some(og) = ser.atom("OG") else {
+        assert false
+        return
+    }
+    let along = og.sub(cb).scale(1.0 / og.dist(cb))
+    let short = with_atom_moved(ser, "OG", along.scale(2.0 - og.dist(cb)))
+    let long = with_atom_moved(ser, "OG", along.scale(2.2 - og.dist(cb)))
+    assert residue_bonds(ser).len() == 5
+    assert residue_bonds(short).len() == 5
+    assert residue_bonds(long).len() == 4
+
+    // Peptide bonds: 57→58 is one; 60→98 are neighbours in the list but 30 residues apart in
+    // space; and nothing joins a residue to one that is not next.
+    let at: Option<u64> = for i in 0..all.len() {
+        if all[i].label == "A:HIS57" { break .Some(i) }
+    } else { .None }
+    let .Some(i) = at else {
+        assert false
+        return
+    }
+    assert all[i + 1].label == "A:CYS58" && all[i + 3].label == "A:SER60" && all[i + 4].label == "A:THR98"
+    let .Some(joint) = peptide_bond(all[i], all[i + 1]) else {
+        assert false
+        return
+    }
+    assert joint.a.dist(joint.b) > 1.25 && joint.a.dist(joint.b) < 1.42
+    assert peptide_bond(all[i + 3], all[i + 4]) is .None
+    assert peptide_bond(all[i], all[i + 2]) is .None
+    assert peptide_bond(all[i + 1], all[i]) is .None
+    let other = all[i + 1].clone()
+    other.chain = "B"
+    assert peptide_bond(all[i], other) is .None
+}

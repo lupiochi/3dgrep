@@ -264,3 +264,121 @@ operator. MCP without `--root` follows links but reads regular files only.
 - `blood lint --dead` also lists definitions with no caller and ones only tests reach.
 - `tui.TestApp`: `app.contains(text)`, `app.row(i)`, and `app.ansi_str()` for what is sent to
   the terminal, where bold is SGR `1`, dim SGR `2` and a colour `38;2;R;G;B`.
+
+## Milestone 7: side chains in the viewer, recursive indexing, the benchmark
+
+Where a number below differs from an earlier section (the window, the file magic), this
+section is the current one.
+
+### Index and CLI
+
+- File magic `3DGIDX03`; `01` and `02` are refused with a message to rebuild. A structure row
+  is 24 bytes and carries a third string id: the path the structure was read from, as typed
+  (relative stays relative). `MotifHit.source` is that path; `--json` prints it as `source`.
+  No side-chain atom went into the index.
+- `3dgrep index DIR` walks the folders below `DIR` (`walk_structure_files`, depth ≤ 64). A
+  name starting with `.` is skipped, file or folder. A symbolic link is neither followed nor
+  read: an entry whose kind the listing gave as `Other` is asked with `Fs.lstat`.
+- z-score: none when fewer than `MIN_Z_SAMPLE = 10` alignments were scored. Text table `n/a`,
+  JSON `null` (CLI and MCP share `report.blood`).
+- Hit table columns: `rmsd maxdev match aa_id votes z`. `aa_id` (was `ident`) is the share of
+  matched residues with the same amino acid, `3/3` in the CLI and `100%` in the viewer;
+  `match` is residues matched of residues asked.
+- The index is memory-mapped by a query (`Fs.mmap_ro_os`), so a query process costs the
+  search plus about 4 ms, and the first run after a build pays for the pages it touches.
+
+### Heavy atoms in `--tui`
+
+- `heavy_atoms_around(structure, labels, FLANK_RESIDUES = 3)` in `cif.blood` is pure: the
+  motif residues plus three to each side on the same chain, with `N CA C O` and the standard
+  side-chain heavy atoms (`is_drawn_atom`: no hydrogens, no `OXT`), each once per residue.
+- `bonds.blood` holds the bond table as text per amino acid (`side_chain_bonds(aa)`, e.g.
+  `"CA-CB CB-CG CG-ND1 ..."`), `BACKBONE_BONDS`, and `TRACE_BONDS` for flanking residues. A
+  bond is drawn only when both atoms are there and under `MAX_BOND_LENGTH = 2.1` Å; a peptide
+  bond `C(i)-N(i+1)` only under `MAX_PEPTIDE_LENGTH = 1.8` Å, so a chain break stays open.
+- The viewer reads a hit's source file the first time the hit is opened
+  (`ViewerState.load_open`), through the same guarded reader as everything else (regular
+  file, bounded size). No file, or no usable atoms: the hit is drawn from the indexed CA–CB
+  stubs and the legend says `[stubs: no file]`.
+- Frame: `MotifHit.transform` takes query coordinates into the hit's frame, so the scene is
+  the hit's frame and the query's atoms are the ones moved. Same superposition as moving the
+  hit onto the query, with the hit's own coordinates left as in its file.
+- Keys: `b` atoms / stubs, `c` flanking backbone on / off (on at start, dim). Legend tags
+  `[atoms+context]`, `[atoms]`, `[stubs]`, `[stubs: no file]`. Query bold cyan, hit bold
+  amber, three depth bands.
+- The cursor starts on the first hit that is not the query finding itself (same structure
+  name and RMSD under `SELF_HIT_RMSD = 1e-3`), when there are two hits or more.
+
+### Partial matching (`--coverage`)
+
+- `SearchOptions.coverage` in `(0, 1]`; `residues_needed(n, coverage)` rounds the share up
+  and never goes below 3. At 1.0 the search is the one from Milestone 6, path for path.
+- Below 1.0: seeds of a structure are ranked by pair support (`seeds_by_support`), the best
+  `SEEDS_GROWN_PER_STRUCTURE = 24` are grown, a query residue with no partner in tolerance is
+  passed over, `trim_mapping` drops the worst-fitting residue until the rest is within
+  `--max-rmsd`, and two drafts that share `SAME_PLACEMENT_PAIRS = 3` pairs are one site.
+- Order: residues matched, descending, then RMSD. The z-score is over
+  `rmsd − max_rmsd × (matched − needed)`, so one more residue outweighs any RMSD difference.
+- Defaults: 1.0 for `--residues` / `search_3d_motif`, `POCKET_COVERAGE = 0.3` for `--ligand`
+  / `search_ligand_pocket`.
+
+### Benchmark (`bench/`, numbers in `bench/RESULTS.md`)
+
+256 RCSB structures: 13 PA-clan and 12 SB-clan serine peptidases, 8 α/β-hydrolases as a
+control, 25 Cys2His2 zinc fingers, 20 kinases, 178 decoys from 207 CATH superfamilies.
+Apple M4 Pro, release build.
+
+| | before | after |
+| --- | --- | --- |
+| pocket matching: 1IEP + STI, exact | 4/20 kinases, 566 ms | 14/20, no other structure, 168 ms |
+| 1IEP + STI, `--group` | 4/20, 22.2 s, seed cap hit | 20/20 + 1 other, 1078 ms |
+| 1ATP + ATP, exact | 1/20, 517 ms | 12/20, no other structure, 173 ms |
+| 1ATP + ATP, `--group` | 1/20, 18.9 s | 13/20 + 1 other, 1032 ms |
+| default window 14 → 12 Å: index | 508.8 MiB, 9.94 s, 2.79 GiB peak | 249.5 MiB, 4.17 s, 1.53 GiB peak |
+| `--groups` index | 831.3 MiB, 21.99 s, 5.09 GiB | 406.7 MiB, 9.42 s, 2.63 GiB |
+| triad 1SGT; zinc finger 4 / 3 residues | 25/25 + 5; 25/25 + 0; 25/25 + 1 | the same |
+| STI exact; `--group` | 14/20 + 0; 20/20 + 1 | 14/20 + 0, 139 ms; 19/20 + 1, 612 ms |
+| ATP exact; `--group` | 12/20 + 0; 13/20 + 1 | 11/20 + 0, 146 ms; 10/20 + 3, 577 ms |
+
+- The first four rows are the partial-matching change, measured on the 14 Å index; the rest
+  is the window change with partial matching in place.
+- `DEFAULT_MAX_DIST = 12.0`: the index stores `[2.0, 13.5]` Å, a query takes triangles from
+  `[3.0, 12.0]`. Triplets grow with about the sixth power of the upper end. 10 Å halves the
+  index again and refuses the triad and both zinc-finger queries.
+- Coverage 0.3 and the budget of 24 were chosen on this corpus. Budget 6: faster, `--group`
+  ATP ranking worse. Budget 64: nothing more found, twice the time. Offering passed-over
+  residues a second time: no more residues matched, 213 → 589 ms; removed.
+- Triad at defaults: PA 13/13, SB 12/12, five decoys at 1.07–1.27 Å against a worst true hit
+  of 0.886 Å; `--max-rmsd 1.0` leaves none. Search p50 0.95 ms. Three-bin probing for
+  three-residue queries was not needed and not added.
+- Handedness: the bit did not decide anything in this benchmark. The triad query's volume
+  (−59.7 Å³) is inside the margin (129.5 Å³ at tolerance 1.25), so both signs are probed. By
+  the key's definition the 12 subtilisin triads have the opposite sign to trypsin's and the
+  α/β-hydrolase triads mostly the same sign; a strict bit would lose the subtilisins. The
+  α/β-hydrolase triads fit trypsin's better mirrored than not (8 of 8) and are kept out by
+  the His–acid CA-CA distance, 1.5–2.1 Å shorter, which is beyond the neighbouring bin.
+- Build: parsing and hashing go through `std.tasks.par_map` in batches of 64
+  (`PoolTasks`, thread count from `BLOOD_THREADS`, default the CPU count), but
+  `encode_index` (copy, one sort of all postings, tables, file image) is one thread and
+  dominates: 10.49 s with one thread against 10.03 s with twelve at 14 Å. Peak memory is
+  about six times the file.
+- Folddisco and Foldseek were not installed. The runner's code for them ran only against
+  stand-in scripts.
+
+### Language and lint
+
+- `priv` methods are visible in their own file only; `priv` free functions in every file of
+  the package, so their names must be unique across it.
+- No `std.f64.nan()` (`0.0 / 0.0`), no `ceil` (round up by hand).
+- An empty list needs its element type where it is bound: `let xs: Vec<f64> = []`.
+- Lint rules met this milestone: `unmarked_copy` (a small struct or enum whose fields are all
+  `Copy` and that lacks `@derive(Copy)`; adding it changes ownership, so there is no autofix),
+  `clone_in_loop` (copy once outside the loop, or drop the copy where the parameter borrows),
+  `unsafe_text_push_byte`.
+- A test that needs files provides `std.sys.MemFs` and writes them there; one that needs a
+  pool provides `std.tasks.Tasks = std.tasks.PoolTasks`.
+- The seeded search tests return early for a random pocket with no triple inside the default
+  window. That guard is written against `DEFAULT_MIN_DIST` / `DEFAULT_MAX_DIST`: with literal
+  14 Å bounds, six of them failed in `blood test --seeds 0:200` after the window became 12 Å,
+  while the plain `blood test` run (one seed each) passed. Run the seed sweep after any change
+  to a default.

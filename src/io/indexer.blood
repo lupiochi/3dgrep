@@ -7,6 +7,8 @@ namespace grep3d
 
 /// One file's worth of work for a worker: everything it needs, nothing shared.
 pub struct IndexJob {
+    /// The id the structure is indexed under.
+    pub id: str,
     pub path: str,
     pub data: Vec<u8>,
     pub opts: BuildOptions,
@@ -21,15 +23,16 @@ pub enum JobOutcome {
 
 /// Parses and hashes one file. Pure: this is the function the workers run.
 pub fn run_index_job(job: IndexJob) -> JobOutcome {
-    let id = structure_id_of(job.path)
-    let parsed = try parse_structure(id, job.data)
+    let parsed = try parse_structure(job.id, job.data)
     match parsed {
         .Err(e) => .Skipped { path: job.path.clone(), why: "line ${e.line}: ${e.why}" },
         .Ok(structure) => {
             if structure.residues.len() < 3 {
                 return .Skipped { path: job.path.clone(), why: "fewer than 3 amino-acid residues" }
             }
-            .Hashed { part: hash_structure(structure.id, structure.residues.clone(), job.opts) }
+            let part = hash_structure(structure.id, structure.residues.clone(), job.opts)
+            part.source = job.path.clone()
+            .Hashed { part }
         },
     }
 }
@@ -49,7 +52,9 @@ pub struct IndexStats {
 
 priv const INDEX_BATCH: u64 = 64
 
-/// Indexes every structure file directly inside `dir` and writes the index to `out`.
+/// Indexes every structure file inside `dir` and the folders below it, and writes the index to
+/// `out`. Hidden names and symbolic links are skipped (`list_structure_files`), and each
+/// structure's row records the file it came from.
 ///
 /// A file that cannot be parsed is skipped and reported, not fatal. The index bytes depend only
 /// on the files and `opts`, never on worker count or scheduling.
@@ -57,6 +62,7 @@ pub fn index_directory(dir: str, out: str, opts: BuildOptions) -> IndexStats nee
     opts.validate()?
     let started = std.sys.Clock.now()
     let paths = list_structure_files(dir)?
+    let ids = structure_ids_below(dir, paths)
     let stats = IndexStats { structures: 0, residues: 0, triplets: 0, bytes: 0, skipped: [], elapsed_ns: 0 }
     let parts: Vec<HashedStructure> = []
     let next: u64 = 0
@@ -66,7 +72,7 @@ pub fn index_directory(dir: str, out: str, opts: BuildOptions) -> IndexStats nee
         for i in next..end {
             let read = try read_file(paths[i])
             match read {
-                .Ok(data) => jobs.push(IndexJob { path: paths[i].clone(), data, opts }),
+                .Ok(data) => jobs.push(IndexJob { id: ids[i].clone(), path: paths[i].clone(), data, opts }),
                 .Err(e) => stats.skipped.push("${e.path}: ${e.why}"),
             }
         }

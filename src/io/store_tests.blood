@@ -93,7 +93,7 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
     let n = t.uint_span(4, 7)
     let first = t.pick(20)
     let pocket = as_read_from_file(with_distinct_types(gen_pocket(mut t, n, 3), first))
-    if !has_triple_within(pocket, 3.3, 13.7) { return }
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.3, DEFAULT_MAX_DIST - 0.3) { return }
     // A host structure: the pocket somewhere else, in a PDB file.
     let host = moved_pocket(pocket, Rigid { rot: gen_rotation(mut t), shift: Vec3.new(40.0, -25.0, 60.0) })
 
@@ -177,6 +177,62 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
         defer { IndexFile.close(move text) }
         let not_index = try IndexView.open(text.bytes())
         assert not_index is .Err(_)
+    }
+}
+
+test "test_mock_fs: indexing walks folders, skips hidden names and links, and records each source file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cif = bytes_of(sample_cif())
+        std.sys.Fs.make_dir_all("/set/serine/pa")?
+        std.sys.Fs.make_dir_all("/set/zinc")?
+        std.sys.Fs.make_dir_all("/set/.cache")?
+        std.sys.Fs.make_dir_all("/elsewhere")?
+        std.sys.Fs.write("/set/top.cif", cif)?
+        std.sys.Fs.write("/set/serine/pa/deep.cif", cif)?
+        std.sys.Fs.write("/set/serine/same.cif", cif)?
+        std.sys.Fs.write("/set/zinc/same.cif", cif)?
+        // Hidden: a dot file and everything under a dot folder.
+        std.sys.Fs.write("/set/.draft.cif", cif)?
+        std.sys.Fs.write("/set/.cache/cached.cif", cif)?
+        // Links: to a file outside, to a folder outside, and back up the tree (a loop).
+        std.sys.Fs.write("/elsewhere/outside.cif", cif)?
+        std.sys.Fs.symlink("/elsewhere/outside.cif", "/set/linked.cif")?
+        std.sys.Fs.symlink("/elsewhere", "/set/zinc/away")?
+        std.sys.Fs.symlink("/set", "/set/serine/pa/loop")?
+
+        let files = list_structure_files("/set")?
+        assert files.len() == 4
+        assert files[0] == "/set/serine/pa/deep.cif" && files[1] == "/set/serine/same.cif"
+        assert files[2] == "/set/top.cif" && files[3] == "/set/zinc/same.cif"
+        // A name used once is the id; a name used in two folders is told apart by its folders.
+        let ids = structure_ids_below("/set", files)
+        assert ids[0] == "deep" && ids[1] == "serine/same" && ids[2] == "top" && ids[3] == "zinc/same"
+        let slashed = structure_ids_below("/set/", files)
+        assert slashed[1] == "serine/same" && slashed[3] == "zinc/same"
+
+        let stats = index_directory("/set", "/set.3dg", BuildOptions {})?
+        assert stats.structures == 4 && stats.residues == 12 && stats.skipped.len() == 0
+        let file = open_index("/set.3dg")?
+        defer { IndexFile.close(move file) }
+        let index = IndexView.open(file.bytes())?
+        assert index.n_structures == 4
+        let seen: Vec<str> = []
+        for s in 0..4 { seen.push("${index.structure_id(s)?} <- ${index.structure_source(s)?}") }
+        assert seen[0] == "deep <- /set/serine/pa/deep.cif"
+        assert seen[1] == "serine/same <- /set/serine/same.cif"
+        assert seen[2] == "top <- /set/top.cif"
+        assert seen[3] == "zinc/same <- /set/zinc/same.cif"
+        let no_source = try index.structure_source(4)
+        assert no_source is .Err(_)
+
+        // A hit says which file its structure came from.
+        let small = read_structure("/set/top.cif")?
+        let report = search(index, MotifQuery { id: small.id.clone(), residues: small.residues.clone() }, SearchOptions.new())?
+        assert report.hits.len() == 4
+        for hit in report.hits {
+            assert hit.source.starts_with("/set/") && hit.source.ends_with(".cif")
+            assert !hit.source.contains("elsewhere") && !hit.source.contains("loop")
+        }
     }
 }
 

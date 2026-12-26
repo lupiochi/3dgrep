@@ -36,18 +36,84 @@ pub fn structure_id_of(path: str) -> str {
     text_range(path, from, to)
 }
 
-/// The structure files directly inside `dir`, as full paths in name order.
-pub fn list_structure_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+/// Folders nested deeper than this below the one being indexed are not entered.
+priv const MAX_WALK_DEPTH: u64 = 64
+
+priv fn path_below(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Adds the structure files in `dir` and the folders below it to `out`.
+///
+/// A name that starts with `.` is hidden and left alone, file or folder. A symbolic link is
+/// never followed and never read, so a link that points back up the tree cannot make the walk
+/// loop, and nothing outside `dir` is reached through one.
+priv fn walk_structure_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } fails { StoreError } {
     let entries = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { kind, path: _ } => fail StoreError { path: dir.clone(), why: "$kind" },
     }
-    let names: Vec<str> = []
     for e in entries {
-        if e.kind is .Dir { continue }
-        if is_structure_file(e.name) { names.push(e.name.clone()) }
+        if e.name.starts_with(".") { continue }
+        let path = path_below(dir, e.name)
+        let kind = e.kind
+        // A listing that could not tell what an entry is says `Other`: ask the entry itself.
+        if kind is .Other {
+            let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+            kind = st.kind
+        }
+        if kind is .Dir {
+            if depth < MAX_WALK_DEPTH { walk_structure_files(path, depth + 1, mut out)? }
+        } else if kind is .File && is_structure_file(e.name) {
+            out.push(path)
+        }
     }
-    names.sort()
-    [if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } for name in names]
+}
+
+/// The structure files inside `dir` and every folder below it, as full paths in path order.
+/// Hidden names (a leading `.`) and symbolic links are skipped.
+pub fn list_structure_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<str> = []
+    walk_structure_files(dir, 0, mut out)?
+    out.sort()
+    out
+}
+
+/// The ids `paths`, the files found below `dir`, are indexed under.
+///
+/// A file's id is its name without folders and extension. Where two files in different folders
+/// share that name, each of them is named by its path below `dir` instead (`serine/1abc`), so
+/// both are indexed and can be told apart.
+pub fn structure_ids_below(dir: str, paths: [str]) -> Vec<str> {
+    let seen: Map<str, u64> = Map.new()
+    for p in paths {
+        let stem = structure_id_of(p)
+        let n: u64 = if seen.lookup(stem) is .Some(k) { k } else { 0 }
+        seen.insert(stem, n + 1)
+    }
+    let ids: Vec<str> = []
+    for p in paths {
+        let stem = structure_id_of(p)
+        let shared = if seen.lookup(stem) is .Some(k) { k > 1 } else { false }
+        if !shared || !p.starts_with(dir) {
+            ids.push(stem)
+            continue
+        }
+        let from = dir.len()
+        while from < p.len() && p.byte(from) == '/' { from += 1 }
+        // The folders between `dir` and the file name, then the name without its extension.
+        ids.push("${text_range(p, from, last_dot_of(p) - stem.len())}$stem")
+    }
+    ids
+}
+
+/// Where the extension of `path` starts: its last `.` after the last `/`, or its length.
+priv fn last_dot_of(path: str) -> u64 {
+    let at = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { at = path.len() }
+        if path.byte(i) == '.' { at = i }
+    }
+    at
 }
 
 /// The raw bytes of `path`.

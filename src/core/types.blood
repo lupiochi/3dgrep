@@ -277,18 +277,23 @@ pub struct MatchedResidue {
 /// One structure that contains the query motif.
 pub struct MotifHit {
     pub structure_id: str,
+    /// The file the structure was indexed from, as the indexer was given it; empty when unknown.
+    pub source: str = "",
     /// CA+CB RMSD in Å after optimal proper-rotation superposition.
     pub rmsd: f64,
     /// Largest single-atom deviation in Å after superposition.
     pub max_dist_dev: f64,
-    /// Fraction of matched positions with identical amino acids.
+    /// Share of the query's residues matched with the same amino acid.
     pub seq_identity: f64,
     /// Triplet votes the structure collected.
     pub votes: u64,
-    /// How many standard deviations this RMSD sits below the mean of all candidate alignments.
-    pub zscore: f64,
+    /// How many standard deviations this RMSD sits below the mean of all candidate alignments;
+    /// none when too few alignments were scored for that to mean anything (`MIN_Z_SAMPLE`).
+    pub zscore: Option<f64>,
     /// Maps query coordinates onto the hit's frame.
     pub transform: Rigid,
+    /// The query residues that found a partner, in query order: all of them unless the search
+    /// ran with a coverage below 1.
     pub matches: Vec<MatchedResidue>,
 }
 

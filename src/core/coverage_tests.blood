@@ -1,0 +1,251 @@
+namespace grep3d
+
+// Partial matches: a search with a coverage below 1 may leave query residues out of a hit.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// A fixed six-residue site, all six of different amino acids: `fixed_site("SER")` plus LYS 5
+/// and GLU 6. Every CA-CA distance is 5-11.1 Å.
+priv fn six_site() -> Vec<ResidueFrame> {
+    let site = fixed_site("SER")
+    site.push(placed_frame("LYS", 5, Vec3.new(8.0, 6.0, 4.0), Vec3.new(0.0, 0.6, 0.8)))
+    site.push(placed_frame("GLU", 6, Vec3.new(-2.0, 4.0, 6.0), Vec3.new(-0.8, 0.0, 0.6)))
+    site
+}
+
+/// `site` with the residue numbered `seq` turned into amino acid `name`, where it stands.
+priv fn with_residue_renamed(site: Vec<ResidueFrame>, seq: i64, name: str) -> Vec<ResidueFrame> {
+    [if r.res_seq == seq { ResidueFrame { res_name: name.clone(), aa: aa_index(name), ..r } } else { r.clone() } for r in site]
+}
+
+/// `site` with the CA and CB of the residue numbered `seq` moved by `by`.
+priv fn with_residue_pushed(site: Vec<ResidueFrame>, seq: i64, by: Vec3) -> Vec<ResidueFrame> {
+    [if r.res_seq == seq { ResidueFrame { ca: r.ca.add(by), cb: r.cb.add(by), ..r } } else { r.clone() } for r in site]
+}
+
+/// True when the hit matched the query residue labelled `label`.
+priv fn matched_label(hit: MotifHit, label: str) -> bool {
+    for m in hit.matches {
+        if m.query_label == label { return true }
+    }
+    false
+}
+
+/// The six-residue site in twelve structures: `whole` holds all six (ASP 2 nudged, so it is not
+/// an exact copy), `five` lacks GLU 6, `four` lacks LYS 5 and GLU 6, and nine `t*` structures
+/// keep only HIS 1, ASP 2 and SER 3. A missing residue is still there, as an amino acid the
+/// query does not have.
+priv fn coverage_index() -> std.bytes.Bytes fails { IndexError } {
+    let site = six_site()
+    let five = with_residue_renamed(site, 6, "TRP")
+    let four = with_residue_renamed(five, 5, "PHE")
+    let three = with_residue_renamed(four, 4, "MET")
+    let structures: Vec<MotifQuery> = [
+        MotifQuery { id: "five", residues: moved_pocket(five, fixed_motion()) },
+        MotifQuery { id: "four", residues: four },
+        MotifQuery { id: "whole", residues: moved_pocket(with_residue_pushed(site, 2, Vec3.new(0.3, 0.2, 0.0)), fixed_motion()) },
+    ]
+    for i in 0..9 {
+        structures.push(MotifQuery { id: "t$i", residues: three.clone() })
+    }
+    build_index(structures, BuildOptions {})?
+}
+
+// ---- tests ----------------------------------------------------------------------------------
+
+test "coverage: the fewest residues a hit must match is the share rounded up, never under three" {
+    assert residues_needed(3, 1.0) == 3
+    assert residues_needed(10, 1.0) == 10
+    assert residues_needed(28, 0.3) == 9
+    assert residues_needed(29, 0.3) == 9
+    assert residues_needed(28, 0.25) == 7
+    assert residues_needed(29, 0.25) == 8
+    assert residues_needed(20, 0.5) == 10
+    assert residues_needed(64, 0.01) == 3
+    assert residues_needed(4, 0.1) == 3
+    assert residues_needed(3, 0.1) == 3
+    // A share that is a whole number of residues is not pushed up by rounding.
+    for n in 3..65 {
+        assert residues_needed(n, 1.0) == n
+        assert residues_needed(n, 0.5) == if n < 6 { 3 } else { (n + 1) / 2 }
+    }
+}
+
+test "coverage: below 1 a hit may leave residues out; most matched comes first and lists only what it matched" {
+    let image = coverage_index()?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+
+    // Asked for whole, only the structure that holds all six is a hit.
+    let strict = search(index, query, SearchOptions.new())?
+    assert strict.total_hits == 1 && strict.hits[0].structure_id == "whole"
+    assert strict.hits[0].matches.len() == 6
+
+    // Four of six is enough at 0.6: three hits, by residues matched, not by RMSD.
+    let opts = SearchOptions.new()
+    opts.coverage = 0.6
+    let loose = search(index, query, opts)?
+    assert loose.total_hits == 3
+    assert loose.hits[0].structure_id == "whole" && loose.hits[0].matches.len() == 6
+    assert loose.hits[1].structure_id == "five" && loose.hits[1].matches.len() == 5
+    assert loose.hits[2].structure_id == "four" && loose.hits[2].matches.len() == 4
+    assert loose.hits[0].rmsd > 0.01 && loose.hits[0].rmsd > loose.hits[1].rmsd
+    assert loose.hits[1].rmsd < 1.0e-6 && loose.hits[2].rmsd < 1.0e-6
+
+    // A hit lists the residues it matched, in query order, each on its own counterpart.
+    let five = loose.hits[1]
+    assert !matched_label(five, "A:GLU6") && matched_label(five, "A:LYS5")
+    assert maps_onto_itself(five)
+    for i in 0..5 { assert five.matches[i].query_index == i }
+    assert (five.seq_identity - 5.0 / 6.0).abs() < 1.0e-12
+    let four = loose.hits[2]
+    assert !matched_label(four, "A:GLU6") && !matched_label(four, "A:LYS5") && matched_label(four, "A:LEU4")
+    assert (four.seq_identity - 4.0 / 6.0).abs() < 1.0e-12
+    // The transform of a partial hit still lays the matched query residues on the hit's.
+    for m in five.matches { assert m.query_ca.dist(m.hit_ca) < 1.0e-6 && m.query_cb.dist(m.hit_cb) < 1.0e-6 }
+
+    // All twelve structures were scored, one alignment each: a seed inside an alignment already
+    // grown is not grown again. One residue more beats any RMSD, in the z-score too.
+    assert loose.candidates == 12
+    assert z_or_zero(loose.hits[0]) > z_or_zero(loose.hits[1])
+    assert z_or_zero(loose.hits[1]) > z_or_zero(loose.hits[2])
+    assert z_or_zero(loose.hits[2]) > 0.0
+
+    // The bar moves with the coverage: five of six at 0.8, three of six at 0.5 and below.
+    opts.coverage = 0.8
+    let five_up = search(index, query, opts)?
+    assert five_up.total_hits == 2 && five_up.hits[1].structure_id == "five"
+    opts.coverage = 0.9
+    assert search(index, query, opts)?.total_hits == 1
+    opts.coverage = 0.5
+    assert search(index, query, opts)?.total_hits == 12
+    opts.coverage = 0.01
+    let least = search(index, query, opts)?
+    assert least.total_hits == 12
+    assert least.hits[11].matches.len() == 3
+
+    // The table says how much of the motif each hit covers; JSON carries the count.
+    opts.coverage = 0.6
+    let table = render_text(query, loose, 0)
+    assert table.contains("    rmsd  maxdev  match  aa_id  votes       z  mapping\n")
+    assert table.contains("    6/6    6/6") && table.contains("    5/6    5/6") && table.contains("    4/6    4/6")
+    assert !table.contains("GLU6>A:TRP6")
+    let decoded = std.json.decode<ReportJson>(render_json(query, loose, 0))?
+    assert decoded.hits[0].matched == 6 && decoded.hits[1].matched == 5 && decoded.hits[2].matched == 4
+    assert decoded.hits[1].pairs.len() == 5
+}
+
+test "coverage: a matched residue that spoils the fit is dropped, not the whole alignment" {
+    // GLU 6 sits 1.1 Å off: near enough to be matched, far enough to push the RMSD of all six
+    // to 0.30 Å, past a limit of 0.2 Å.
+    let bent = with_residue_pushed(six_site(), 6, Vec3.new(0.0, 1.1, 0.0))
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "bent", residues: moved_pocket(bent, fixed_motion()) }]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+    let opts = SearchOptions.new()
+    opts.max_rmsd = 0.2
+
+    // All six cannot be had within 0.2 Å.
+    assert search(index, query, opts)?.total_hits == 0
+    // Five can: the alignment sheds GLU 6 and fits the rest exactly.
+    opts.coverage = 0.8
+    let found = search(index, query, opts)?
+    assert found.total_hits == 1
+    let hit = found.hits[0]
+    assert hit.matches.len() == 5 && hit.rmsd < 1.0e-6
+    assert !matched_label(hit, "A:GLU6")
+    // With room for the bad residue it stays in.
+    opts.max_rmsd = 1.5
+    let roomy = search(index, query, opts)?
+    assert roomy.total_hits == 1 && roomy.hits[0].matches.len() == 6
+    assert roomy.hits[0].rmsd > 0.29 && roomy.hits[0].rmsd < 0.31
+}
+
+test "coverage: a structure with thousands of seeds is searched by growing its best supported few" {
+    // Forty copies of the site along a line, 40 Å apart, each with GLU 6 swapped out, and one
+    // whole copy at the end: 41 places to align onto in one structure.
+    let residues: Vec<ResidueFrame> = []
+    let whole = six_site()
+    let lacking = with_residue_renamed(whole, 6, "TRP")
+    for i in 0..41 {
+        let shift = Vec3.new(40.0 * i.to_f64(), 0.0, 0.0)
+        for k in 0..6 {
+            let r = if i == 40 { whole[k] } else { lacking[k] }
+            residues.push(ResidueFrame { res_seq: r.res_seq + 10 * i.to_i64(), n: r.n.add(shift), ca: r.ca.add(shift), c: r.c.add(shift), o: r.o.add(shift), cb: r.cb.add(shift), ..r })
+        }
+    }
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "many", residues }]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+    let opts = SearchOptions.new()
+    opts.coverage = 0.8
+    opts.max_hits = 100
+    let found = search(index, query, opts)?
+    // No more alignments are grown than the limit, and the whole copy, whose seeds agree with
+    // each other on six residues instead of five, is among them and comes first.
+    assert found.candidates == SEEDS_GROWN_PER_STRUCTURE
+    assert found.total_hits == SEEDS_GROWN_PER_STRUCTURE
+    assert found.hits[0].matches.len() == 6 && found.hits[0].rmsd < 1.0e-6
+    assert found.hits[0].matches[0].hit_label == "A:HIS401"
+    assert found.hits[1].matches.len() == 5
+    // Asked for whole, every seed is tried and exactly the one whole copy is found.
+    let strict = search(index, query, SearchOptions.new())?
+    assert strict.total_hits == 1 && strict.hits[0].matches[0].hit_label == "A:HIS401"
+}
+
+test "coverage: must be above 0 and at most 1" {
+    let image = coverage_index()?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+    let opts = SearchOptions.new()
+    let refused: Vec<f64> = [0.0, -0.5, 1.01, 2.0, 0.0 / 0.0]
+    for bad in refused {
+        opts.coverage = bad
+        assert search_outcome(index, query, opts) == "query error"
+    }
+    opts.coverage = 1.0
+    assert search_outcome(index, query, opts) == "hits 1"
+    opts.coverage = 1.0e-9
+    assert search_outcome(index, query, opts) == "hits 12"
+}
+
+test "coverage: a partial search still finds a moved pocket whole, in the same order for any residue order" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(4, 8)
+    let pocket = gen_pocket(mut t, n, 3)
+    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.2, DEFAULT_MAX_DIST - 0.2) { return }
+    let structures: Vec<MotifQuery> = [
+        MotifQuery { id: "decoy1", residues: gen_pocket(mut t, n + 2, 3) },
+        MotifQuery { id: "target", residues: moved_pocket(pocket, gen_rigid(mut t)) },
+        MotifQuery { id: "decoy2", residues: moved_pocket(gen_pocket(mut t, n + 2, 3), gen_rigid(mut t)) },
+    ]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let opts = SearchOptions.new()
+    opts.coverage = 0.5
+
+    let report = search(index, MotifQuery { id: "query", residues: pocket.clone() }, opts)?
+    assert report.hits.len() >= 1
+    let top = report.hits[0]
+    assert top.structure_id == "target"
+    assert top.matches.len() == n && top.rmsd < 1.0e-4
+    assert maps_onto_itself(top)
+    // Every hit matches at least half the pocket, within the RMSD limit, best covered first.
+    let need = residues_needed(n, 0.5)
+    for i in 0..report.hits.len() {
+        let h = report.hits[i]
+        assert h.matches.len() >= need && h.rmsd <= opts.max_rmsd
+        if i > 0 { assert report.hits[i - 1].matches.len() >= h.matches.len() }
+    }
+
+    // The same pocket, moved and with its residues listed backwards: the same hits in order.
+    let turned = moved_pocket(pocket, gen_rigid(mut t))
+    let backwards: Vec<ResidueFrame> = [turned[n - 1 - i].clone() for i in 0..n]
+    let again = search(index, MotifQuery { id: "query", residues: backwards }, opts)?
+    assert again.total_hits == report.total_hits && again.hits.len() == report.hits.len()
+    for i in 0..report.hits.len() {
+        assert same_hit(report.hits[i], again.hits[i], 1.0e-6)
+    }
+}

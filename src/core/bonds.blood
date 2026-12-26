@@ -1,0 +1,131 @@
+/// Which heavy atoms of an amino acid are bonded: the table a viewer draws residues from. Pure.
+///
+/// The bonds are looked up by name, never guessed from distances, so a histidine always closes
+/// its five-membered ring and a phenylalanine its six-membered one. Distance only vetoes: a
+/// bond between two atoms that are too far apart to be bonded (a damaged file, two residues
+/// that share a number) is not drawn.
+namespace grep3d
+
+/// The longest covalent bond that is drawn inside a residue, in Å. The longest real one between
+/// heavy atoms of a standard residue is C–S at 1.82 Å.
+pub const MAX_BOND_LENGTH: f64 = 2.1
+
+/// The longest C–N distance between two residues that still counts as a peptide bond, in Å. A
+/// real one is 1.33 Å; across a chain break the distance is several Å.
+pub const MAX_PEPTIDE_LENGTH: f64 = 1.8
+
+/// The backbone bonds every residue has.
+pub const BACKBONE_BONDS: str = "N-CA CA-C C-O"
+
+/// The backbone bonds drawn for a residue that is only context: the chain's path, without the
+/// carbonyl oxygen.
+pub const TRACE_BONDS: str = "N-CA CA-C"
+
+/// The covalent bonds between the side-chain heavy atoms of amino acid `aa` (an `aa_index`
+/// number), CA–CB included, as `A-B` pairs separated by blanks. Empty for glycine and for
+/// anything that is not one of the 20 standard amino acids.
+pub fn side_chain_bonds(aa: u8) -> str {
+    let table: [str; 20] = [
+        // ALA
+        "CA-CB",
+        // CYS
+        "CA-CB CB-SG",
+        // ASP: the carboxylate fork
+        "CA-CB CB-CG CG-OD1 CG-OD2",
+        // GLU
+        "CA-CB CB-CG CG-CD CD-OE1 CD-OE2",
+        // PHE: the benzene ring closes at CZ
+        "CA-CB CB-CG CG-CD1 CG-CD2 CD1-CE1 CD2-CE2 CE1-CZ CE2-CZ",
+        // GLY
+        "",
+        // HIS: the imidazole ring CG-ND1-CE1-NE2-CD2 closes back on CG
+        "CA-CB CB-CG CG-ND1 ND1-CE1 CE1-NE2 NE2-CD2 CD2-CG",
+        // ILE
+        "CA-CB CB-CG1 CB-CG2 CG1-CD1",
+        // LYS
+        "CA-CB CB-CG CG-CD CD-CE CE-NZ",
+        // LEU
+        "CA-CB CB-CG CG-CD1 CG-CD2",
+        // MET
+        "CA-CB CB-CG CG-SD SD-CE",
+        // ASN
+        "CA-CB CB-CG CG-OD1 CG-ND2",
+        // PRO: the ring closes on the backbone nitrogen
+        "CA-CB CB-CG CG-CD CD-N",
+        // GLN
+        "CA-CB CB-CG CG-CD CD-OE1 CD-NE2",
+        // ARG: the guanidinium fork
+        "CA-CB CB-CG CG-CD CD-NE NE-CZ CZ-NH1 CZ-NH2",
+        // SER
+        "CA-CB CB-OG",
+        // THR
+        "CA-CB CB-OG1 CB-CG2",
+        // VAL
+        "CA-CB CB-CG1 CB-CG2",
+        // TRP: the pyrrole ring and the benzene ring share the CD2-CE2 bond
+        "CA-CB CB-CG CG-CD1 CD1-NE1 NE1-CE2 CE2-CD2 CD2-CG CD2-CE3 CE3-CZ3 CZ3-CH2 CH2-CZ2 CZ2-CE2",
+        // TYR: the phenylalanine ring with a hydroxyl on CZ
+        "CA-CB CB-CG CG-CD1 CG-CD2 CD1-CE1 CD2-CE2 CE1-CZ CE2-CZ CZ-OH",
+    ]
+    if aa < 20 { table[aa.to_u64()].clone() } else { "" }
+}
+
+/// A bond as the two places it joins.
+@derive(Copy)
+pub struct Bond {
+    pub a: Vec3,
+    pub b: Vec3,
+}
+
+/// Where atom `name` of `res` is, when the residue has it.
+pub fn HeavyResidue.atom(res: HeavyResidue, name: str) -> Option<Vec3> {
+    for a in res.atoms {
+        if a.name == name { return .Some(a.pos) }
+    }
+    .None
+}
+
+/// Adds the bonds of `table` (`A-B` pairs separated by blanks) that `res` has both atoms of and
+/// that are shorter than `MAX_BOND_LENGTH`.
+priv fn push_bonds(res: HeavyResidue, table: str, mut out: Vec<Bond>) {
+    let n = table.len()
+    let at: u64 = 0
+    while at < n {
+        let dash = at
+        while dash < n && table.byte(dash) != '-' { dash += 1 }
+        let end = dash
+        while end < n && table.byte(end) != ' ' { end += 1 }
+        if dash < end {
+            let from = res.atom(text_range(table, at, dash))
+            let to = res.atom(text_range(table, dash + 1, end))
+            if from is .Some(a) && to is .Some(b) && a.dist(b) < MAX_BOND_LENGTH {
+                out.push(Bond { a, b })
+            }
+        }
+        at = end + 1
+    }
+}
+
+/// Every covalent bond inside `res` that can be drawn: backbone and side chain.
+pub fn residue_bonds(res: HeavyResidue) -> Vec<Bond> {
+    let out: Vec<Bond> = []
+    push_bonds(res, BACKBONE_BONDS, mut out)
+    push_bonds(res, side_chain_bonds(res.aa), mut out)
+    out
+}
+
+/// The path of the chain through `res`: N–CA and CA–C.
+pub fn backbone_trace(res: HeavyResidue) -> Vec<Bond> {
+    let out: Vec<Bond> = []
+    push_bonds(res, TRACE_BONDS, mut out)
+    out
+}
+
+/// The peptide bond from `res` to `next`, when `next` follows it in the same chain and its N
+/// lies within `MAX_PEPTIDE_LENGTH` of the C of `res`.
+pub fn peptide_bond(res: HeavyResidue, next: HeavyResidue) -> Option<Bond> {
+    if next.place != res.place + 1 || next.chain != res.chain { return .None }
+    let .Some(a) = res.atom("C") else { return .None }
+    let .Some(b) = next.atom("N") else { return .None }
+    if a.dist(b) < MAX_PEPTIDE_LENGTH { .Some(Bond { a, b }) } else { .None }
+}

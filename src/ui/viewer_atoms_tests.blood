@@ -1,0 +1,370 @@
+namespace grep3d
+
+/// A viewer over a real search: the trypsin triad of 1SGT looked for in an index of 1SGT and
+/// 1CSE, both written to the file system in use as `/pdb/*.pdb`. Nothing is loaded yet.
+priv fn triad_viewer() -> ViewerState needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError, StoreError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/pdb")?
+    std.sys.Fs.write("/pdb/1SGT.pdb", bytes_of(sgt_excerpt()))?
+    std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of(cse_excerpt()))?
+    let _ = exec_index("/pdb", "/triads.3dg", BuildOptions {})?
+    let found = exec_query(QueryArgs { index: "/triads.3dg", structure: "/pdb/1SGT.pdb", residues: .Some("A:57,A:102,A:195"), ligand: .None })?
+    let hits = found.report.hits.clone()
+    let s = ViewerState.new(found.query.id, move hits)
+    s.query = .Some(read_structure("/pdb/1SGT.pdb")?)
+    s
+}
+
+/// True when the cell that `p` (a place in the hit's frame) projects to is inked.
+priv fn inked_at(vp: Viewport, frame: Framing, view: Mat3, p: Vec3) -> bool {
+    let d = scene_dot(frame, view, p)
+    let col = cell_col(d)
+    let row = cell_row(d)
+    if col < 0 || row < 0 { return false }
+    cell_at(vp, col.to_u64(), row.to_u64()).ink != INK_NONE
+}
+
+/// How many heavy atoms of the motif residues of `residues` sit on an inked cell, and how many
+/// there are.
+priv fn motif_atoms_inked(vp: Viewport, frame: Framing, view: Mat3, residues: [HeavyResidue]) -> (u64, u64) {
+    let inked: u64 = 0
+    let total: u64 = 0
+    for res in residues {
+        if !res.motif { continue }
+        for a in res.atoms {
+            total += 1
+            if inked_at(vp, frame, view, a.pos) { inked += 1 }
+        }
+    }
+    (inked, total)
+}
+
+priv fn same_picture(a: Viewport, b: Viewport) -> bool {
+    if a.cols != b.cols || a.rows != b.rows { return false }
+    for i in 0..a.cells.len() {
+        if a.cells[i] != b.cells[i] { return false }
+    }
+    true
+}
+
+/// `atoms` with atom `name` of the hit's residue `label` moved by `by`, or taken out when `by`
+/// is `.None`.
+priv fn hit_atom_edited(atoms: HitAtoms, label: str, name: str, by: Option<Vec3>) -> HitAtoms {
+    let hit: Vec<HeavyResidue> = []
+    for res in atoms.hit {
+        if res.label != label {
+            hit.push(res.clone())
+            continue
+        }
+        let kept: Vec<HeavyAtom> = []
+        for a in res.atoms {
+            if a.name != name {
+                kept.push(a.clone())
+            } else if by is .Some(d) {
+                kept.push(HeavyAtom { name: a.name.clone(), pos: a.pos.add(d) })
+            }
+        }
+        hit.push(HeavyResidue { label: res.label.clone(), chain: res.chain.clone(), aa: res.aa, place: res.place, motif: res.motif, atoms: kept })
+    }
+    HitAtoms { query: atoms.query.clone(), hit }
+}
+
+test "start: the viewer opens on the first hit that is not the query finding itself" {
+    // 1SGT against itself comes first at RMSD 0: the viewer opens on hit 2, and p goes back.
+    let s = ViewerState.new("1SGT", [viewer_hit("1SGT", 0.0, 0.0), viewer_hit("1CSE", 0.842, 0.6), viewer_hit("2SUB", 1.2, 0.9)])
+    assert is_self_hit("1SGT", s.hits[0]) && !is_self_hit("1SGT", s.hits[1])
+    assert s.selected == 1
+    assert s.full && s.context
+    assert viewer_key(mut s, key_press('p')) == .Redraw
+    assert s.selected == 0
+    assert viewer_key(mut s, key_press('p')) == .Redraw
+    assert s.selected == 0
+
+    // A structure indexed from a subfolder carries the folder in its name.
+    let nested = ViewerState.new("1SGT", [viewer_hit("serine/1SGT", 0.0002, 0.0), viewer_hit("1CSE", 0.842, 0.6)])
+    assert nested.selected == 1
+    // Nothing else to show, a first hit from elsewhere, another copy of the fold in the same
+    // file, a name that only ends alike: all open on hit 1.
+    let only = ViewerState.new("1SGT", [viewer_hit("1SGT", 0.0, 0.0)])
+    assert only.selected == 0
+    let other = ViewerState.new("1SGT", [viewer_hit("1CSE", 0.0, 0.0), viewer_hit("1SGT", 0.5, 0.3)])
+    assert other.selected == 0
+    let copy = ViewerState.new("1SGT", [viewer_hit("1SGT", 0.31, 0.2), viewer_hit("1CSE", 0.842, 0.6)])
+    assert copy.selected == 0
+    let alike = ViewerState.new("SGT", [viewer_hit("1SGT", 0.0, 0.0), viewer_hit("1CSE", 0.842, 0.6)])
+    assert alike.selected == 0
+    let none = ViewerState.new("1SGT", [])
+    assert none.selected == 0
+
+    // The screen says so: the second row of the table is the open one.
+    let app = tui.TestApp.new<ViewerMsg>(110, 30)
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("1SGT  rmsd 0.000")
+    let _ = viewer_key(mut s, key_press('n'))
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("1CSE  rmsd 0.842") && !app.contains("1SGT  rmsd 0.000")
+}
+
+test "atoms: a hit is drawn from the heavy atoms of both files, rings closed, the query laid over the hit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = triad_viewer()?
+        // Trypsin finds itself and, on another fold, subtilisin; the viewer opens on the latter.
+        assert s.hits.len() == 2
+        assert s.hits[0].structure_id == "1SGT" && s.hits[0].rmsd < 1.0e-6
+        assert s.hits[1].structure_id == "1CSE" && s.hits[1].rmsd > 0.05 && s.hits[1].rmsd < 1.5
+        assert s.hits[1].source == "/pdb/1CSE.pdb"
+        assert s.selected == 1
+        assert s.atoms[1] is .None && s.mode_text() == "stubs"
+
+        s.load_open()
+        assert s.tried[1] && !s.tried[0]
+        assert s.mode_text() == "atoms+context"
+        let .Some(atoms) = s.atoms[1] else {
+            assert false
+            return
+        }
+        // Seven residues around each of the three, on each side.
+        assert atoms.query.len() == 21 && atoms.hit.len() == 21
+        let hit = s.hits[1].clone()
+        // The query's atoms were moved onto the hit: each motif CA is where the search put it,
+        // and the two histidines' rings lie on each other.
+        let .Some(his_q) = heavy_residue(atoms.query, "A:HIS57") else {
+            assert false
+            return
+        }
+        let .Some(his_h) = heavy_residue(atoms.hit, "E:HIS64") else {
+            assert false
+            return
+        }
+        assert his_q.motif && his_h.motif
+        for m in hit.matches {
+            let .Some(q) = heavy_residue(atoms.query, m.query_label) else {
+                assert false
+                return
+            }
+            assert q.atom("CA") is .Some(p) && p.dist(m.query_ca) < 1.0e-6
+        }
+        assert his_q.atom("NE2") is .Some(a) && his_h.atom("NE2") is .Some(b) && a.dist(b) < 1.5
+
+        let cam = Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }
+        let cols: u64 = 100
+        let rows: u64 = 40
+        let frame = frame_scene(hit, s.atoms[1], 1.0, cols, rows)
+        let full = render_hit(hit, s.atoms[1], cam, cols, rows)
+        // Every heavy atom of all six motif residues is on the picture.
+        let (q_in, q_all) = motif_atoms_inked(full, frame, cam.view, atoms.query)
+        let (h_in, h_all) = motif_atoms_inked(full, frame, cam.view, atoms.hit)
+        // HIS 10 + ASP 8 + SER 6 heavy atoms each side.
+        assert q_all == 24 && h_all == 24
+        assert q_in == 24 && h_in == 24
+        assert cells_with_ink(full, INK_QUERY) > 10 && cells_with_ink(full, INK_HIT) > 10
+        // The imidazole ring: five bonds, each inked from end to end.
+        for ring in [his_q, his_h] {
+            let names: [str; 5] = ["CG", "ND1", "CE1", "NE2", "CD2"]
+            for k in 0..5 {
+                let .Some(a) = ring.atom(names[k]) else {
+                    assert false
+                    return
+                }
+                let .Some(b) = ring.atom(names[(k + 1) % 5]) else {
+                    assert false
+                    return
+                }
+                assert a.dist(b) < 1.5
+                assert inked_at(full, frame, cam.view, a)
+                // A point along the bond may round into the cell next door: look at the line's
+                // own dots instead, a quarter, a half and three quarters of the way.
+                let da = scene_dot(frame, cam.view, a)
+                let db = scene_dot(frame, cam.view, b)
+                let line = Raster.new(cols, rows)
+                line.line(da, db, INK_HIT, .Vector)
+                let drawn = line.to_viewport()
+                for i in 0..drawn.cells.len() {
+                    if drawn.cells[i].ink != INK_NONE { assert full.cells[i].ink != INK_NONE }
+                }
+            }
+        }
+
+        // The stubs show far fewer of those atoms: only what lies along CA–CB and the outline.
+        let stubs = render_hit(hit, s.atoms[1], Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: false, context: true }, cols, rows)
+        let (q_stub, _) = motif_atoms_inked(stubs, frame, cam.view, atoms.query)
+        let (h_stub, _) = motif_atoms_inked(stubs, frame, cam.view, atoms.hit)
+        assert q_stub + h_stub < 40
+        // Stubs drawn with the atoms at hand are the stubs drawn without them, at the atoms'
+        // scale: `b` swaps the ink and leaves the framing alone.
+        let bare = render_hit(hit, .None, Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }, cols, rows)
+        assert cells_with_ink(bare, INK_QUERY) > 0 && !same_picture(bare, full)
+    }
+}
+
+test "atoms: the flanking backbone is extra, muted ink in both colours, and c takes it away" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = triad_viewer()?
+        s.load_open()
+        let hit = s.hits[1].clone()
+        let cols: u64 = 100
+        let rows: u64 = 40
+        let with_fold = render_hit(hit, s.atoms[1], Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }, cols, rows)
+        let without = render_hit(hit, s.atoms[1], Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: false }, cols, rows)
+        let extra_query: u64 = 0
+        let extra_hit: u64 = 0
+        for i in 0..without.cells.len() {
+            let bare = without.cells[i]
+            let both = with_fold.cells[i]
+            if bare.ink != INK_NONE {
+                // The motif's own ink keeps its colour and its depth band under the backbone.
+                assert both.ink == bare.ink && both.band == bare.band
+            } else if both.ink != INK_NONE {
+                // Backbone alone in a cell: always the far, muted shade.
+                assert both.band == DEPTH_BACK
+                if both.ink == INK_QUERY { extra_query += 1 } else { extra_hit += 1 }
+            }
+        }
+        // Two folds arriving from different sides: each colour has backbone of its own.
+        assert extra_query > 8 && extra_hit > 8
+        // The motif alone still has near, middle and far ink.
+        assert cells_in_band(without, DEPTH_FRONT) > 0 && cells_in_band(without, DEPTH_MID) > 0 && cells_in_band(without, DEPTH_BACK) > 0
+    }
+}
+
+test "atoms: a coordinate flung far away draws no streak and does not shrink the picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = triad_viewer()?
+        s.load_open()
+        let .Some(atoms) = s.atoms[1] else {
+            assert false
+            return
+        }
+        let hit = s.hits[1].clone()
+        let cols: u64 = 100
+        let rows: u64 = 40
+        let intact = render_hit(hit, s.atoms[1], Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }, cols, rows)
+        // The histidine's NE2 300 Å away: its two bonds are not drawn, and the picture is the
+        // one with that atom missing altogether.
+        let away = Vec3.new(210.0, 210.0, 0.0)
+        let flung: Option<HitAtoms> = .Some(hit_atom_edited(atoms, "E:HIS64", "NE2", .Some(away)))
+        let gone: Option<HitAtoms> = .Some(hit_atom_edited(atoms, "E:HIS64", "NE2", .None))
+        let with_flung = render_hit(hit, flung, Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }, cols, rows)
+        let with_gone = render_hit(hit, gone, Camera { view: s.view.clone(), zoom: 1.0, labels: false, full: true, context: true }, cols, rows)
+        assert same_picture(with_flung, with_gone)
+        assert !same_picture(with_flung, intact)
+        let lost = cells_with_ink(intact, INK_HIT) + cells_with_ink(intact, INK_QUERY)
+        let left = cells_with_ink(with_flung, INK_HIT) + cells_with_ink(with_flung, INK_QUERY)
+        assert left <= lost && left + 12 > lost
+    }
+}
+
+test "atoms: a hit whose source file is gone, changed or unknown falls back to stubs without a word" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = triad_viewer()?
+        std.sys.Fs.remove("/pdb/1CSE.pdb")?
+        s.load_open()
+        assert s.tried[1] && s.atoms[1] is .None
+        assert s.mode_text() == "stubs: no file"
+        // The picture is the CA–CB one, and the legend says why.
+        let app = tui.TestApp.new<ViewerMsg>(110, 30)
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.contains("[stubs: no file]")
+        assert app.contains("1CSE  rmsd") && app.contains("E:SER221")
+        let width: u64 = 110
+        let content: u64 = if hit_row_text(s, 0).len() > hit_row_text(s, 1).len() { hit_row_text(s, 0).len() } else { hit_row_text(s, 1).len() }
+        let left = table_width(width, if content > 40 { content } else { 40 })
+        let stubs = render_stubs(s.hits[1], s.view, s.zoom, true, width - left - 4, 30 - 4 - 2)
+        assert stubs.labels.len() == 6
+        for label in stubs.labels { assert app.row(label.row + 4).contains(label.text) }
+        // b and c are harmless here; the file is looked for once, not on every key.
+        assert viewer_key(mut s, key_press('b')) == .Redraw
+        assert viewer_key(mut s, key_press('c')) == .Redraw
+        std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of(cse_excerpt()))?
+        s.load_open()
+        assert s.atoms[1] is .None && s.mode_text() == "stubs: no file"
+        let _ = viewer_key(mut s, key_press('b'))
+        let _ = viewer_key(mut s, key_press('c'))
+
+        // The other hit's file is still there: it gets its atoms when it is opened.
+        assert viewer_key(mut s, key_press('p')) == .Redraw
+        assert s.mode_text() == "stubs"
+        s.load_open()
+        assert s.atoms[0] is .Some(_) && s.mode_text() == "atoms+context"
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.contains("[atoms+context]") && !app.contains("no file")
+
+        // A file of that name that holds some other structure is not drawn from either.
+        let swapped = triad_viewer()?
+        std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of(sgt_excerpt()))?
+        swapped.load_open()
+        assert swapped.atoms[1] is .None && swapped.mode_text() == "stubs: no file"
+        std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of("not a structure at all\n"))?
+        let garbled = triad_viewer()?
+        std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of("not a structure at all\n"))?
+        garbled.load_open()
+        assert garbled.atoms[1] is .None && garbled.mode_text() == "stubs: no file"
+
+        // Nor is a hit drawn from atoms when the query's own structure was not handed over, or
+        // when the index did not say where the hit came from.
+        let blind = triad_viewer()?
+        blind.query = .None
+        blind.load_open()
+        assert blind.atoms[1] is .None
+        let unsourced = triad_viewer()?
+        unsourced.hits[1].source = ""
+        unsourced.load_open()
+        assert unsourced.atoms[1] is .None
+
+        // The same residues somewhere else in space are another structure's.
+        let whole = triad_viewer()?
+        let .Some(query) = whole.query else {
+            assert false
+            return
+        }
+        let target = read_structure("/pdb/1CSE.pdb")?
+        assert hit_atoms_of(query, target, whole.hits[1]) is .Some(_)
+        let nudged = whole.hits[1].clone()
+        nudged.matches[0].hit_ca = nudged.matches[0].hit_ca.add(Vec3.new(0.2, 0.0, 0.0))
+        assert hit_atoms_of(query, target, nudged) is .None
+    }
+}
+
+test "screen: b swaps atoms for stubs, c hides the backbone, and the legend follows" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = triad_viewer()?
+        s.load_open()
+        let app = tui.TestApp.new<ViewerMsg>(120, 36)
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.contains("query 1SGT") && app.contains("2 hits")
+        assert app.contains("aa_id") && !app.contains("ident")
+        assert app.contains("[atoms+context]")
+        assert app.contains("b:atoms/stubs") && app.contains("c:context")
+        assert app.contains("H57>H64 D102>D32 S195>S221")
+        // Bright bold cyan and amber in front, the muted pair behind.
+        let ansi = app.ansi_str()
+        assert ansi.contains("1;38;2;125;240;255") && ansi.contains("2;38;2;0;135;165")
+        assert ansi.contains("38;2;255;212;84") && ansi.contains("38;2;170;115;0")
+        let with_fold = app.text()
+
+        assert viewer_key(mut s, key_press('c')) == .Redraw
+        assert !s.context && s.mode_text() == "atoms"
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.contains("[atoms]")
+        let motif_only = app.text()
+        assert motif_only != with_fold
+
+        assert viewer_key(mut s, key_press('b')) == .Redraw
+        assert !s.full && s.mode_text() == "stubs"
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.contains("[stubs]")
+        let stubs = app.text()
+        assert stubs != motif_only
+
+        // Back again: the same two pictures.
+        assert viewer_key(mut s, key_press('b')) == .Redraw
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.text() == motif_only
+        assert viewer_key(mut s, key_press('c')) == .Redraw
+        app.draw { mut v => draw_viewer(s, mut v) }
+        assert app.text() == with_fold
+
+        // The key line shortens on a narrow terminal and keeps both new keys.
+        assert key_line(120).contains("b:atoms/stubs") && key_line(120).contains("c:context")
+        assert key_line(80).len() <= 80 && key_line(80).contains("b:atoms/stubs") && key_line(80).contains("c:context")
+    }
+}

@@ -1,6 +1,6 @@
 /// Geometric hashing of residue triplets. Pure: no `needs`, no I/O.
 ///
-/// Every triplet of residues whose three CA-CA distances fall in the index envelope (2–15.5 Å
+/// Every triplet of residues whose three CA-CA distances fall in the index envelope (2–13.5 Å
 /// by default) gets one 64-bit key built only from quantities a rigid motion cannot change:
 ///
 /// ```text
@@ -41,10 +41,16 @@ pub const CB_BIN_WIDTH: f64 = 1.25
 /// Where CA bin 0 starts: the lower edge of the default index envelope. CB bins start at 0.
 pub const CA_BIN_ORIGIN: f64 = 2.0
 /// Default CA-CA window of query triplets, in Å.
+///
+/// The upper end sets the size of an index: the triplet count grows with about the sixth power
+/// of it. On the 256-structure benchmark (`bench/RESULTS.md`) 12 Å gives an index half the size
+/// of 14 Å (249.5 against 508.8 MiB) and finds the same structures for the triad and zinc-finger
+/// queries. A motif of three residues with a pair further apart than this needs an index built
+/// with a larger `--max-dist`, up to `MAX_INDEXABLE_DIST`.
 pub const DEFAULT_MIN_DIST: f64 = 3.0
-pub const DEFAULT_MAX_DIST: f64 = 14.0
+pub const DEFAULT_MAX_DIST: f64 = 12.0
 /// How far past the query window an index stores triplets, in Å: a triplet whose sides drift
-/// across 3 Å or 14 Å between two structures is still there to be met.
+/// across either end of the window between two structures is still there to be met.
 pub const ENVELOPE_PAD_BELOW: f64 = 1.0
 pub const ENVELOPE_PAD_ABOVE: f64 = 1.5
 /// The largest window end an index accepts. The key could hold more (5 bits of 1.5 Å bins reach

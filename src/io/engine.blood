@@ -16,6 +16,16 @@ pub enum MotifSource {
 /// The pocket radius used when none is given, in Å.
 pub const DEFAULT_POCKET_RADIUS: f64 = 5.0
 
+/// The share of a ligand pocket's residues a hit must match when none is given. Proteins that
+/// bind the same ligand the same way share part of the pocket, not all of it.
+pub const POCKET_COVERAGE: f64 = 0.3
+
+/// The coverage a search uses when none is given: every residue of a hand-picked motif, and
+/// `POCKET_COVERAGE` of a ligand pocket.
+pub fn default_coverage(pocket: bool) -> f64 {
+    if pocket { POCKET_COVERAGE } else { 1.0 }
+}
+
 /// The motif `source` names in a structure that is already in memory.
 pub fn motif_of(structure: Structure, source: MotifSource) -> MotifQuery fails { QueryError } {
     let residues = match source {

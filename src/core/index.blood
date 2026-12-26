@@ -5,8 +5,9 @@
 /// All integers are little-endian. Layout:
 ///
 /// ```text
-/// header      128 bytes   magic "3DGIDX02", flags, CA window, counts, section offsets, length
-/// structures  (S+1) x 16  name string id (u64), first residue (u64); last row is a sentinel
+/// header      128 bytes   magic "3DGIDX03", flags, CA window, counts, section offsets, length
+/// structures  (S+1) x 24  name string id (u64), first residue (u64), source path string id
+///                         (u64); last row is a sentinel
 /// residues    R x 72      CA xyz, CB xyz (f64), residue number (i64), chain and name string
 ///                         ids (u32), amino acid, insertion code, flags, padding
 /// strings     (N+1) x 8   end-to-end offsets into the string bytes, then the bytes, padded to 8
@@ -29,11 +30,13 @@ pub struct IndexError {
     pub why: str,
 }
 
-priv const INDEX_MAGIC: str = "3DGIDX02"
-/// The magic of images written before the 1.5 Å / 1.25 Å bins: same layout, different keys.
+priv const INDEX_MAGIC: str = "3DGIDX03"
+/// The magic of images written before the 1.5 Å / 1.25 Å bins: other keys.
 priv const INDEX_MAGIC_V1: str = "3DGIDX01"
+/// The magic of images written before a structure row named its source file: 16-byte rows.
+priv const INDEX_MAGIC_V2: str = "3DGIDX02"
 priv const INDEX_HEADER_LEN: u64 = 128
-priv const STRUCTURE_ROW: u64 = 16
+priv const STRUCTURE_ROW: u64 = 24
 priv const RESIDUE_ROW: u64 = 72
 priv const KEY_ROW: u64 = 16
 priv const POSTING_ROW: u64 = 12
@@ -74,6 +77,9 @@ pub struct HashedStructure {
     pub residues: Vec<ResidueFrame>,
     /// Triplets with residue numbers local to this structure.
     pub triplets: Vec<Triplet>,
+    /// The file the structure was read from, as the indexer was given it; empty when there is
+    /// none. The index only records it: a viewer uses it to fetch the atoms the index leaves out.
+    pub source: str = "",
 }
 
 /// Hashes one structure's residues. This is the per-file work the indexer runs in parallel.
@@ -125,6 +131,7 @@ pub fn encode_index(move parts: Vec<HashedStructure>, opts: BuildOptions) -> std
         }
         structure_rows.push_u64_le(intern(mut pool, part.id))
         structure_rows.push_u64_le(first)
+        structure_rows.push_u64_le(intern(mut pool, part.source))
         for r in part.residues {
             residue_rows.push_u64_le(r.ca.x.to_bits())
             residue_rows.push_u64_le(r.ca.y.to_bits())
@@ -149,6 +156,7 @@ pub fn encode_index(move parts: Vec<HashedStructure>, opts: BuildOptions) -> std
     // Sentinel row: where the residues of a structure past the last one would start.
     structure_rows.push_u64_le(0)
     structure_rows.push_u64_le(n_residues)
+    structure_rows.push_u64_le(0)
 
     postings.sort()
     let key_rows = std.bytes.Bytes.new()
@@ -252,6 +260,9 @@ pub fn IndexView.open(data: [u8]) -> IndexView fails { IndexError } {
     if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V1)) {
         fail IndexError { why: "this index was written by an older 3dgrep whose keys no longer match: rebuild it with `3dgrep index`" }
     }
+    if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V2)) {
+        fail IndexError { why: "this index was written by an older 3dgrep that did not record source files: rebuild it with `3dgrep index`" }
+    }
     if !std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC)) {
         fail IndexError { why: "not a 3dgrep index: wrong magic" }
     }
@@ -319,6 +330,14 @@ pub fn IndexView.structure_id(v: IndexView, s: u64) -> str fails { IndexError } 
         fail IndexError { why: "structure $s does not exist" }
     }
     v.string(std.bytes.load_u64_le(v.data, v.off_structures + s * STRUCTURE_ROW))?
+}
+
+/// The file structure `s` was indexed from, as the indexer was given it; empty when unknown.
+pub fn IndexView.structure_source(v: IndexView, s: u64) -> str fails { IndexError } {
+    if s >= v.n_structures {
+        fail IndexError { why: "structure $s does not exist" }
+    }
+    v.string(std.bytes.load_u64_le(v.data, v.off_structures + s * STRUCTURE_ROW + 16))?
 }
 
 /// The global residue numbers that belong to structure `s`.

@@ -5,10 +5,21 @@
 /// drawn there, nearer ink wins, and a cell takes the colour of its nearest dot. The query motif
 /// is cyan, the hit amber.
 ///
+/// A hit opens with every heavy atom of its motif residues drawn: the index keeps only CA and
+/// CB, so the rest is read from the query's structure file and from the file the hit was indexed
+/// from (`MotifHit.source`) the first time the hit is opened (`ViewerState.load_open`). Bonds
+/// come from the covalent bond table in `bonds.blood`, so rings close and carboxylates fork.
+/// Around each motif residue the backbone of its three neighbours either side is traced in the
+/// muted shade (`Stroke.Fold`): two unrelated folds can be seen arriving from different
+/// directions while their catalytic side chains lie on top of each other. `b` switches to the
+/// bare CA–CB stubs and back, `c` hides and shows the backbone context. A hit whose source file
+/// is gone, moved or no longer the file that was indexed is drawn as stubs.
+///
 /// Depth reads from intensity. The scene is cut into three bands along the camera's Z axis
 /// (`DepthBands`): the front third is bright and bold, the middle third plain, the back third
-/// muted and dim. The solid CA–CB vectors take the full range; the dashed CA–CA outline is
-/// context and never goes brighter than plain, so the residues nearest the viewer stand out.
+/// muted and dim. The motif's bonds and CA–CB vectors take the full range; the dashed CA–CA
+/// outline of the stub view never goes brighter than plain, and the backbone context is always
+/// muted and never hides motif ink, so the residues nearest the viewer stand out.
 ///
 /// Residue labels never overwrite each other. They are placed nearest residue first on a grid
 /// of taken cells (`place_labels`); a label whose place is taken tries a row up, a row down and
@@ -68,11 +79,14 @@ pub fn DepthBands.band(b: DepthBands, z: f64) -> u8 {
 /// What a line stands for, which decides how it is drawn.
 @derive(Copy, Eq)
 pub enum Stroke {
-    /// A catalytic CA–CB vector: solid, and bright when it is in the front band.
+    /// A bond or a CA–CB vector of the motif: solid, and bright when it is in the front band.
     Vector,
     /// The outline that ties the motif together: dashed, and never brighter than the middle
     /// band.
     Context,
+    /// The backbone of the residues around the motif: solid, always in the muted back shade,
+    /// and never drawn over motif ink however near it is.
+    Fold,
 }
 
 /// A context line alternates this many dots on and off.
@@ -96,8 +110,8 @@ pub struct Raster {
     /// Depth of the ink at each dot. Larger is nearer the viewer.
     priv depth: Vec<f64>,
     priv ink: Vec<u8>,
-    /// True where the ink is context (`Stroke.Context`).
-    priv context: Vec<bool>,
+    /// What the ink at each dot stands for.
+    priv stroke: Vec<Stroke>,
     priv bands: DepthBands,
 }
 
@@ -105,29 +119,32 @@ pub fn Raster.new(cols: u64, rows: u64) -> Raster {
     let dots = cols * 2 * rows * 4
     let depth: Vec<f64> = [0.0 for _ in 0..dots]
     let ink: Vec<u8> = [INK_NONE for _ in 0..dots]
-    let context: Vec<bool> = [false for _ in 0..dots]
-    Raster { cols, rows, depth, ink, context, bands: DepthBands.flat() }
+    let stroke: Vec<Stroke> = [.Vector for _ in 0..dots]
+    Raster { cols, rows, depth, ink, stroke, bands: DepthBands.flat() }
 }
 
 /// Sets where the canvas is cut into depth bands. A new canvas has no cuts.
 pub fn Raster.shade(mut r: Raster, bands: DepthBands) { r.bands = bands }
 
-priv fn Raster.put(mut r: Raster, x: i64, y: i64, z: f64, ink: u8, context: bool) {
+priv fn Raster.put(mut r: Raster, x: i64, y: i64, z: f64, ink: u8, stroke: Stroke) {
     if x < 0 || y < 0 { return }
     let ux = x.to_u64()
     let uy = y.to_u64()
     if ux >= r.cols * 2 || uy >= r.rows * 4 { return }
     let at = uy * r.cols * 2 + ux
-    if r.ink[at] == INK_NONE || z > r.depth[at] {
+    // Fold ink is the backdrop: anything else replaces it, and it replaces nothing else.
+    let fold = stroke == .Fold
+    let over_fold = r.stroke[at] == .Fold
+    if r.ink[at] == INK_NONE || (over_fold && !fold) || (over_fold == fold && z > r.depth[at]) {
         r.ink[at] = ink
         r.depth[at] = z
-        r.context[at] = context
+        r.stroke[at] = stroke
     }
 }
 
 /// Raises dot `(x, y)` with `ink` at depth `z` unless nearer ink is already there. Dots outside
 /// the canvas are dropped.
-pub fn Raster.plot(mut r: Raster, x: i64, y: i64, z: f64, ink: u8) { r.put(x, y, z, ink, false) }
+pub fn Raster.plot(mut r: Raster, x: i64, y: i64, z: f64, ink: u8) { r.put(x, y, z, ink, .Vector) }
 
 /// The nearest whole dot to coordinate `x`, kept inside a range that cannot overflow.
 priv fn dot_of(x: f64) -> i64 {
@@ -137,18 +154,18 @@ priv fn dot_of(x: f64) -> i64 {
 }
 
 /// Draws the segment from `a` to `b`. Both are in dot space: `x` and `y` in dots, `z` depth.
-/// A `Vector` is solid; `Context` alternates `CONTEXT_DASH` dots on and off.
+/// `Vector` and `Fold` are solid; `Context` alternates `CONTEXT_DASH` dots on and off.
 pub fn Raster.line(mut r: Raster, a: Vec3, b: Vec3, ink: u8, stroke: Stroke) {
     if !a.is_finite() || !b.is_finite() { return }
-    let context = stroke == .Context
+    let dashed = stroke == .Context
     let dx = (b.x - a.x).abs()
     let dy = (b.y - a.y).abs()
     let longest = if dx > dy { dx } else { dy }
     let steps: u64 = if longest < 1.0 { 1 } else if longest > 20000.0 { 20000 } else { longest.floor().to_u64() + 1 }
     for i in 0..(steps + 1) {
-        if context && (i / CONTEXT_DASH) % 2 == 1 { continue }
+        if dashed && (i / CONTEXT_DASH) % 2 == 1 { continue }
         let t = i.to_f64() / steps.to_f64()
-        r.put(dot_of(a.x + (b.x - a.x) * t), dot_of(a.y + (b.y - a.y) * t), a.z + (b.z - a.z) * t, ink, context)
+        r.put(dot_of(a.x + (b.x - a.x) * t), dot_of(a.y + (b.y - a.y) * t), a.z + (b.z - a.z) * t, ink, stroke)
     }
 }
 
@@ -206,7 +223,8 @@ pub struct Viewport {
 }
 
 /// Folds the dots into cells: each cell's Braille pattern, and the ink and depth band of its
-/// nearest dot. Context ink in the front band is shown in the middle one.
+/// nearest dot. Context ink in the front band is shown in the middle one. Fold ink is always
+/// shown in the back band, and colours a cell only when the cell holds nothing else.
 pub fn Raster.to_viewport(r: Raster) -> Viewport {
     let cells: Vec<Cell> = []
     for row in 0..r.rows {
@@ -214,16 +232,18 @@ pub fn Raster.to_viewport(r: Raster) -> Viewport {
             let mask: u8 = 0
             let ink: u8 = INK_NONE
             let nearest: f64 = 0.0
-            let context = false
+            let stroke: Stroke = .Vector
             for dy in 0..4 {
                 for dx in 0..2 {
                     let at = (row * 4 + dy) * r.cols * 2 + col * 2 + dx
                     if r.ink[at] == INK_NONE { continue }
                     mask = mask | braille_bit(dx, dy)
-                    if ink == INK_NONE || r.depth[at] > nearest {
+                    let fold = r.stroke[at] == .Fold
+                    let over_fold = stroke == .Fold
+                    if ink == INK_NONE || (over_fold && !fold) || (over_fold == fold && r.depth[at] > nearest) {
                         ink = r.ink[at]
                         nearest = r.depth[at]
-                        context = r.context[at]
+                        stroke = r.stroke[at]
                     }
                 }
             }
@@ -231,7 +251,13 @@ pub fn Raster.to_viewport(r: Raster) -> Viewport {
                 cells.push(BLANK_CELL)
             } else {
                 let band = r.bands.band(nearest)
-                let shown = if context && band == DEPTH_FRONT { DEPTH_MID } else { band }
+                let shown = if stroke == .Fold {
+                    DEPTH_BACK
+                } else if stroke == .Context && band == DEPTH_FRONT {
+                    DEPTH_MID
+                } else {
+                    band
+                }
                 cells.push(Cell { glyph: BRAILLE_BASE + mask.to_u32(), ink, band: shown })
             }
         }
@@ -408,20 +434,141 @@ priv fn label_band(bands: DepthBands, depth: f64) -> u8 {
     if bands.band(depth) == DEPTH_FRONT { DEPTH_FRONT } else { DEPTH_MID }
 }
 
-/// Draws `hit` as seen through rotation `view` at magnification `zoom` into `cols` × `rows`
-/// cells.
-///
-/// Each residue is a CA blob with a solid stick to its CB. Dashed lines join the CAs in query
-/// order, closing the loop, so the shape of the motif reads at a glance. The query (already
-/// superposed onto the hit) is `INK_QUERY`, the hit `INK_HIT`. The depth range of the atoms is
-/// cut into three bands (`DepthBands.thirds`) and every cell carries the band of its nearest
-/// ink. With `labels`, each query residue is named above its CA and each hit residue below,
-/// moved or shortened where two would collide (`place_labels`).
-pub fn render_hit(hit: MotifHit, view: Mat3, zoom: f64, labels: bool, cols: u64, rows: u64) -> Viewport {
-    let raster = Raster.new(cols, rows)
-    let n = hit.matches.len()
-    if n == 0 || cols == 0 || rows == 0 { return raster.to_viewport() }
+/// The heavy atoms of one hit and of the query laid over it, both in the hit's frame.
+pub struct HitAtoms {
+    /// The query's motif residues and their neighbours, moved by the hit's transform.
+    pub query: Vec<HeavyResidue>,
+    /// The hit's matched residues and their neighbours, as its structure file has them.
+    pub hit: Vec<HeavyResidue>,
+}
 
+/// How far, in Å, a motif residue's CA in a structure file may lie from where the search put
+/// it. Farther than this and the file is not the one that was indexed, so it is not drawn.
+pub const SOURCE_DRIFT: f64 = 0.05
+
+/// How far past the motif's own atoms the picture reaches, in Å, to show the backbone context.
+/// Context beyond that runs off the edge of the pane.
+pub const CONTEXT_MARGIN: f64 = 4.0
+
+/// True when `residues` hold motif residue `label` with its CA within `SOURCE_DRIFT` of `ca`.
+priv fn motif_ca_agrees(residues: [HeavyResidue], label: str, ca: Vec3) -> bool {
+    for res in residues {
+        if res.motif && res.label == label {
+            return if res.atom("CA") is .Some(p) { p.dist(ca) <= SOURCE_DRIFT } else { false }
+        }
+    }
+    false
+}
+
+/// The heavy atoms to draw for `hit`: its matched residues and their neighbours from `target`
+/// (the structure the hit was found in), and the query's from `query`, moved onto the hit by the
+/// hit's Kabsch transform. Pure.
+///
+/// `.None` when either structure lacks a matched residue or has its CA somewhere other than
+/// where the search found it: the file is then not the one behind the hit, and the caller falls
+/// back to the CA–CB stubs the hit itself carries.
+pub fn hit_atoms_of(query: Structure, target: Structure, hit: MotifHit) -> Option<HitAtoms> {
+    let q = heavy_atoms_around(query, [m.query_label.clone() for m in hit.matches], FLANK_RESIDUES)
+    let h = heavy_atoms_around(target, [m.hit_label.clone() for m in hit.matches], FLANK_RESIDUES)
+    for i in 0..q.len() {
+        for j in 0..q[i].atoms.len() {
+            q[i].atoms[j].pos = hit.transform.apply(q[i].atoms[j].pos)
+        }
+    }
+    for m in hit.matches {
+        if !motif_ca_agrees(q, m.query_label, m.query_ca) || !motif_ca_agrees(h, m.hit_label, m.hit_ca) { return .None }
+    }
+    .Some(HitAtoms { query: q, hit: h })
+}
+
+/// How a hit is looked at.
+pub struct Camera {
+    /// Rotation applied to the scene before projection.
+    pub view: Mat3,
+    pub zoom: f64,
+    /// Name the residues.
+    pub labels: bool,
+    /// Draw every heavy atom of the motif residues when they are at hand; when false, or when
+    /// they are not, draw the CA–CB stubs.
+    pub full: bool,
+    /// With heavy atoms: also trace the backbone of the residues around the motif.
+    pub context: bool,
+}
+
+/// Where the scene sits on the canvas: its centre, dots per Å, and the canvas's middle.
+@derive(Copy)
+priv struct Framing {
+    centre: Vec3,
+    scale: f64,
+    cx: f64,
+    cy: f64,
+}
+
+/// `p` in dot space as seen through `view`: `x` and `y` in dots, `z` the depth in Å.
+priv fn scene_dot(f: Framing, view: Mat3, p: Vec3) -> Vec3 {
+    let v = view.apply(p.sub(f.centre))
+    Vec3.new(f.cx + v.x * f.scale, f.cy - v.y * f.scale, v.z)
+}
+
+/// A line of the scene in dot space.
+@derive(Copy)
+priv struct Stick {
+    a: Vec3,
+    b: Vec3,
+    ink: u8,
+    stroke: Stroke,
+}
+
+/// The farthest an atom of a residue can be from that residue's CA, in Å, and still be part of
+/// it. The longest real reach is an arginine's NH at about 7.3 Å.
+pub const MAX_RESIDUE_REACH: f64 = 10.0
+
+/// The distance from `centre` of the farthest atom of `residues`, of the motif residues only
+/// with `motif_only`. An atom farther than `MAX_RESIDUE_REACH` from its own residue's CA is a
+/// damaged coordinate: no bond to it is drawn, so it must not shrink the picture either.
+priv fn atoms_reach(residues: [HeavyResidue], centre: Vec3, motif_only: bool) -> f64 {
+    let reach: f64 = 0.0
+    for res in residues {
+        if motif_only && !res.motif { continue }
+        let .Some(ca) = res.atom("CA") else { continue }
+        for a in res.atoms {
+            if !(a.pos.dist(ca) <= MAX_RESIDUE_REACH) { continue }
+            let d = a.pos.dist(centre)
+            if d > reach { reach = d }
+        }
+    }
+    reach
+}
+
+/// Adds the lines of one side of the scene: every bond of each motif residue as a `Vector`
+/// and, with `context`, the backbone of the other residues and the peptide bonds that join
+/// neighbours as `Fold`.
+priv fn push_sticks(residues: [HeavyResidue], ink: u8, cam: Camera, frame: Framing, mut out: Vec<Stick>) {
+    for i in 0..residues.len {
+        let res = residues[i]
+        if res.motif {
+            for bond in residue_bonds(res) {
+                out.push(Stick { a: scene_dot(frame, cam.view, bond.a), b: scene_dot(frame, cam.view, bond.b), ink, stroke: .Vector })
+            }
+        } else if cam.context {
+            for bond in backbone_trace(res) {
+                out.push(Stick { a: scene_dot(frame, cam.view, bond.a), b: scene_dot(frame, cam.view, bond.b), ink, stroke: .Fold })
+            }
+        }
+        if cam.context && i + 1 < residues.len {
+            if peptide_bond(res, residues[i + 1]) is .Some(bond) {
+                out.push(Stick { a: scene_dot(frame, cam.view, bond.a), b: scene_dot(frame, cam.view, bond.b), ink, stroke: .Fold })
+            }
+        }
+    }
+}
+
+/// Where the scene of `hit` sits on a canvas of `cols` × `rows` cells at magnification `zoom`:
+/// centred on the centroid of the motif's CA and CB atoms, the farthest of them (with `atoms`,
+/// the farthest heavy atom no more than `CONTEXT_MARGIN` past the motif's own) scaled to 85% of
+/// the way to the pane's nearer edge.
+priv fn frame_scene(hit: MotifHit, atoms: Option<HitAtoms>, zoom: f64, cols: u64, rows: u64) -> Framing {
+    let n = hit.matches.len()
     // Frame the scene: centre on the centroid, scale the farthest atom to the pane's edge.
     let sum = Vec3.zero()
     for m in hit.matches {
@@ -436,54 +583,103 @@ pub fn render_hit(hit: MotifHit, view: Mat3, zoom: f64, labels: bool, cols: u64,
             if d > radius { radius = d }
         }
     }
+    if atoms is .Some(a) {
+        let motif = radius
+        let query_motif = atoms_reach(a.query, centre, true)
+        let hit_motif = atoms_reach(a.hit, centre, true)
+        if query_motif > motif { motif = query_motif }
+        if hit_motif > motif { motif = hit_motif }
+        let all = motif
+        let query_all = atoms_reach(a.query, centre, false)
+        let hit_all = atoms_reach(a.hit, centre, false)
+        if query_all > all { all = query_all }
+        if hit_all > all { all = hit_all }
+        radius = if all < motif + CONTEXT_MARGIN { all } else { motif + CONTEXT_MARGIN }
+    }
     let width = (cols * 2).to_f64()
     let height = (rows * 4).to_f64()
     let half = if width < height { width / 2.0 } else { height / 2.0 }
-    let scale = zoom * 0.85 * half / radius
-    let cx = (width - 1.0) / 2.0
-    let cy = (height - 1.0) / 2.0
+    Framing {
+        centre,
+        scale: zoom * 0.85 * half / radius,
+        cx: (width - 1.0) / 2.0,
+        cy: (height - 1.0) / 2.0,
+    }
+}
 
-    // Project every atom to dot space once.
-    let qca: Vec<Vec3> = []
-    let qcb: Vec<Vec3> = []
-    let hca: Vec<Vec3> = []
-    let hcb: Vec<Vec3> = []
+/// Draws `hit` as seen through `cam` into `cols` × `rows` cells.
+///
+/// With `atoms` and `cam.full`, every motif residue is drawn bond by bond from its heavy atoms
+/// (`residue_bonds`), so rings, forks and hooks show; with `cam.context` the backbone of the
+/// residues either side is traced in the muted shade. Without `atoms`, or with `cam.full` off,
+/// each residue is a solid stick from CA to CB, and dashed lines join the CAs in query order,
+/// closing the loop. Either way each motif CA is a blob. The query (already superposed onto
+/// the hit) is `INK_QUERY`, the hit `INK_HIT`. The depth range of the motif's solid ink is cut
+/// into three bands (`DepthBands.thirds`) and every cell carries the band of its nearest ink.
+/// With `cam.labels`, each query residue is named above its CA and each hit residue below,
+/// moved or shortened where two would collide (`place_labels`).
+///
+/// The scene is centred on the motif's CA and CB atoms. Stubs fill the pane; heavy atoms are
+/// framed `CONTEXT_MARGIN` wider than the motif, the same whatever `b` and `c` are set to, so
+/// toggling them never moves the picture.
+pub fn render_hit(hit: MotifHit, atoms: Option<HitAtoms>, cam: Camera, cols: u64, rows: u64) -> Viewport {
+    let raster = Raster.new(cols, rows)
+    let n = hit.matches.len()
+    if n == 0 || cols == 0 || rows == 0 { return raster.to_viewport() }
+
+    let frame = frame_scene(hit, atoms, cam.zoom, cols, rows)
+
+    // The CA and CB of every matched residue in dot space: blobs, stubs and label anchors.
+    let qca: Vec<Vec3> = [scene_dot(frame, cam.view, m.query_ca) for m in hit.matches]
+    let qcb: Vec<Vec3> = [scene_dot(frame, cam.view, m.query_cb) for m in hit.matches]
+    let hca: Vec<Vec3> = [scene_dot(frame, cam.view, m.hit_ca) for m in hit.matches]
+    let hcb: Vec<Vec3> = [scene_dot(frame, cam.view, m.hit_cb) for m in hit.matches]
+
+    let sticks: Vec<Stick> = []
+    let in_atoms = false
+    if cam.full {
+        if atoms is .Some(a) {
+            push_sticks(a.query, INK_QUERY, cam, frame, mut sticks)
+            push_sticks(a.hit, INK_HIT, cam, frame, mut sticks)
+            in_atoms = true
+        }
+    }
+    if !in_atoms {
+        for i in 0..n {
+            let next = (i + 1) % n
+            if n >= 3 || next > i {
+                sticks.push(Stick { a: qca[i], b: qca[next], ink: INK_QUERY, stroke: .Context })
+                sticks.push(Stick { a: hca[i], b: hca[next], ink: INK_HIT, stroke: .Context })
+            }
+            sticks.push(Stick { a: qca[i], b: qcb[i], ink: INK_QUERY, stroke: .Vector })
+            sticks.push(Stick { a: hca[i], b: hcb[i], ink: INK_HIT, stroke: .Vector })
+        }
+    }
+
+    // Depth bands span the motif's own solid ink; what surrounds it does not stretch them.
     let farthest: f64 = 0.0
     let nearest: f64 = 0.0
     let any_depth = false
-    for m in hit.matches {
-        let points: [Vec3; 4] = [m.query_ca, m.query_cb, m.hit_ca, m.hit_cb]
-        let dots: Vec<Vec3> = []
-        for p in points {
-            let v = view.apply(p.sub(centre))
-            dots.push(Vec3.new(cx + v.x * scale, cy - v.y * scale, v.z))
-            if !any_depth || v.z < farthest { farthest = v.z }
-            if !any_depth || v.z > nearest { nearest = v.z }
+    for stick in sticks {
+        if stick.stroke != .Vector { continue }
+        let ends: [f64; 2] = [stick.a.z, stick.b.z]
+        for z in ends {
+            if !any_depth || z < farthest { farthest = z }
+            if !any_depth || z > nearest { nearest = z }
             any_depth = true
         }
-        qca.push(dots[0])
-        qcb.push(dots[1])
-        hca.push(dots[2])
-        hcb.push(dots[3])
     }
-
     let bands = DepthBands.thirds(farthest, nearest)
     raster.shade(bands)
 
+    for stick in sticks { raster.line(stick.a, stick.b, stick.ink, stick.stroke) }
     for i in 0..n {
-        let next = (i + 1) % n
-        if n >= 3 || next > i {
-            raster.line(qca[i], qca[next], INK_QUERY, .Context)
-            raster.line(hca[i], hca[next], INK_HIT, .Context)
-        }
-        raster.line(qca[i], qcb[i], INK_QUERY, .Vector)
-        raster.line(hca[i], hcb[i], INK_HIT, .Vector)
         raster.ball(qca[i], INK_QUERY)
         raster.ball(hca[i], INK_HIT)
     }
 
     let vp = raster.to_viewport()
-    if labels {
+    if cam.labels {
         let wishes: Vec<LabelWish> = []
         for i in 0..n {
             let m = hit.matches[i]
@@ -522,10 +718,81 @@ pub struct ViewerState {
     pub view: Mat3,
     pub zoom: f64,
     pub labels: bool,
+    /// Draw heavy-atom side chains where they are at hand (`b` toggles); stubs when false.
+    pub full: bool,
+    /// Trace the backbone around the motif (`c` toggles). Only heavy-atom pictures have it.
+    pub context: bool,
+    /// The structure the query came from, when the viewer was given it: where the query's
+    /// heavy atoms are taken from.
+    pub query: Option<Structure>,
+    /// The heavy atoms of each hit, once it has been opened and its source file could be read.
+    pub atoms: Vec<Option<HitAtoms>>,
+    /// True for each hit whose heavy atoms have been looked for.
+    pub tried: Vec<bool>,
 }
 
+/// An RMSD below this, in Å, is a structure matched against itself.
+pub const SELF_HIT_RMSD: f64 = 1.0e-3
+
+/// True when `hit` is the query finding itself: the structure the query was cut from, at an
+/// RMSD of nothing. Every query has this hit in an index that holds its own structure.
+pub fn is_self_hit(query_id: str, hit: MotifHit) -> bool {
+    hit.rmsd < SELF_HIT_RMSD && (hit.structure_id == query_id || hit.structure_id.ends_with("/$query_id"))
+}
+
+/// A viewer over `hits`, heavy atoms and backbone context switched on.
+///
+/// It opens on the first hit, unless that is the query finding itself and there is another: a
+/// structure laid over itself shows nothing, so the viewer opens on hit 2 and leaves hit 1 one
+/// `p` away.
 pub fn ViewerState.new(query_id: str, move hits: Vec<MotifHit>) -> ViewerState {
-    ViewerState { query_id: query_id.clone(), hits, selected: 0, view: initial_view(), zoom: 1.0, labels: true }
+    let selected: u64 = if hits.len() >= 2 && is_self_hit(query_id, hits[0]) { 1 } else { 0 }
+    let atoms: Vec<Option<HitAtoms>> = [.None for _ in 0..hits.len()]
+    let tried: Vec<bool> = [false for _ in 0..hits.len()]
+    ViewerState {
+        query_id: query_id.clone(), hits, selected, view: initial_view(), zoom: 1.0, labels: true,
+        full: true, context: true, query: .None, atoms, tried,
+    }
+}
+
+/// The camera the state asks for.
+pub fn ViewerState.camera(s: ViewerState) -> Camera {
+    Camera { view: s.view.clone(), zoom: s.zoom, labels: s.labels, full: s.full, context: s.context }
+}
+
+/// Fetches the heavy atoms of the open hit, the first time it is opened.
+///
+/// The query's come from the structure the viewer was given, the hit's from the file the index
+/// recorded for it (`MotifHit.source`), read as a regular file of bounded size. A hit with no
+/// recorded file, a file that is gone or unreadable, or one that no longer holds the matched
+/// residues where the index has them, is no error: the hit keeps no atoms and is drawn as
+/// CA–CB stubs.
+pub fn ViewerState.load_open(mut s: ViewerState) needs { std.sys.Fs } {
+    let at = s.selected
+    if at >= s.hits.len() || s.tried[at] { return }
+    s.tried[at] = true
+    let source = s.hits[at].source.clone()
+    if source.len() == 0 { return }
+    let .Some(query) = s.query else { return }
+    let .Ok(target) = try read_structure_guarded(.None, source) else { return }
+    let found = hit_atoms_of(query, target, s.hits[at])
+    s.atoms[at] = found
+}
+
+/// What the open hit is drawn as, for the legend: `atoms+context`, `atoms`, `stubs`, or
+/// `stubs: no file` when the hit's heavy atoms were looked for and not found.
+pub fn ViewerState.mode_text(s: ViewerState) -> str {
+    if s.selected >= s.hits.len() { return "" }
+    if s.atoms[s.selected] is .None {
+        return if s.tried[s.selected] { "stubs: no file" } else { "stubs" }
+    }
+    if !s.full {
+        "stubs"
+    } else if s.context {
+        "atoms+context"
+    } else {
+        "atoms"
+    }
 }
 
 /// A message from a control of the viewer.
@@ -558,8 +825,9 @@ pub fn viewer_update(mut s: ViewerState, msg: ViewerMsg) -> tui.Action {
 /// Applies one key to the viewer.
 ///
 /// `h`/`l` and the left/right arrows turn the scene about the vertical axis, `k`/`j` and
-/// up/down about the horizontal one, `+`/`-` zoom, `n`/`p` open the next/previous hit, `t`
-/// toggles residue labels, `r` resets the camera, `q` or Escape quits. Key releases and
+/// up/down about the horizontal one, `+`/`-` zoom, `n`/`p` open the next/previous hit, `b`
+/// switches between heavy-atom side chains and CA–CB stubs, `c` shows or hides the backbone
+/// around the motif, `t` toggles residue labels, `r` resets the camera, `q` or Escape quits. Key releases and
 /// Ctrl-chords are left alone, so Ctrl-C keeps its meaning.
 pub fn viewer_key(mut s: ViewerState, ev: terminal.Event) -> tui.Action {
     match ev {
@@ -582,6 +850,10 @@ pub fn viewer_key(mut s: ViewerState, ev: terminal.Event) -> tui.Action {
                 if s.selected + 1 < s.hits.len() { s.selected += 1 }
             } else if code == 'p' {
                 if s.selected > 0 { s.selected -= 1 }
+            } else if code == 'b' {
+                s.full = !s.full
+            } else if code == 'c' {
+                s.context = !s.context
             } else if code == 't' {
                 s.labels = !s.labels
             } else if code == 'r' {
@@ -634,7 +906,8 @@ pub fn compact_mapping(hit: MotifHit) -> str {
     out
 }
 
-/// The table line of hit `at`: rank, structure, RMSD, sequence identity, residue mapping.
+/// The table line of hit `at`: rank, structure, RMSD, share of motif residues whose amino acid
+/// is the same in the hit, residue mapping.
 pub fn hit_row_text(s: ViewerState, at: u64) -> str {
     let h = s.hits[at]
     let out: str = if at == s.selected { "> " } else { "  " }
@@ -658,6 +931,15 @@ pub fn table_width(width: u64, content: u64) -> u64 {
     if w < 30 { 30 } else { w }
 }
 
+/// The line of keys under the panes, in a form that fits a terminal `width` cells wide.
+pub fn key_line(width: u64) -> str {
+    if width >= 92 {
+        "hjkl/arrows rotate  +/- zoom  n/p hit  b:atoms/stubs  c:context  t labels  r reset  q quit"
+    } else {
+        "hjkl:rotate +/-:zoom n/p:hit b:atoms/stubs c:context t:labels r:reset q:quit"
+    }
+}
+
 /// Declares one frame of the viewer.
 pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
     let width = v.width().to_u64()
@@ -678,7 +960,7 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
         v.text_untrusted("3dgrep  query ${s.query_id}  $n hits", .{ bold: true })
         v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             v.col(tui.Box { width: .fixed(left.to_u16()), height: .Fill, border: .Single }) { mut v =>
-                v.text("    # structure   rmsd ident  mapping", .{ dim: true })
+                v.text("    # structure   rmsd aa_id  mapping", .{ dim: true })
                 if n == 0 {
                     v.text("  no hits")
                 } else {
@@ -712,12 +994,15 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                     v.rich { mut v =>
                         v.span("⣿ query ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
                         v.span("⣿ hit", .{ foreground: ink_color(INK_HIT, DEPTH_MID) })
-                        v.span("   depth ", .{ dim: true })
+                        // The mode comes before the depth key: on a narrow pane it is the
+                        // depth key that runs off the edge.
+                        v.span(" [${s.mode_text()}]", .{ dim: true })
+                        v.span("  depth ", .{ dim: true })
                         v.span("⣿ near ", .{ foreground: ink_color(INK_QUERY, DEPTH_FRONT), bold: true })
                         v.span("⣿ mid ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
                         v.span("⣿ far", .{ foreground: ink_color(INK_QUERY, DEPTH_BACK), dim: true })
                     }
-                    let picture = render_hit(open, s.view, s.zoom, s.labels, view_cols, view_rows)
+                    let picture = render_hit(open, s.atoms[s.selected], s.camera(), view_cols, view_rows)
                     for row in 0..picture.rows {
                         v.rich { mut v =>
                             for run in picture.runs(row) {
@@ -733,13 +1018,18 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                 }
             }
         }
-        v.text("h/j/k/l or arrows rotate   +/- zoom   n/p hit   t labels   r reset   q quit", .{ dim: true })
+        v.text(key_line(width), .{ dim: true })
     }
 }
 
 /// Runs the viewer on the terminal until the user quits. Returns the terminal status code.
-pub fn run_viewer(query_id: str, move hits: Vec<MotifHit>) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+///
+/// `query` is the structure the motif was cut from, when the caller has it. The file system is
+/// only read: each hit's source file, once, when the hit is first opened.
+pub fn run_viewer(query_id: str, move hits: Vec<MotifHit>, move query: Option<Structure>) -> i32 needs { std.sys.Fs, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let state = ViewerState.new(query_id, move hits)
+    state.query = query
+    state.load_open()
     let config = tui.RunConfig { title: "3dgrep" }
     let rt = tui.Runtime.new<ViewerMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
@@ -749,7 +1039,15 @@ pub fn run_viewer(query_id: str, move hits: Vec<MotifHit>) -> i32 needs { std.sy
     tui.run(
         mut rt, mut state, config, wake, inbox,
         { mut s, mut v => draw_viewer(s, mut v) },
-        { mut s, move msg => viewer_update(mut s, msg) },
-        { mut s, ev, _ => viewer_key(mut s, ev) },
+        { mut s, move msg =>
+            let action = viewer_update(mut s, msg)
+            s.load_open()
+            action
+        },
+        { mut s, ev, _ =>
+            let action = viewer_key(mut s, ev)
+            s.load_open()
+            action
+        },
     )
 }
