@@ -1,0 +1,316 @@
+/// Geometric hashing of residue triplets. Pure: no `needs`, no I/O.
+///
+/// Every triplet of residues whose three CA-CA distances fall in the index envelope (2–15.5 Å
+/// by default) gets one 64-bit key built only from quantities a rigid motion cannot change:
+///
+/// ```text
+/// bit  63      mode        0 = exact amino acids, 1 = physicochemical groups
+/// bits 58..62  type 1      amino-acid index (0..20) or group (0..6)
+/// bits 53..57  type 2
+/// bits 48..52  type 3
+/// bits 43..47  CA1-CA2     distance in 1.5 Å bins counted from 2 Å
+/// bits 38..42  CA1-CA3
+/// bits 33..37  CA2-CA3
+/// bits 27..32  CB1-CB2     distance in 1.25 Å bins counted from 0 Å
+/// bits 21..26  CB1-CB3
+/// bits 15..20  CB2-CB3
+/// bit  14      handedness  sign of (CA2-CA1) x (CA3-CA1) . (CB1-CA1)
+/// bits 0..13   zero
+/// ```
+///
+/// The three vertices are put in ascending type order first, so the key does not depend on the
+/// order residues come in. Vertices of equal type are stored in ascending residue order; a query
+/// probes every order of its tied vertices instead (`probe_keys` is called once per order).
+///
+/// The key is a coarse bucket, not the match test. A query looks in the bucket its own distances
+/// fall in and, on each of the six distance axes, in the one neighbouring bucket nearest to it:
+/// at most 2^6 = 64 keys per vertex order, 128 when the handedness has to be probed both ways.
+/// Whether a posting met that way really matches is decided afterwards, on exact distances and
+/// an exact superposition, in `search.blood`.
+///
+/// What that lookup is guaranteed to reach: every stored triplet whose distances each differ
+/// from the query's by at most half a bin (0.75 Å CA-CA, 0.625 Å CB-CB), which is what atoms
+/// displaced by up to 0.31 Å produce. A larger difference, up to one bin, is reached when the
+/// query's distance lies on the side of its bin that faces it, and missed otherwise.
+namespace grep3d
+
+/// Width of one CA-CA distance bin in Å.
+pub const CA_BIN_WIDTH: f64 = 1.5
+/// Width of one CB-CB distance bin in Å.
+pub const CB_BIN_WIDTH: f64 = 1.25
+/// Where CA bin 0 starts: the lower edge of the default index envelope. CB bins start at 0.
+pub const CA_BIN_ORIGIN: f64 = 2.0
+/// Default CA-CA window of query triplets, in Å.
+pub const DEFAULT_MIN_DIST: f64 = 3.0
+pub const DEFAULT_MAX_DIST: f64 = 14.0
+/// How far past the query window an index stores triplets, in Å: a triplet whose sides drift
+/// across 3 Å or 14 Å between two structures is still there to be met.
+pub const ENVELOPE_PAD_BELOW: f64 = 1.0
+pub const ENVELOPE_PAD_ABOVE: f64 = 1.5
+/// The largest window end an index accepts. The key could hold more (5 bits of 1.5 Å bins reach
+/// 50 Å); the limit is there because the triplet count grows with the cube of the window.
+pub const MAX_INDEXABLE_DIST: f64 = 15.5
+/// Default distance tolerance of a query, in Å: how much a CA-CA distance between two matched
+/// residues may differ from the query's. 1.25 Å spans the backbone drift between convergently
+/// evolved active sites (1.08 Å between the His-Asp pairs of trypsin and subtilisin).
+pub const DEFAULT_TOLERANCE: f64 = 1.25
+/// The most keys `probe_keys` yields for one vertex order: 2 bins on 6 axes, both hands.
+pub const MAX_PROBES_PER_ORDER: u64 = 128
+
+priv const CA_BIN_MAX: u64 = 31
+priv const CB_BIN_MAX: u64 = 63
+
+/// One residue as hashing sees it: a type and two points.
+@derive(Copy, Show)
+pub struct Site {
+    /// Amino-acid index, `AA_UNKNOWN` for non-standard residues.
+    pub aa: u8,
+    pub ca: Vec3,
+    pub cb: Vec3,
+}
+
+pub fn Site.of(r: ResidueFrame) -> Site { Site { aa: r.aa, ca: r.ca, cb: r.cb } }
+
+/// How residue identity enters the key.
+@derive(Copy, Eq, Show)
+pub enum MatchMode {
+    /// The same amino acid at every position.
+    Exact,
+    /// The same physicochemical group at every position (`aa_group`).
+    Group,
+}
+
+/// The type code of amino acid `aa` under `mode`.
+pub fn site_type(mode: MatchMode, aa: u8) -> u8 {
+    match mode {
+        .Exact => if aa < AA_UNKNOWN { aa } else { AA_UNKNOWN },
+        .Group => aa_group(aa),
+    }
+}
+
+/// The bin of a length measured from its axis origin. Negative and non-finite input lands in
+/// bin 0, anything past the field in its last bin.
+priv fn bin_of(offset: f64, width: f64, cap: u64) -> u64 {
+    if !(offset > 0.0) { return 0 }
+    let bins = (offset / width).floor()
+    if !(bins < cap.to_f64()) { return cap }
+    bins.to_u64()
+}
+
+/// The bin a CA-CA distance falls in.
+pub fn ca_bin(d: f64) -> u64 { bin_of(d - CA_BIN_ORIGIN, CA_BIN_WIDTH, CA_BIN_MAX) }
+
+/// The bin a CB-CB distance falls in.
+pub fn cb_bin(d: f64) -> u64 { bin_of(d, CB_BIN_WIDTH, CB_BIN_MAX) }
+
+/// Packs the fields of a key. Types above 31 and bins above their field are the caller's bug;
+/// they are masked rather than allowed to spill into a neighbour.
+pub fn pack_key(mode: MatchMode, t1: u8, t2: u8, t3: u8, ca12: u64, ca13: u64, ca23: u64, cb12: u64, cb13: u64, cb23: u64, right_handed: bool) -> TripletKey {
+    let m: u64 = if mode == .Group { 1 } else { 0 }
+    let h: u64 = if right_handed { 1 } else { 0 }
+    let bits = (m << 63)
+        | ((t1.to_u64() & 31) << 58)
+        | ((t2.to_u64() & 31) << 53)
+        | ((t3.to_u64() & 31) << 48)
+        | ((ca12 & 31) << 43)
+        | ((ca13 & 31) << 38)
+        | ((ca23 & 31) << 33)
+        | ((cb12 & 63) << 27)
+        | ((cb13 & 63) << 21)
+        | ((cb23 & 63) << 15)
+        | (h << 14)
+    TripletKey { bits }
+}
+
+/// The key with its handedness bit flipped: the key of the mirror image.
+pub fn TripletKey.mirrored(k: TripletKey) -> TripletKey { TripletKey { bits: k.bits ^ (1 << 14) } }
+
+/// The signed volume `(CA_b - CA_a) x (CA_c - CA_a) . (CB_a - CA_a)`. Its sign is the handedness
+/// of the triplet: a mirror image flips it, a rigid motion cannot.
+pub fn handedness(a: Site, b: Site, c: Site) -> f64 {
+    b.ca.sub(a.ca).cross(c.ca.sub(a.ca)).dot(a.cb.sub(a.ca))
+}
+
+/// The key of a triplet whose vertices are already in canonical order.
+pub fn triplet_key(mode: MatchMode, a: Site, b: Site, c: Site) -> TripletKey {
+    pack_key(
+        mode,
+        site_type(mode, a.aa),
+        site_type(mode, b.aa),
+        site_type(mode, c.aa),
+        ca_bin(a.ca.dist(b.ca)),
+        ca_bin(a.ca.dist(c.ca)),
+        ca_bin(b.ca.dist(c.ca)),
+        cb_bin(a.cb.dist(b.cb)),
+        cb_bin(a.cb.dist(c.cb)),
+        cb_bin(b.cb.dist(c.cb)),
+        handedness(a, b, c) > 0.0,
+    )
+}
+
+/// One indexed triplet: its key and its three residues in the key's vertex order.
+/// Ordered by key, then by residues: the order postings take in the index.
+@derive(Copy, Eq, Ord, Show)
+pub struct Triplet {
+    pub key: TripletKey,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+/// True when `x` must come before `y` in canonical vertex order: lower type first, then lower
+/// residue index.
+priv fn vertex_before(sites: [Site], mode: MatchMode, x: u64, y: u64) -> bool {
+    let tx = site_type(mode, sites[x].aa)
+    let ty = site_type(mode, sites[y].aa)
+    tx < ty || (tx == ty && x < y)
+}
+
+/// The triplet of residues `i`, `j`, `k` (any order) with its vertices put in canonical order.
+pub fn canonical_triplet(sites: [Site], mode: MatchMode, i: u64, j: u64, k: u64) -> Triplet {
+    let a = i
+    let b = j
+    let c = k
+    if vertex_before(sites, mode, b, a) {
+        let s = a
+        a = b
+        b = s
+    }
+    if vertex_before(sites, mode, c, b) {
+        let s = b
+        b = c
+        c = s
+    }
+    if vertex_before(sites, mode, b, a) {
+        let s = a
+        a = b
+        b = s
+    }
+    Triplet {
+        key: triplet_key(mode, sites[a], sites[b], sites[c]),
+        a: a.to_u32(),
+        b: b.to_u32(),
+        c: c.to_u32(),
+    }
+}
+
+/// Appends to `out` one triplet for every unordered triple of `sites` whose three CA-CA
+/// distances lie in `[min_dist, max_dist]`. Residue numbers in the result index into `sites`.
+pub fn enumerate_triplets(sites: [Site], mode: MatchMode, min_dist: f64, max_dist: f64, mut out: Vec<Triplet>) {
+    let n = sites.len
+    if n < 3 { return }
+    let lo2 = min_dist * min_dist
+    let hi2 = max_dist * max_dist
+    // Sweep along x so each residue only meets the ones within `max_dist` of it on that axis.
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { p, q => sites[p].ca.x.cmp(sites[q].ca.x) }
+    // near[i]: residues above i that are in range of i.
+    let near: Vec<Vec<u32>> = [[] for _ in 0..n]
+    for p in 0..n {
+        let i = order[p]
+        let at = sites[i].ca
+        for q in (p + 1)..n {
+            let j = order[q]
+            let other = sites[j].ca
+            if other.x - at.x > max_dist { break }
+            let d = other.sub(at)
+            let d2 = d.dot(d)
+            if d2 < lo2 || d2 > hi2 { continue }
+            if i < j { near[i].push(j.to_u32()) } else { near[j].push(i.to_u32()) }
+        }
+    }
+    for i in 0..n {
+        near[i].sort()
+        let count = near[i].len()
+        for x in 0..count {
+            let j = near[i][x].to_u64()
+            for y in (x + 1)..count {
+                let k = near[i][y].to_u64()
+                let d = sites[j].ca.sub(sites[k].ca)
+                let d2 = d.dot(d)
+                if d2 < lo2 || d2 > hi2 { continue }
+                out.push(canonical_triplet(sites, mode, i, j, k))
+            }
+        }
+    }
+}
+
+/// The bins one distance axis is looked up in: its own, and at most one neighbour.
+@derive(Copy)
+priv struct BinProbe {
+    own: u64,
+    neighbour: u64,
+    count: u64,
+}
+
+priv fn BinProbe.at(p: BinProbe, i: u64) -> u64 { if i == 0 { p.own } else { p.neighbour } }
+
+/// The bins to look in for a length `offset` past its axis origin: the bin it falls in, plus the
+/// nearer of the two neighbouring bins when the edge shared with it is within `tolerance`. At
+/// the ends of the axis, where the nearer neighbour does not exist, the other one stands in.
+priv fn bin_probe(offset: f64, width: f64, cap: u64, tolerance: f64) -> BinProbe {
+    let own = bin_of(offset, width, cap)
+    let alone = BinProbe { own, neighbour: own, count: 1 }
+    if !(tolerance > 0.0) { return alone }
+    let into = (if offset > 0.0 { offset } else { 0.0 }) - own.to_f64() * width
+    let above = width - into
+    let has_lower = own > 0
+    let has_upper = own < cap
+    if has_lower && (into <= above || !has_upper) {
+        if into <= tolerance { return BinProbe { own, neighbour: own - 1, count: 2 } }
+        return alone
+    }
+    if has_upper && above <= tolerance { return BinProbe { own, neighbour: own + 1, count: 2 } }
+    alone
+}
+
+/// How far the signed volume of a triplet can move when each of its atoms moves by at most
+/// `eps`: with u = CA_b - CA_a, v = CA_c - CA_a, w = CB_a - CA_a every difference vector changes
+/// by at most 2 eps, which bounds the change of (u x v) . w term by term.
+priv fn handedness_margin(a: Site, b: Site, c: Site, eps: f64) -> f64 {
+    let u = b.ca.sub(a.ca)
+    let v = c.ca.sub(a.ca)
+    let w = a.cb.sub(a.ca)
+    let lu = u.norm()
+    let lv = v.norm()
+    let lw = w.norm()
+    let e = 2.0 * eps
+    e * (lv * lw + lu * lw + u.cross(v).norm()) + e * e * (lu + lv + lw) + e * e * e
+}
+
+/// Appends to `out` the keys to look up for query vertices `a`, `b`, `c` (in this vertex order):
+/// at most `MAX_PROBES_PER_ORDER` of them, whatever the tolerance.
+///
+/// Each of the six distances is looked up in its own bin and in the nearest neighbouring bin
+/// when the edge between them is within `tolerance` Å, and the handedness bit is probed both
+/// ways only when the query's signed volume is too close to zero to trust at this tolerance.
+/// With `tolerance` 0 it yields exactly `triplet_key(mode, a, b, c)`.
+pub fn probe_keys(mode: MatchMode, a: Site, b: Site, c: Site, tolerance: f64, mut out: Vec<TripletKey>) {
+    let tol = if tolerance > 0.0 { tolerance } else { 0.0 }
+    let t1 = site_type(mode, a.aa)
+    let t2 = site_type(mode, b.aa)
+    let t3 = site_type(mode, c.aa)
+    let ca12 = bin_probe(a.ca.dist(b.ca) - CA_BIN_ORIGIN, CA_BIN_WIDTH, CA_BIN_MAX, tol)
+    let ca13 = bin_probe(a.ca.dist(c.ca) - CA_BIN_ORIGIN, CA_BIN_WIDTH, CA_BIN_MAX, tol)
+    let ca23 = bin_probe(b.ca.dist(c.ca) - CA_BIN_ORIGIN, CA_BIN_WIDTH, CA_BIN_MAX, tol)
+    let cb12 = bin_probe(a.cb.dist(b.cb), CB_BIN_WIDTH, CB_BIN_MAX, tol)
+    let cb13 = bin_probe(a.cb.dist(c.cb), CB_BIN_WIDTH, CB_BIN_MAX, tol)
+    let cb23 = bin_probe(b.cb.dist(c.cb), CB_BIN_WIDTH, CB_BIN_MAX, tol)
+    let volume = handedness(a, b, c)
+    let unsure = volume.abs() <= handedness_margin(a, b, c, tol / 2.0) && tol > 0.0
+    for x12 in 0..ca12.count {
+        for x13 in 0..ca13.count {
+            for x23 in 0..ca23.count {
+                for y12 in 0..cb12.count {
+                    for y13 in 0..cb13.count {
+                        for y23 in 0..cb23.count {
+                            let key = pack_key(mode, t1, t2, t3, ca12.at(x12), ca13.at(x13), ca23.at(x23), cb12.at(y12), cb13.at(y13), cb23.at(y23), volume > 0.0)
+                            out.push(key)
+                            if unsure { out.push(key.mirrored()) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,357 @@
+namespace grep3d
+
+priv const MCP_INIT: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-agent","version":"1.0"}}}"#
+
+priv const MCP_INDEX: str = "/idx/pockets.3dg"
+
+/// The CLI test files plus an index of `/db`. Only building the index needs a clock and tasks,
+/// so each test provides them around this one call: everything it does afterwards runs with the
+/// in-memory file system as its one capability.
+priv fn seed_mcp_files() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CliError } {
+    seed_cli_files()?
+    let _ = exec_index("/db", MCP_INDEX, BuildOptions {})?
+}
+
+priv fn mcp_test_config() -> McpConfig {
+    McpConfig { index: MCP_INDEX.clone() }
+}
+
+/// A session that has finished the handshake.
+priv fn ready_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let s = mcp_session()?
+    assert s.feed(MCP_INIT) is .None
+    assert s.take_outbound().len() == 1
+    assert s.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Some(.Initialized)
+    assert !s.has_outbound()
+    s
+}
+
+priv fn mcp_call_text(tool: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$arguments}}"
+}
+
+/// Feeds one JSON-RPC message to the session and hands the event it may carry to the server's
+/// own `handle_mcp_event`: the body of `serve_mcp`'s loop with the stdio transport taken away,
+/// so a test drives the whole server with the file system as its one capability.
+priv fn mcp_step(config: McpConfig, mut session: mcp.Session, message: [u8]) needs { std.sys.Fs } {
+    if session.feed(message) is .Some(event) {
+        handle_mcp_event(config, mut session, move event)
+    }
+}
+
+/// The one message the session has queued, parsed.
+priv fn mcp_reply(mut s: mcp.Session) -> std.json.Value fails { std.json.Bad } {
+    let out = s.take_outbound()
+    assert out.len() == 1
+    std.json.Value.parse_bytes(out[0].bytes.view_of())?
+}
+
+/// Sends one tool call through the whole server and returns the `result` of its response.
+priv fn mcp_call(config: McpConfig, mut s: mcp.Session, tool: str, arguments: str) -> std.json.Value needs { std.sys.Fs } fails { std.json.Bad, std.NotFound } {
+    mcp_step(config, mut s, mcp_call_text(tool, arguments))
+    mcp_reply(mut s)?.get("result")?
+}
+
+/// The text of a tool result that must be an error.
+priv fn mcp_error_text(result: std.json.Value) -> str fails { std.NotFound } {
+    assert result.get("isError")?.as_bool() == .Some(true)
+    let .Some(text) = result.get("content")?.at(0)?.get("text")?.as_str() else {
+        assert false
+        return ""
+    }
+    text
+}
+
+priv fn mcp_number(v: std.json.Value, key: str) -> f64 fails { std.NotFound } {
+    let .Some(x) = v.get(key)?.as_f64() else {
+        assert false
+        return 0.0
+    }
+    x
+}
+
+priv fn mcp_text(v: std.json.Value, key: str) -> str fails { std.NotFound } {
+    let .Some(s) = v.get(key)?.as_str() else {
+        assert false
+        return ""
+    }
+    s
+}
+
+test "mcp: the handshake names the server and the catalog lists three read-only tools" {
+    let s = mcp_session()?
+    assert s.feed(MCP_INIT) is .None
+    let hello = mcp_reply(mut s)?.get("result")?
+    let server = hello.get("serverInfo")?
+    assert mcp_text(server, "name")? == "3dgrep"
+    assert mcp_text(server, "version")? == VERSION
+    assert s.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Some(.Initialized)
+
+    assert s.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#) is .None
+    let tools = mcp_reply(mut s)?.get("result")?.get("tools")?
+    assert tools.len() == 3
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        let tool = tools.at(i)?
+        names.push(mcp_text(tool, "name")?)
+        let hints = tool.get("annotations")?
+        assert hints.get("readOnlyHint")?.as_bool() == .Some(true)
+        assert hints.get("destructiveHint")?.as_bool() == .Some(false)
+        // Closed world: the tools talk to local files, never to anything outside.
+        assert hints.get("openWorldHint")?.as_bool() == .Some(false)
+        let schema = tool.get("inputSchema")?
+        assert mcp_text(schema, "type")? == "object"
+        assert schema.get("required")?.len() >= 2
+    }
+    assert names == ["search_3d_motif", "search_ligand_pocket", "superimpose_motifs"]
+}
+
+test "mcp: search_3d_motif finds the moved site and reports mapping and transform" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+        let result = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:HIS1,A:2,A:3,A:LEU4"}"#)?
+        assert result.get_view("isError") is .None
+
+        let found = result.get("structuredContent")?
+        assert mcp_text(found, "query")? == "site"
+        assert found.get("residues")?.len() == 4
+        assert found.get("truncated")?.as_bool() == .Some(false)
+        let hits = found.get("hits")?
+        assert hits.len() == 1
+        let hit = hits.at(0)?
+        assert mcp_text(hit, "structure")? == "host"
+        assert mcp_number(hit, "rmsd")? < 0.01
+        assert mcp_number(hit, "seq_identity")? == 1.0
+        assert hit.get("rotation")?.len() == 9
+        assert hit.get("translation")?.len() == 3
+        let pairs = hit.get("pairs")?
+        assert pairs.len() == 4
+        assert mcp_text(pairs.at(0)?, "query")? == "A:HIS1"
+        assert mcp_text(pairs.at(0)?, "hit")? == "A:HIS1"
+
+        // Clients without structured content read the same JSON as text.
+        let .Some(text) = result.get("content")?.at(0)?.get("text")?.as_str() else {
+            assert false
+            return
+        }
+        let again = std.json.decode<McpSearchOut>(text)?
+        assert again.hits.len() == 1 && again.hits[0].structure == "host"
+
+        // The options reach the search. The host was written with the 0.001 Å of a PDB file, so
+        // a bound far below that leaves nothing, and nothing found is an answer, not an error.
+        let none = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","max_rmsd":0.00001,"tolerance":0.5,"max_hits":1}"#)?
+        assert none.get_view("isError") is .None
+        assert none.get("structuredContent")?.get("hits")?.len() == 0
+        let zero = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","max_rmsd":0.0}"#)?
+        assert mcp_error_text(zero)?.contains("RMSD")
+    }
+}
+
+test "mcp: search_ligand_pocket turns the residues around a ligand into the query" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+        let result = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0}"#)?
+        assert result.get_view("isError") is .None
+        let found = result.get("structuredContent")?
+        assert found.get("residues")?.len() == 3
+        let hit = found.get("hits")?.at(0)?
+        assert mcp_text(hit, "structure")? == "small"
+        assert mcp_number(hit, "rmsd")? < 1.0e-6
+
+        let absent = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"ZZZ"}"#)?
+        assert mcp_error_text(absent)?.contains("ZZZ")
+        let tight = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":4.0}"#)?
+        assert mcp_error_text(tight)?.contains("at least 3 residues")
+    }
+}
+
+test "mcp: superimpose_motifs fits two named residue lists and refuses a mismatch" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+        let result = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"/q/site.pdb","mobile_residues":"A:1,A:2,A:3,A:4","target_structure":"/db/host.pdb","target_residues":"A:1,A:2,A:3,A:4"}"#)?
+        assert result.get_view("isError") is .None
+        let fit = result.get("structuredContent")?
+        assert mcp_text(fit, "mobile")? == "site"
+        assert mcp_text(fit, "target")? == "host"
+        assert mcp_number(fit, "rmsd")? < 0.01
+        assert mcp_number(fit, "max_dist_dev")? < 0.02
+        assert mcp_number(fit, "seq_identity")? == 1.0
+        assert fit.get("pairs")?.len() == 4
+
+        // The transform is the motion the host was written with, up to the 0.001 Å of a PDB file.
+        let want = fixed_motion()
+        let rows = fit.get("rotation")?
+        let .Some(xx) = rows.at(0)?.as_f64() else { assert false; return }
+        let .Some(zz) = rows.at(8)?.as_f64() else { assert false; return }
+        assert (xx - want.rot.xx).abs() < 1.0e-3
+        assert (zz - want.rot.zz).abs() < 1.0e-3
+        let .Some(tx) = fit.get("translation")?.at(0)?.as_f64() else { assert false; return }
+        assert (tx - want.shift.x).abs() < 0.01
+
+        // Pairing is by position: the lists must be equally long.
+        let uneven = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"/q/site.pdb","mobile_residues":"A:1,A:2,A:3","target_structure":"/db/host.pdb","target_residues":"A:1,A:2,A:3,A:4"}"#)?
+        assert mcp_error_text(uneven)?.contains("same number of residues")
+    }
+}
+
+test "mcp: a wrong call is an error result the agent can read, and the session lives on" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+
+        let extra = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","url":"http://example.org"}"#)?
+        assert mcp_error_text(extra)?.starts_with("search_3d_motif: bad arguments")
+        let missing = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb"}"#)?
+        assert mcp_error_text(missing)?.starts_with("search_3d_motif: bad arguments")
+        let mistyped = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":7}"#)?
+        assert mcp_error_text(mistyped)?.starts_with("search_ligand_pocket: bad arguments")
+        let empty = mcp_call(config, mut s, "superimpose_motifs", "{}")?
+        assert mcp_error_text(empty)?.starts_with("superimpose_motifs: bad arguments")
+
+        let no_file = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/nope.pdb","residues":"A:1,A:2,A:3"}"#)?
+        assert mcp_error_text(no_file)?.starts_with("/q/nope.pdb: ")
+        let no_path = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"","residues":"A:1,A:2,A:3"}"#)?
+        assert mcp_error_text(no_path)?.contains("empty")
+        let garbled = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A1,A2,A3"}"#)?
+        assert mcp_error_text(garbled)?.contains("CHAIN:NUMBER")
+        let none = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","max_hits":0}"#)?
+        assert mcp_error_text(none)?.contains("max_hits")
+        let many = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","max_hits":100000}"#)?
+        assert mcp_error_text(many)?.contains("max_hits")
+        let grouped = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","group":true}"#)?
+        assert mcp_error_text(grouped)?.contains("--groups")
+
+        // A server pointed at something that is not an index says so on every search.
+        let lost = McpConfig { index: "/db/host.pdb" }
+        let not_index = mcp_call(lost, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3"}"#)?
+        assert mcp_error_text(not_index)?.starts_with("/db/host.pdb: ")
+
+        // A tool the catalog does not list never reaches the handlers: the protocol refuses it.
+        mcp_step(config, mut s, mcp_call_text("fetch_url", "{}"))
+        let refused = mcp_reply(mut s)?
+        assert refused.get_view("result") is .None
+        assert refused.get("error")?.get("code")?.as_i64() == .Some(-32602)
+
+        // Bytes that are not JSON-RPC at all get a protocol error too, not a crash.
+        mcp_step(config, mut s, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":")
+        assert mcp_reply(mut s)?.get_view("error") is .Some(_)
+
+        // After all of that the same session still answers.
+        let fine = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4"}"#)?
+        assert fine.get("structuredContent")?.get("hits")?.len() == 1
+    }
+}
+
+test "mcp: with a root, calls read inside it and nowhere else" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = McpConfig { index: MCP_INDEX.clone(), root: .Some("/db") }
+        let s = ready_mcp_session()?
+
+        let inside = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"host.pdb","residues":"A:1,A:2,A:3,A:4"}"#)?
+        assert inside.get_view("isError") is .None
+        assert inside.get("structuredContent")?.get("hits")?.len() == 1
+
+        let outside = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4"}"#)?
+        assert mcp_error_text(outside)?.contains("outside")
+        let climbing = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"../q/site.pdb","ligand":"BEN"}"#)?
+        assert mcp_error_text(climbing)?.contains("'..'")
+        let half = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"host.pdb","mobile_residues":"A:1,A:2,A:3","target_structure":"/q/site.pdb","target_residues":"A:1,A:2,A:3"}"#)?
+        assert mcp_error_text(half)?.contains("outside")
+    }
+}
+
+/// The bytes of a structure in the `testdata` folder of the package.
+priv fn real_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("testdata/serine_proteases/$name")?
+}
+
+/// The acceptance case of the project, end to end: the catalytic triad of trypsin (1SGT:
+/// His57, Asp102, Ser195) retrieves the triad of subtilisin (1CSE: Asp32, His64, Ser221), a
+/// different fold where the three residues come in a different order along the chain.
+///
+/// The two real structures are read from `testdata` once and copied into memory; indexing and
+/// every query then run on the in-memory file system. Every option is at its default. The
+/// His–Asp CA–CA distance differs by 1.08 Å between the two enzymes: inside the default 1.25 Å
+/// tolerance, outside a 1.0 Å one, and both are asserted below.
+test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1CSE under 1.0 Å" {
+    let trypsin = provide { std.sys.SystemFs } { real_fixture("1SGT.cif")? }
+    let subtilisin = provide { std.sys.SystemFs } { real_fixture("1CSE.cif")? }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pdb")?
+        std.sys.Fs.write("/pdb/1SGT.cif", trypsin)?
+        std.sys.Fs.write("/pdb/1CSE.cif", subtilisin)?
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let summary = exec_index("/pdb", "/idx/proteases.3dg", BuildOptions {})?
+            assert summary.starts_with("indexed 2 structures (")
+            assert !summary.contains("skipped")
+        }
+
+        // The engine, as `3dgrep query` runs it with no option set.
+        let triad = load_motif("/pdb/1SGT.cif", .Residues { selectors: "A:HIS57,A:ASP102,A:SER195" })?
+        let defaults = SearchOptions.new()
+        assert defaults.tolerance == 1.25 && defaults.max_rmsd == 1.5
+        let report = search_index_file("/idx/proteases.3dg", triad, defaults)?
+        // One triangle, three different amino acids: one vertex order, at most 2 bins on each
+        // of 6 axes and both hands. (The 0.5 Å bins this replaced cost 93,312 at this tolerance.)
+        assert report.probes <= 128
+        assert report.hits.len() == 2
+        assert report.hits[0].structure_id == "1SGT" && report.hits[0].rmsd < 1.0e-6
+        let hit = report.hits[1]
+        assert hit.structure_id == "1CSE"
+        assert hit.rmsd < 1.0
+        assert hit.rmsd > 0.5
+        assert hit_mapping(hit) == "A:HIS57>E:HIS64 A:ASP102>E:ASP32 A:SER195>E:SER221"
+        assert hit.seq_identity == 1.0
+        // A proper rotation: subtilisin is matched as it is, not as its mirror image.
+        assert (hit.transform.rot.det() - 1.0).abs() < 1.0e-9
+
+        // The same question from an agent, over MCP, with the residues named in another order.
+        let config = McpConfig { index: "/idx/proteases.3dg", root: .Some("/pdb") }
+        let s = ready_mcp_session()?
+        let result = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"1SGT.cif","residues":"A:SER195,A:HIS57,A:ASP102"}"#)?
+        assert result.get_view("isError") is .None
+        let hits = result.get("structuredContent")?.get("hits")?
+        assert hits.len() == 2
+        let far = hits.at(1)?
+        assert mcp_text(far, "structure")? == "1CSE"
+        let rmsd = mcp_number(far, "rmsd")?
+        assert rmsd < 1.0
+        assert (rmsd - hit.rmsd).abs() < 1.0e-9
+        let pairs = far.get("pairs")?
+        assert pairs.len() == 3
+        assert mcp_text(pairs.at(0)?, "query")? == "A:SER195" && mcp_text(pairs.at(0)?, "hit")? == "E:SER221"
+        assert mcp_text(pairs.at(1)?, "query")? == "A:HIS57" && mcp_text(pairs.at(1)?, "hit")? == "E:HIS64"
+        assert mcp_text(pairs.at(2)?, "query")? == "A:ASP102" && mcp_text(pairs.at(2)?, "hit")? == "E:ASP32"
+
+        // Superposing the two triads directly gives the same number.
+        let direct = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"1SGT.cif","mobile_residues":"A:HIS57,A:ASP102,A:SER195","target_structure":"1CSE.cif","target_residues":"E:HIS64,E:ASP32,E:SER221"}"#)?
+        let fit = direct.get("structuredContent")?
+        assert (mcp_number(fit, "rmsd")? - hit.rmsd).abs() < 1.0e-9
+        assert mcp_number(fit, "seq_identity")? == 1.0
+
+        // The other way round, subtilisin's triad finds trypsin's, at the same cost.
+        let reverse = load_motif("/pdb/1CSE.cif", .Residues { selectors: "E:ASP32,E:HIS64,E:SER221" })?
+        let back = search_index_file("/idx/proteases.3dg", reverse, defaults)?
+        assert back.probes <= 128
+        assert back.hits.len() == 2
+        assert back.hits[0].structure_id == "1CSE" && back.hits[0].rmsd < 1.0e-6
+        assert back.hits[1].structure_id == "1SGT"
+        assert (back.hits[1].rmsd - hit.rmsd).abs() < 1.0e-9
+        assert hit_mapping(back.hits[1]) == "E:ASP32>A:ASP102 E:HIS64>A:HIS57 E:SER221>A:SER195"
+
+        // The tolerance is an exact test on CA-CA distances, not a hash setting: at 1.0 Å the
+        // 1.08 Å His-Asp difference is refused and only trypsin itself comes back.
+        let narrow = SearchOptions.new()
+        narrow.tolerance = 1.0
+        let strict = search_index_file("/idx/proteases.3dg", triad, narrow)?
+        assert strict.hits.len() == 1 && strict.hits[0].structure_id == "1SGT"
+    }
+}

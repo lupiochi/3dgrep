@@ -1,0 +1,541 @@
+/// Structure parsing: a streaming mmCIF `_atom_site` loop reader, a fixed-column legacy PDB
+/// reader, residue-frame construction, and ligand pocket extraction.
+///
+/// Pure: no `needs`. The input is raw bytes, never trusted: every malformed, truncated or
+/// corrupted input ends in a typed `ParseError`, never a trap.
+namespace grep3d
+
+/// Why an input was refused, and the 1-based line it happened on (0 when no line applies).
+@derive(Show)
+pub struct ParseError {
+    pub line: u64,
+    pub why: str,
+}
+
+/// Why a pocket could not be extracted.
+@derive(Show)
+pub struct PocketError {
+    pub why: str,
+}
+
+/// A half-open byte range of one token on a line.
+@derive(Copy)
+priv struct Span {
+    from: u64,
+    to: u64,
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+priv fn has_prefix(d: [u8], prefix: [u8]) -> bool {
+    if d.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if d[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// `d` without leading and trailing blanks.
+priv fn trim_blank(d: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to: u64 = d.len
+    while from < to && is_space(d[from]) { from += 1 }
+    while to > from && is_space(d[to - 1]) { to -= 1 }
+    d[from..to]
+}
+
+/// An owned `str` of token `d`, refusing bytes that are not UTF-8.
+priv fn token_text(d: [u8], line: u64) -> str fails { ParseError } {
+    try { std.text.from_utf8_slice(d)? } catch {
+        _ => fail ParseError { line, why: "a field is not valid UTF-8" },
+    }
+}
+
+/// A plain decimal such as `-12.345`, read without allocating. `.None` for anything else
+/// (exponents, `nan`, empty), which the caller hands to the general parser.
+priv fn plain_decimal(d: [u8]) -> Option<f64> {
+    if d.len == 0 || d.len > 17 { return .None }
+    let at: u64 = 0
+    let negative = d[0] == '-'
+    if d[0] == '-' || d[0] == '+' { at = 1 }
+    let mantissa: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    let seen_dot = false
+    while at < d.len {
+        let b = d[at]
+        if b >= '0' && b <= '9' {
+            mantissa = mantissa * 10 + (b - '0').to_u64()
+            digits += 1
+            if seen_dot { frac += 1 }
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        at += 1
+    }
+    if digits == 0 { return .None }
+    let scale: f64 = 1.0
+    for _i in 0..frac { scale = scale * 10.0 }
+    let value = mantissa.to_f64() / scale
+    if negative { .Some(0.0 - value) } else { .Some(value) }
+}
+
+/// A finite coordinate, or a `ParseError` naming the column.
+priv fn coord(d: [u8], line: u64, what: str) -> f64 fails { ParseError } {
+    if plain_decimal(d) is .Some(v) { return v }
+    let text = token_text(d, line)?
+    let v: f64 = try { std.num.parse_f64(text.trim())? } catch {
+        _ => fail ParseError { line, why: "$what is not a number: '$text'" },
+    }
+    if !std.f64.is_finite(v) {
+        fail ParseError { line, why: "$what is not finite: '$text'" }
+    }
+    v
+}
+
+/// A residue sequence number. mmCIF's `.` and `?` placeholders read as 0.
+priv fn seq_number(d: [u8], line: u64) -> i64 fails { ParseError } {
+    let t = trim_blank(d)
+    if t.len == 0 || (t.len == 1 && (t[0] == '.' || t[0] == '?')) { return 0 }
+    if t.len > 12 {
+        fail ParseError { line, why: "residue number is too long" }
+    }
+    let at: u64 = 0
+    let negative = t[0] == '-'
+    if t[0] == '-' || t[0] == '+' { at = 1 }
+    if at == t.len {
+        fail ParseError { line, why: "residue number has no digits" }
+    }
+    let value: i64 = 0
+    while at < t.len {
+        let b = t[at]
+        if !(b >= '0' && b <= '9') {
+            fail ParseError { line, why: "residue number is not an integer" }
+        }
+        value = value * 10 + (b - '0').to_i64()
+        at += 1
+    }
+    if negative { 0 - value } else { value }
+}
+
+/// Whether an altloc field is one of the kept conformers: none (`.`, `?`, blank) or `A`.
+priv fn keeps_altloc(d: [u8]) -> bool {
+    if d.len == 0 { return true }
+    if d.len != 1 { return false }
+    let b = d[0]
+    b == '.' || b == '?' || b == ' ' || b == 'A'
+}
+
+// ── mmCIF ────────────────────────────────────────────────────────────────────────────────────
+
+/// Where each `_atom_site` column sits in a row, found from the loop header (columns may come
+/// in any order and most are optional).
+priv struct AtomColumns {
+    count: u64 = 0,
+    group: Option<u64> = .None,
+    label_atom: Option<u64> = .None,
+    auth_atom: Option<u64> = .None,
+    label_comp: Option<u64> = .None,
+    auth_comp: Option<u64> = .None,
+    label_asym: Option<u64> = .None,
+    auth_asym: Option<u64> = .None,
+    label_seq: Option<u64> = .None,
+    auth_seq: Option<u64> = .None,
+    ins_code: Option<u64> = .None,
+    alt: Option<u64> = .None,
+    x: Option<u64> = .None,
+    y: Option<u64> = .None,
+    z: Option<u64> = .None,
+    model: Option<u64> = .None,
+}
+
+priv fn note_column(mut cols: AtomColumns, name: [u8]) {
+    let at = cols.count
+    if std.bytes.eq(name, b"group_PDB") { cols.group = .Some(at) }
+    if std.bytes.eq(name, b"label_atom_id") { cols.label_atom = .Some(at) }
+    if std.bytes.eq(name, b"auth_atom_id") { cols.auth_atom = .Some(at) }
+    if std.bytes.eq(name, b"label_comp_id") { cols.label_comp = .Some(at) }
+    if std.bytes.eq(name, b"auth_comp_id") { cols.auth_comp = .Some(at) }
+    if std.bytes.eq(name, b"label_asym_id") { cols.label_asym = .Some(at) }
+    if std.bytes.eq(name, b"auth_asym_id") { cols.auth_asym = .Some(at) }
+    if std.bytes.eq(name, b"label_seq_id") { cols.label_seq = .Some(at) }
+    if std.bytes.eq(name, b"auth_seq_id") { cols.auth_seq = .Some(at) }
+    if std.bytes.eq(name, b"pdbx_PDB_ins_code") { cols.ins_code = .Some(at) }
+    if std.bytes.eq(name, b"label_alt_id") { cols.alt = .Some(at) }
+    if std.bytes.eq(name, b"Cartn_x") { cols.x = .Some(at) }
+    if std.bytes.eq(name, b"Cartn_y") { cols.y = .Some(at) }
+    if std.bytes.eq(name, b"Cartn_z") { cols.z = .Some(at) }
+    if std.bytes.eq(name, b"pdbx_PDB_model_num") { cols.model = .Some(at) }
+    cols.count += 1
+}
+
+/// Splits one mmCIF row into token spans, honouring `'...'` and `"..."` quoting. An unclosed
+/// quote is a `ParseError`.
+priv fn split_row(row: [u8], line: u64, mut out: Vec<Span>) fails { ParseError } {
+    out.clear()
+    let at: u64 = 0
+    while at < row.len {
+        let b = row[at]
+        if is_space(b) {
+            at += 1
+        } else if b == '\'' || b == '"' {
+            // A closing quote counts only when followed by a blank or the end of the line.
+            let start = at + 1
+            let end = start
+            let closed = false
+            while end < row.len {
+                if row[end] == b && (end + 1 == row.len || is_space(row[end + 1])) {
+                    closed = true
+                    break
+                }
+                end += 1
+            }
+            if !closed {
+                fail ParseError { line, why: "unterminated quoted field" }
+            }
+            out.push(Span { from: start, to: end })
+            at = end + 1
+        } else {
+            let start = at
+            while at < row.len && !is_space(row[at]) { at += 1 }
+            out.push(Span { from: start, to: at })
+        }
+    }
+}
+
+priv fn field(row: [u8], spans: Vec<Span>, at: u64) -> [u8] {
+    let s = spans[at]
+    row[s.from..s.to]
+}
+
+/// The first of two optional columns that exists.
+priv fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(_) { a } else { b }
+}
+
+/// Reads the `_atom_site` loop of an mmCIF file. Only the first model is kept, and only
+/// conformers with altloc `.`, `?`, blank or `A`.
+pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
+    let atoms: Vec<AtomRecord> = []
+    let spans: Vec<Span> = []
+    let at: u64 = 0
+    let line: u64 = 0
+    let found = false
+    while at < data.len {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        line += 1
+        let text = trim_blank(data[start..end])
+        if !std.bytes.eq(text, b"loop_") { continue }
+
+        // Header: one `_category.item` name per line.
+        let cols = AtomColumns {}
+        let is_atom_site = false
+        let header_lines: u64 = 0
+        while at < data.len {
+            let h_start = at
+            let peek = at
+            let h_end = std.bytes.next_line(data, mut peek)
+            let name = trim_blank(data[h_start..h_end])
+            if name.len == 0 || name[0] != '_' { break }
+            at = peek
+            line += 1
+            if header_lines == 0 { is_atom_site = has_prefix(name, b"_atom_site.") }
+            if is_atom_site {
+                if !has_prefix(name, b"_atom_site.") {
+                    fail ParseError { line, why: "a foreign item inside the _atom_site loop header" }
+                }
+                note_column(mut cols, name[11..name.len])
+            }
+            header_lines += 1
+        }
+        if !is_atom_site { continue }
+        if found {
+            fail ParseError { line, why: "a second _atom_site loop" }
+        }
+        found = true
+
+        let atom_col = either(cols.auth_atom, cols.label_atom)
+        let comp_col = either(cols.auth_comp, cols.label_comp)
+        let asym_col = either(cols.auth_asym, cols.label_asym)
+        let seq_col = either(cols.auth_seq, cols.label_seq)
+        let .Some(c_atom) = atom_col else { fail ParseError { line, why: "_atom_site has no atom_id column" } }
+        let .Some(c_comp) = comp_col else { fail ParseError { line, why: "_atom_site has no comp_id column" } }
+        let .Some(c_asym) = asym_col else { fail ParseError { line, why: "_atom_site has no asym_id column" } }
+        let .Some(c_seq) = seq_col else { fail ParseError { line, why: "_atom_site has no seq_id column" } }
+        let .Some(c_x) = cols.x else { fail ParseError { line, why: "_atom_site has no Cartn_x column" } }
+        let .Some(c_y) = cols.y else { fail ParseError { line, why: "_atom_site has no Cartn_y column" } }
+        let .Some(c_z) = cols.z else { fail ParseError { line, why: "_atom_site has no Cartn_z column" } }
+
+        // Rows: one per line until the loop ends.
+        let first_model: Option<Vec<u8>> = .None
+        while at < data.len {
+            let r_start = at
+            let peek = at
+            let r_end = std.bytes.next_line(data, mut peek)
+            let row = trim_blank(data[r_start..r_end])
+            if row.len == 0 {
+                at = peek
+                line += 1
+                continue
+            }
+            if row[0] == '#' || row[0] == '_' || has_prefix(row, b"loop_") || has_prefix(row, b"data_") { break }
+            at = peek
+            line += 1
+            if row[0] == ';' {
+                fail ParseError { line, why: "a multi-line text field inside the _atom_site loop" }
+            }
+            split_row(row, line, mut spans)?
+            if spans.len() != cols.count {
+                fail ParseError { line, why: "row has ${spans.len()} fields, the loop declares ${cols.count}" }
+            }
+            if cols.model is .Some(c_model) {
+                let m = field(row, spans, c_model)
+                match first_model {
+                    .Some(first) => if !std.bytes.eq(first.view_of(), m) { continue },
+                    .None => {
+                        let copy: Vec<u8> = []
+                        for b in m { copy.push(b) }
+                        first_model = .Some(copy)
+                    },
+                }
+            }
+            if cols.alt is .Some(c_alt) {
+                if !keeps_altloc(field(row, spans, c_alt)) { continue }
+            }
+            let hetatm = if cols.group is .Some(c_group) {
+                let g = field(row, spans, c_group)
+                if std.bytes.eq(g, b"HETATM") {
+                    true
+                } else if std.bytes.eq(g, b"ATOM") {
+                    false
+                } else {
+                    fail ParseError { line, why: "group_PDB is neither ATOM nor HETATM" }
+                }
+            } else {
+                false
+            }
+            let ins: u8 = if cols.ins_code is .Some(c_ins) {
+                let f = field(row, spans, c_ins)
+                if f.len == 1 && f[0] != '?' && f[0] != '.' { f[0] } else { ' ' }
+            } else {
+                ' '
+            }
+            let x = coord(field(row, spans, c_x), line, "Cartn_x")?
+            let y = coord(field(row, spans, c_y), line, "Cartn_y")?
+            let z = coord(field(row, spans, c_z), line, "Cartn_z")?
+            atoms.push(AtomRecord {
+                hetatm,
+                name: token_text(field(row, spans, c_atom), line)?,
+                res_name: token_text(field(row, spans, c_comp), line)?,
+                chain: token_text(field(row, spans, c_asym), line)?,
+                res_seq: seq_number(field(row, spans, c_seq), line)?,
+                ins_code: ins,
+                pos: Vec3.new(x, y, z),
+            })
+        }
+    }
+    if !found {
+        fail ParseError { line, why: "no _atom_site loop" }
+    }
+    if atoms.len() == 0 {
+        fail ParseError { line, why: "the _atom_site loop holds no atoms" }
+    }
+    atoms
+}
+
+// ── legacy PDB ───────────────────────────────────────────────────────────────────────────────
+
+/// Reads `ATOM` / `HETATM` records of a legacy fixed-column PDB file, stopping at the first
+/// `ENDMDL`. Same altloc rule as `parse_mmcif`.
+pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
+    let atoms: Vec<AtomRecord> = []
+    let at: u64 = 0
+    let line: u64 = 0
+    while at < data.len {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        line += 1
+        let rec = data[start..end]
+        if has_prefix(rec, b"ENDMDL") { break }
+        let is_atom = has_prefix(rec, b"ATOM  ")
+        let is_het = has_prefix(rec, b"HETATM")
+        if !is_atom && !is_het { continue }
+        if rec.len < 54 {
+            fail ParseError { line, why: "atom record is cut short (${rec.len} columns, 54 needed)" }
+        }
+        if !keeps_altloc(rec[16..17]) { continue }
+        let x = coord(trim_blank(rec[30..38]), line, "x")?
+        let y = coord(trim_blank(rec[38..46]), line, "y")?
+        let z = coord(trim_blank(rec[46..54]), line, "z")?
+        let name = trim_blank(rec[12..16])
+        let res_name = trim_blank(rec[17..20])
+        if name.len == 0 {
+            fail ParseError { line, why: "atom record has no atom name" }
+        }
+        if res_name.len == 0 {
+            fail ParseError { line, why: "atom record has no residue name" }
+        }
+        atoms.push(AtomRecord {
+            hetatm: is_het,
+            name: token_text(name, line)?,
+            res_name: token_text(res_name, line)?,
+            chain: token_text(trim_blank(rec[21..22]), line)?,
+            res_seq: seq_number(rec[22..26], line)?,
+            ins_code: if is_space(rec[26]) { ' ' } else { rec[26] },
+            pos: Vec3.new(x, y, z),
+        })
+    }
+    if atoms.len() == 0 {
+        fail ParseError { line, why: "no ATOM or HETATM records" }
+    }
+    atoms
+}
+
+// ── residues ─────────────────────────────────────────────────────────────────────────────────
+
+priv fn same_residue(a: AtomRecord, b: AtomRecord) -> bool {
+    a.res_seq == b.res_seq && a.ins_code == b.ins_code && a.chain == b.chain && a.res_name == b.res_name
+}
+
+/// Residue frames of every residue that has a full `N`, `CA`, `C` backbone, in file order.
+/// A missing `O` falls back to the `C` position; a missing `CB` (always for glycine) becomes a
+/// virtual CB.
+pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    let from: u64 = 0
+    while from < atoms.len() {
+        let to = from + 1
+        while to < atoms.len() && same_residue(atoms[from], atoms[to]) { to += 1 }
+        let n: Option<Vec3> = .None
+        let ca: Option<Vec3> = .None
+        let c: Option<Vec3> = .None
+        let o: Option<Vec3> = .None
+        let cb: Option<Vec3> = .None
+        for i in from..to {
+            let name = atoms[i].name
+            let pos = atoms[i].pos
+            // The first atom of each name wins, so a repeated record cannot move the frame.
+            if name == "N" && n is .None { n = .Some(pos) }
+            if name == "CA" && ca is .None { ca = .Some(pos) }
+            if name == "C" && c is .None { c = .Some(pos) }
+            if name == "O" && o is .None { o = .Some(pos) }
+            if name == "CB" && cb is .None { cb = .Some(pos) }
+        }
+        if n is .Some(pn) && ca is .Some(pca) && c is .Some(pc) {
+            let first = atoms[from]
+            let aa = aa_index(first.res_name)
+            let real_cb: Option<Vec3> = if aa == 5 { .None } else { cb }
+            let (cb_pos, is_virtual) = match real_cb {
+                .Some(p) => (p, false),
+                .None => (virtual_cb(pn, pca, pc), true),
+            }
+            out.push(ResidueFrame {
+                chain: first.chain.clone(),
+                res_seq: first.res_seq,
+                ins_code: first.ins_code,
+                res_name: first.res_name.clone(),
+                aa,
+                n: pn,
+                ca: pca,
+                c: pc,
+                o: o ?? pc,
+                cb: cb_pos,
+                virtual_cb: is_virtual,
+            })
+        }
+        from = to
+    }
+    out
+}
+
+/// Whether `data` looks like mmCIF rather than legacy PDB: its first non-blank line is a
+/// `data_` block, a comment, a `loop_` or an item name.
+pub fn looks_like_mmcif(data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let text = trim_blank(data[start..end])
+        if text.len == 0 { continue }
+        return has_prefix(text, b"data_") || has_prefix(text, b"loop_") || text[0] == '_' || text[0] == '#'
+    }
+    false
+}
+
+/// Parses a structure in either format (detected from the content) and builds its residues.
+pub fn parse_structure(id: str, data: [u8]) -> Structure fails { ParseError } {
+    let atoms = if looks_like_mmcif(data) { parse_mmcif(data)? } else { parse_pdb(data)? }
+    let residues = build_residues(atoms)
+    Structure { id: id.clone(), atoms, residues }
+}
+
+// ── pockets ──────────────────────────────────────────────────────────────────────────────────
+
+/// The residues lining a ligand: every residue frame with at least one atom within
+/// `radius_angstrom` of an atom of the first `het_id` ligand in the file. Pockets are usually
+/// taken at 4.5–6.0 Å.
+pub fn extract_pocket_around_ligand(structure: Structure, het_id: str, radius_angstrom: f64) -> Vec<ResidueFrame> fails { PocketError } {
+    if PocketRadius.check(radius_angstrom) is .None {
+        fail PocketError { why: "radius must be above 0 and at most 30 Å" }
+    }
+    // The first copy of the ligand: its atoms share chain, number and insertion code.
+    let ligand: Vec<Vec3> = []
+    let first: Option<u64> = .None
+    for i in 0..structure.atoms.len() {
+        let a = structure.atoms[i]
+        if !a.hetatm || a.res_name != het_id { continue }
+        match first {
+            .None => {
+                first = .Some(i)
+                ligand.push(a.pos)
+            },
+            .Some(f) => if same_residue(structure.atoms[f], a) { ligand.push(a.pos) },
+        }
+    }
+    if ligand.len() == 0 {
+        fail PocketError { why: "ligand '$het_id' is not in ${structure.id}" }
+    }
+    let r2 = radius_angstrom * radius_angstrom
+    let out: Vec<ResidueFrame> = []
+    // Walk atoms residue by residue; residue frames follow the same file order.
+    let next_frame: u64 = 0
+    let from: u64 = 0
+    while from < structure.atoms.len() {
+        let to = from + 1
+        while to < structure.atoms.len() && same_residue(structure.atoms[from], structure.atoms[to]) { to += 1 }
+        let head = structure.atoms[from]
+        let is_ligand = first is .Some(f) && same_residue(structure.atoms[f], head)
+        // Find this run's frame, if it has one.
+        let frame: Option<u64> = .None
+        if next_frame < structure.residues.len() {
+            let r = structure.residues[next_frame]
+            if r.res_seq == head.res_seq && r.ins_code == head.ins_code && r.chain == head.chain && r.res_name == head.res_name {
+                frame = .Some(next_frame)
+                next_frame += 1
+            }
+        }
+        if frame is .Some(fi) && !is_ligand {
+            let near = false
+            for i in from..to {
+                let p = structure.atoms[i].pos
+                for l in ligand {
+                    let d = p.sub(l)
+                    if d.dot(d) <= r2 {
+                        near = true
+                        break
+                    }
+                }
+                if near { break }
+            }
+            if near { out.push(structure.residues[fi].clone()) }
+        }
+        from = to
+    }
+    if out.len() == 0 {
+        fail PocketError { why: "no residue lies within $radius_angstrom Å of '$het_id' in ${structure.id}" }
+    }
+    out
+}

@@ -1,0 +1,255 @@
+namespace grep3d
+
+/// Writes a query structure, a folder with two indexable structures, and nothing else.
+priv fn seed_cli_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/q")?
+    std.sys.Fs.make_dir_all("/db")?
+    std.sys.Fs.write("/q/site.pdb", bytes_of(pdb_text(fixed_site("SER"))))?
+    std.sys.Fs.write("/db/host.pdb", bytes_of(pdb_text(moved_pocket(fixed_site("SER"), fixed_motion()))))?
+    std.sys.Fs.write("/db/small.cif", bytes_of(sample_cif()))?
+}
+
+priv fn cli_query_args(residues: Option<str>, ligand: Option<str>) -> QueryArgs {
+    QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: residues.clone(), ligand: ligand.clone() }
+}
+
+test "cli: index parses with its defaults and with every option" {
+    let plain = cli.parse<Cmd>(["index", "structures"])?
+    assert plain is .Index { dir, out, min_dist, max_dist, groups } && dir == "structures" && out == "index.3dg" && min_dist == 3.0 && max_dist == 14.0 && !groups
+    let full = cli.parse<Cmd>(["index", "structures", "-o", "x.3dg", "--min-dist", "4", "--max-dist", "12.5", "--groups"])?
+    assert full is .Index { dir, out, min_dist, max_dist, groups } && dir == "structures" && out == "x.3dg" && min_dist == 4.0 && max_dist == 12.5 && groups
+}
+
+test "cli: query parses with its defaults and with every option" {
+    let plain = cli.parse<Cmd>(["query", "idx.3dg", "-s", "1sgt.cif", "-r", "A:57,A:102,A:195"])?
+    match plain {
+        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, json, tui } => {
+            assert index == "idx.3dg" && structure == "1sgt.cif"
+            assert residues is .Some(r) && r == "A:57,A:102,A:195"
+            assert ligand is .None
+            assert radius == 5.0 && max_rmsd == 1.5 && tolerance == 1.25 && max_hits == 50
+            assert !group && !json && !tui
+        },
+        _ => assert false,
+    }
+    let full = cli.parse<Cmd>([
+        "query", "idx.3dg", "--structure", "1sgt.cif", "--ligand", "BEN", "--radius", "6", "--max-rmsd", "1.0",
+        "--tolerance", "0.5", "--group", "--max-hits", "5", "--json",
+    ])?
+    match full {
+        .Query { index: _, structure: _, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, json, tui } => {
+            assert residues is .None
+            assert ligand is .Some(l) && l == "BEN"
+            assert radius == 6.0 && max_rmsd == 1.0 && tolerance == 0.5 && max_hits == 5
+            assert group && json && !tui
+        },
+        _ => assert false,
+    }
+    let viewer = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--tui"])?
+    assert viewer is .Query { tui, .. } && tui
+    let server = cli.parse<Cmd>(["mcp", "idx.3dg"])?
+    assert server is .Mcp { index, root } && index == "idx.3dg" && root is .None
+    let fenced = cli.parse<Cmd>(["mcp", "idx.3dg", "--root", "/data/pdb"])?
+    assert fenced is .Mcp { index, root } && index == "idx.3dg" && root == .Some("/data/pdb")
+}
+
+test "cli: a missing argument, an unknown option and a bad number are usage errors" {
+    let no_structure = try cli.parse<Cmd>(["query", "idx.3dg"])
+    assert no_structure is .Err(_)
+    let unknown = try cli.parse<Cmd>(["index", "dir", "--network"])
+    assert unknown is .Err(_)
+    let bad_number = try cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "--max-rmsd", "tight"])
+    assert bad_number is .Err(_)
+    let no_command = try cli.parse<Cmd>(["frobnicate"])
+    assert no_command is .Err(_)
+}
+
+test "selectors: chain, optional residue name, number and insertion code" {
+    let picked = parse_selectors("A:57, B:HIS102 ;C:-3\tA:2a,ab:ser195B")?
+    assert picked.len() == 5
+    assert picked[0].chain == "A" && picked[0].res_name == "" && picked[0].res_seq == 57 && picked[0].ins_code == ' '
+    assert picked[1].chain == "B" && picked[1].res_name == "HIS" && picked[1].res_seq == 102
+    assert picked[2].chain == "C" && picked[2].res_seq == -3
+    assert picked[3].res_seq == 2 && picked[3].ins_code == 'A'
+    assert picked[4].chain == "ab" && picked[4].res_name == "SER" && picked[4].res_seq == 195 && picked[4].ins_code == 'B'
+    assert picked[4].text() == "ab:SER195B"
+
+    let bad: Vec<str> = ["", " , ", "57", ":57", "A:", "A:HIS", "A:57AB", "A:5x7", "A:99999999999", "A:57,B"]
+    for text in bad {
+        let r = try parse_selectors(text)
+        assert r is .Err(_)
+    }
+}
+
+test "selectors: residues are found in the order named; wrong names, repeats and absentees fail" {
+    let data = bytes_of(sample_cif())
+    let s = parse_structure("T", data.view_of())?
+    let picked = select_residues(s, parse_selectors("A:2A,A:1,A:GLY2")?)?
+    assert picked.len() == 3
+    assert picked[0].label() == "A:SER2A" && picked[1].label() == "A:ALA1" && picked[2].label() == "A:GLY2"
+
+    let wrong_name = try select_residues(s, parse_selectors("A:HIS1")?)
+    assert wrong_name is .Err(e) && e.why.contains("is ALA")
+    let twice = try select_residues(s, parse_selectors("A:1,A:ALA1")?)
+    assert twice is .Err(e) && e.why.contains("twice")
+    let absent = try select_residues(s, parse_selectors("B:1")?)
+    assert absent is .Err(e) && e.why.contains("is not in T")
+    // Residue 2 and residue 2A are different residues.
+    let no_code = try select_residues(s, parse_selectors("A:SER2")?)
+    assert no_code is .Err(_)
+}
+
+test "text helpers: padding, sizes, folders, compact residue tags" {
+    assert pad_end("ab", 5) == "ab   " && pad_end("abcdef", 3) == "abcdef"
+    assert pad_start("ab", 5) == "   ab" && pad_start("abcdef", 3) == "abcdef"
+    assert fixed(0.8421, 3) == "0.842"
+    assert millis_text(1_234_567) == "1.23"
+    assert size_text(812) == "812 B" && size_text(3482) == "3.4 KiB" && size_text(12 * 1024 * 1024) == "12.0 MiB"
+    assert parent_folder("out/idx/a.3dg") is .Some(p) && p == "out/idx"
+    assert parent_folder("a.3dg") is .None
+    assert parent_folder("/a.3dg") is .None
+    assert residue_tag("A:HIS57") == "HIS57" && residue_tag("HIS57") == "HIS57"
+}
+
+test "index and query: files in, hit table and JSON out, through an in-memory file system" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_cli_files()?
+
+        // The index folder does not exist yet: `index` creates it.
+        let summary = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        assert summary.starts_with("indexed 2 structures (7 residues, ")
+        assert summary.contains("into /out/idx/pockets.3dg")
+        assert !summary.contains("skipped")
+
+        let found = exec_query(cli_query_args(.Some("A:HIS1,A:2,A:3,A:LEU4"), .None))?
+        assert found.query.id == "site" && found.query.residues.len() == 4
+        assert found.report.hits.len() == 1
+        assert found.report.hits[0].structure_id == "host"
+        assert found.report.hits[0].rmsd < 0.01
+        assert found.elapsed_ns == 0
+
+        let text = render_text(found.query, found.report, found.elapsed_ns)
+        assert text.starts_with("query site: 4 residues: A:HIS1 A:ASP2 A:SER3 A:LEU4\n")
+        assert text.contains("structure")
+        assert text.contains("   1  host")
+        assert text.contains("A:HIS1>A:HIS1 A:ASP2>A:ASP2 A:SER3>A:SER3 A:LEU4>A:LEU4")
+        assert text.contains("1 of 1 hits shown, 0.00 ms")
+
+        // The JSON form says the same thing and reads back as what was written.
+        let json = render_json(found.query, found.report, found.elapsed_ns)
+        assert json.ends_with("}\n")
+        let back = std.json.decode<ReportJson>(json)?
+        assert back.query == "site" && back.residues.len() == 4 && back.residues[2] == "A:SER3"
+        assert back.total_hits == 1 && back.hits.len() == 1 && !back.truncated
+        let hit = back.hits[0]
+        assert hit.structure == "host" && hit.pairs.len() == 4 && hit.seq_identity == 1.0
+        assert hit.pairs[1].query == "A:ASP2" && hit.pairs[1].hit == "A:ASP2" && hit.pairs[1].ca_dev < 0.01
+        assert hit.rotation.len() == 9 && hit.translation.len() == 3
+        // The reported transform is the motion the host was built with (to file precision).
+        let motion = fixed_motion()
+        let rows = rotation_rows(motion)
+        for i in 0..9 { assert (hit.rotation[i] - rows[i]).abs() < 0.002 }
+        assert (hit.translation[0] - motion.shift.x).abs() < 0.05
+
+        // A subset of the residues, in another order, finds the same place.
+        let three = exec_query(cli_query_args(.Some("A:3 A:1 A:2"), .None))?
+        assert three.report.hits.len() == 1 && three.report.hits[0].structure_id == "host"
+        assert hit_mapping(three.report.hits[0]) == "A:SER3>A:SER3 A:HIS1>A:HIS1 A:ASP2>A:ASP2"
+    }
+}
+
+test "query: a ligand pocket is a motif too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_cli_files()?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 12.0 }
+        let found = exec_query(args)?
+        assert found.query.residues.len() == 3
+        assert found.report.hits.len() == 1
+        assert found.report.hits[0].structure_id == "small"
+        assert found.report.hits[0].rmsd < 1.0e-6
+        assert hit_mapping(found.report.hits[0]).contains("A:SER2A>A:SER2A")
+
+        // At 4 Å only one residue lines the ligand: too small to be a motif.
+        let tight = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 4.0 })
+        assert tight is .Err(e) && e.why.contains("at least 3 residues")
+        let absent = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("ZZZ") })
+        assert absent is .Err(e) && e.why.contains("ZZZ")
+    }
+}
+
+test "query: every way to ask wrongly is a one-line error, and nothing was found is not an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_cli_files()?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+
+        let neither = try exec_query(cli_query_args(.None, .None))
+        assert neither is .Err(e) && e.why.contains("--residues")
+        let both = try exec_query(cli_query_args(.Some("A:1,A:2,A:3"), .Some("BEN")))
+        assert both is .Err(e) && e.why.contains("not both")
+        let two = try exec_query(cli_query_args(.Some("A:1,A:2"), .None))
+        assert two is .Err(e) && e.why.contains("at least 3 residues")
+        let garbled = try exec_query(cli_query_args(.Some("A1,A2,A3"), .None))
+        assert garbled is .Err(e) && e.why.contains("CHAIN:NUMBER")
+        let absent = try exec_query(cli_query_args(.Some("A:1,A:2,A:99"), .None))
+        assert absent is .Err(e) && e.why.contains("A:99 is not in site")
+
+        let no_file = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/nope.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None })
+        assert no_file is .Err(e) && e.why.starts_with("/q/nope.pdb: ")
+        let no_index = try exec_query(QueryArgs { index: "/out/nope.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None })
+        assert no_index is .Err(e) && e.why.starts_with("/out/nope.3dg: ")
+        // A structure file is not an index.
+        let not_index = try exec_query(QueryArgs { index: "/db/host.pdb", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None })
+        assert not_index is .Err(e) && e.why.starts_with("/db/host.pdb: ")
+        // Group matching needs an index built with --groups.
+        let grouped = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, group: true })
+        assert grouped is .Err(e) && e.why.contains("--groups")
+
+        let bad_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { min_dist: 9.0, max_dist: 4.0 })
+        assert bad_window is .Err(_)
+        let no_folder = try exec_index("/nowhere", "/out/none.3dg", BuildOptions {})
+        assert no_folder is .Err(e) && e.why.starts_with("/nowhere: ")
+
+        // A tight RMSD limit on a query that is not in the index: no hits, said plainly.
+        let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .Some("A:1,A:2,A:2A"), ligand: .None, max_rmsd: 0.000001, tolerance: 0.0 }
+        let found = exec_query(args)?
+        let text = render_text(found.query, found.report, found.elapsed_ns)
+        assert found.report.hits.len() <= 1
+        assert text.contains("hits shown")
+    }
+}
+
+// `str.push_byte` traps on a byte past 127. Paths, file names, chain names and selectors come
+// from outside and may hold any UTF-8, so none of them may reach it byte by byte.
+test "text: non-ASCII paths, names and selectors are handled, never a trap" {
+    assert structure_id_of("/data/protéine.cif") == "protéine"
+    assert structure_id_of("données/1abc.pdb") == "1abc"
+    assert parent_folder("/données/idx/p.3dg") == .Some("/données/idx")
+    let plain = steps_inside("/données/", "/données", "x.cif")?
+    assert plain.len() == 1 && plain[0] == "x.cif"
+    let accented = steps_inside("/données", "/données", "/données/sous/é.cif")?
+    assert accented.len() == 2 && accented[0] == "sous" && accented[1] == "é.cif"
+
+    let picked = parse_selectors("A:57, Bé:HIS12 ;C:3")?
+    assert picked.len() == 3
+    assert picked[1].chain == "Bé" && picked[1].res_name == "HIS" && picked[1].res_seq == 12
+    assert picked[1].text() == "Bé:HIS12"
+    // Not a residue number, not an insertion code: an error that quotes the item whole.
+    let odd = try parse_selectors("A:57é")
+    assert odd is .Err(e) && e.why.contains("A:57é")
+    let nameless = try parse_selectors("é")
+    assert nameless is .Err(e) && e.why.contains("CHAIN:NUMBER")
+
+    // An insertion code byte from a damaged file prints as `?`.
+    let site = fixed_site("SER")
+    let damaged = ResidueFrame { ins_code: 200, ..site[0] }
+    assert damaged.label() == "A:HIS1?"
+    assert ResidueSelector { chain: "A", res_name: "", res_seq: 7, ins_code: 233 }.text() == "A:7?"
+
+    assert text_range("protéine", 0, 4) == "prot"
+    assert text_range("protéine", 6, 99) == "ine"
+    assert text_range("abc", 2, 1) == ""
+    // A cut through the two bytes of `é` leaves a replacement character, not a trap.
+    assert text_range("protéine", 0, 5).starts_with("prot")
+    assert text_range("protéine", 0, 5).len() > 4
+}

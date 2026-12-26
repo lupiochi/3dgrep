@@ -1,0 +1,103 @@
+/// File-backed queries: what the command line and the MCP server both run.
+///
+/// Capability invariant: every function here needs `std.sys.Fs` and nothing else. No function
+/// in this file can reach a network, start a process or read the environment, and the compiler
+/// holds callers to that through their own `needs` lists.
+namespace grep3d
+
+/// How a query names its motif inside a structure file.
+pub enum MotifSource {
+    /// Hand-picked residues: `A:57,A:102,A:195`.
+    Residues { selectors: str },
+    /// Every residue within `radius` Å of the first copy of ligand `het_id`.
+    Ligand { het_id: str, radius: f64 },
+}
+
+/// The pocket radius used when none is given, in Å.
+pub const DEFAULT_POCKET_RADIUS: f64 = 5.0
+
+/// The motif `source` names in a structure that is already in memory.
+pub fn motif_of(structure: Structure, source: MotifSource) -> MotifQuery fails { QueryError } {
+    let residues = match source {
+        .Residues { selectors } => {
+            let picked = parse_selectors(selectors)?
+            select_residues(structure, picked)?
+        },
+        .Ligand { het_id, radius } => try { extract_pocket_around_ligand(structure, het_id, radius)? } catch {
+            PocketError { why } => fail QueryError { why },
+        },
+    }
+    MotifQuery { id: structure.id.clone(), residues }
+}
+
+/// Reads `path` and builds the motif `source` names in it. For paths the operator typed.
+pub fn load_motif(path: str, source: MotifSource) -> MotifQuery needs { std.sys.Fs } fails { StoreError, QueryError } {
+    let structure = read_structure(path)?
+    motif_of(structure, source)?
+}
+
+/// `load_motif` for a path that came in from outside (an MCP tool call): regular files only, and
+/// with a `root` nothing outside that folder and no symbolic link (`read_structure_guarded`).
+pub fn load_motif_guarded(root: Option<str>, asked: str, source: MotifSource) -> MotifQuery needs { std.sys.Fs } fails { StoreError, QueryError } {
+    let structure = read_structure_guarded(root, asked)?
+    motif_of(structure, source)?
+}
+
+/// Searches the index file at `index_path` for `query`. The file is mapped read-only for the
+/// length of the search and unmapped before returning.
+pub fn search_index_file(index_path: str, query: MotifQuery, opts: SearchOptions) -> SearchReport needs { std.sys.Fs } fails { StoreError, IndexError, QueryError } {
+    let file = open_index(index_path)?
+    defer { IndexFile.close(move file) }
+    let index = IndexView.open(file.bytes())?
+    search(index, query, opts)?
+}
+
+/// What an index file holds.
+@derive(Copy, Show)
+pub struct IndexSummary {
+    pub structures: u64,
+    pub residues: u64,
+    pub keys: u64,
+    pub postings: u64,
+    pub groups: bool,
+    pub min_dist: f64,
+    pub max_dist: f64,
+}
+
+/// Opens the index at `index_path` just long enough to read its header.
+pub fn summarize_index(index_path: str) -> IndexSummary needs { std.sys.Fs } fails { StoreError, IndexError } {
+    let file = open_index(index_path)?
+    defer { IndexFile.close(move file) }
+    let index = IndexView.open(file.bytes())?
+    IndexSummary {
+        structures: index.n_structures,
+        residues: index.n_residues,
+        keys: index.n_keys,
+        postings: index.n_postings,
+        groups: index.groups,
+        min_dist: index.min_dist,
+        max_dist: index.max_dist,
+    }
+}
+
+/// Two motifs superposed residue by residue, in the order their residues were named.
+pub struct MotifSuperposition {
+    pub mobile: MotifQuery,
+    pub target: MotifQuery,
+    /// Maps `mobile` coordinates onto `target`.
+    pub fit: Superposition,
+    pub seq_identity: f64,
+}
+
+/// Superposes the motif `mobile` onto the motif `target` (CA+CB, proper rotation only). The two
+/// residue lists pair up in order and must have the same length.
+pub fn superimpose_motifs(move mobile: MotifQuery, move target: MotifQuery) -> MotifSuperposition fails { QueryError } {
+    if mobile.residues.len() != target.residues.len() {
+        fail QueryError { why: "the two motifs must name the same number of residues: ${mobile.residues.len()} against ${target.residues.len()}" }
+    }
+    let fit = try { superpose_residues(mobile.residues, target.residues, .CaCb)? } catch {
+        KabschError { why } => fail QueryError { why },
+    }
+    let seq_identity = sequence_identity(mobile.residues, target.residues)
+    MotifSuperposition { mobile, target, fit, seq_identity }
+}

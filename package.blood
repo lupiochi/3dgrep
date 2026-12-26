@@ -1,0 +1,15 @@
+Package {
+    name: "grep3d"
+    version: "0.1.0"
+    entry: "grep3d.main"
+    // Host access this package may use. `.Net` and `.Process` are deliberately absent: nothing in
+    // 3dgrep, its CLI, its viewer or its MCP server can open a socket or start a program.
+    caps: [.Fs, .Stdio, .Env, .Clock, .Tty, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

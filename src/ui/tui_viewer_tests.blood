@@ -1,0 +1,634 @@
+namespace grep3d
+
+priv fn viewer_match(at: u64, query_label: str, hit_label: str, name: str, ca: Vec3, cb: Vec3, off: f64) -> MatchedResidue {
+    MatchedResidue {
+        query_index: at,
+        query_label: query_label.clone(),
+        hit_label: hit_label.clone(),
+        query_aa: aa_index(name),
+        hit_aa: aa_index(name),
+        query_ca: ca,
+        query_cb: cb,
+        hit_ca: ca.add(Vec3.new(off, 0.0, off)),
+        hit_cb: cb.add(Vec3.new(0.0, off, 0.0)),
+    }
+}
+
+/// A three-residue hit shaped like a catalytic triad, with the hit `off` Å away from the query.
+priv fn viewer_hit(id: str, rmsd: f64, off: f64) -> MotifHit {
+    MotifHit {
+        structure_id: id.clone(),
+        rmsd,
+        max_dist_dev: rmsd * 1.5,
+        seq_identity: 1.0,
+        votes: 6,
+        zscore: 2.5,
+        transform: no_motion(),
+        matches: [
+            viewer_match(0, "A:HIS57", "E:HIS64", "HIS", Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.9, 1.2, 0.3), off),
+            viewer_match(1, "A:ASP102", "E:ASP32", "ASP", Vec3.new(6.5, 0.0, 1.0), Vec3.new(6.0, 1.4, 1.5), off),
+            viewer_match(2, "A:SER195", "E:SER221", "SER", Vec3.new(2.0, 7.0, -3.0), Vec3.new(2.5, 5.6, -2.6), off),
+        ],
+    }
+}
+
+priv fn viewer_state() -> ViewerState {
+    ViewerState.new("1SGT", [viewer_hit("1CSE", 0.842, 0.6), viewer_hit("2SUB", 1.204, 0.9), viewer_hit("9XYZ", 1.411, 1.1)])
+}
+
+priv fn key_press(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn is_braille(glyph: u32) -> bool { glyph >= 0x2800 && glyph <= 0x28FF }
+
+/// The ink at dot `(x, y)` of a canvas, `INK_NONE` when nothing is drawn there or it lies off
+/// the canvas.
+priv fn dot_ink(r: Raster, x: u64, y: u64) -> u8 {
+    if x >= r.cols * 2 || y >= r.rows * 4 { return INK_NONE }
+    r.ink[y * r.cols * 2 + x]
+}
+
+/// The cell at `(col, row)` of a picture, a blank one off its edge.
+priv fn cell_at(vp: Viewport, col: u64, row: u64) -> Cell {
+    if col >= vp.cols || row >= vp.rows { return BLANK_CELL }
+    vp.cells[row * vp.cols + col]
+}
+
+/// The characters of row `row` of a picture.
+priv fn row_text(vp: Viewport, row: u64) -> str {
+    let text: str = ""
+    for run in vp.runs(row) { text.push(run.text) }
+    text
+}
+
+/// How many inked cells of `vp` are in depth band `band`.
+priv fn cells_in_band(vp: Viewport, band: u8) -> u64 {
+    let count: u64 = 0
+    for c in vp.cells {
+        if c.ink != INK_NONE && c.band == band { count += 1 }
+    }
+    count
+}
+
+/// True when no two labels share a cell or touch end to end, every label lies inside the
+/// picture, and the cells under each label spell exactly its text in its ink.
+priv fn labels_are_whole(vp: Viewport) -> bool {
+    for i in 0..vp.labels.len() {
+        let a = vp.labels[i]
+        if a.text.len() == 0 || a.row >= vp.rows || a.col + a.text.len() > vp.cols { return false }
+        for k in 0..a.text.len() {
+            let c = vp.cells[a.row * vp.cols + a.col + k]
+            if c.glyph != a.text.byte(k).to_u32() || c.ink != a.ink || c.band != a.band { return false }
+        }
+        for j in (i + 1)..vp.labels.len() {
+            let b = vp.labels[j]
+            if a.row != b.row { continue }
+            // One free cell between them: neither may start before the other has ended + 1.
+            if a.col <= b.col + b.text.len() && b.col <= a.col + a.text.len() { return false }
+        }
+    }
+    true
+}
+
+priv fn wish(text: str, short: str, col: i64, row: i64, depth: f64) -> LabelWish {
+    LabelWish { text: text.clone(), short: short.clone(), col, row, ink: INK_QUERY, depth, band: DEPTH_MID }
+}
+
+/// How many cells of `vp` carry `ink`.
+priv fn cells_with_ink(vp: Viewport, ink: u8) -> u64 {
+    let count: u64 = 0
+    for c in vp.cells {
+        if c.ink == ink { count += 1 }
+    }
+    count
+}
+
+test "braille: each dot of a cell raises its own bit of U+2800..U+28FF" {
+    // Dots are numbered down the left column (1, 2, 3, 7) and down the right (4, 5, 6, 8).
+    let expected: [u32; 8] = [0x2801, 0x2808, 0x2802, 0x2810, 0x2804, 0x2820, 0x2840, 0x2880]
+    let all = Raster.new(1, 1)
+    for dy in 0..4 {
+        for dx in 0..2 {
+            let one = Raster.new(1, 1)
+            one.plot(dx.to_i64(), dy.to_i64(), 0.0, INK_QUERY)
+            assert cell_at(one.to_viewport(), 0, 0).glyph == expected[dy * 2 + dx]
+            all.plot(dx.to_i64(), dy.to_i64(), 0.0, INK_HIT)
+        }
+    }
+    assert cell_at(all.to_viewport(), 0, 0).glyph == 0x28FF
+    let blank = Raster.new(2, 2).to_viewport()
+    assert blank.cells.len() == 4
+    assert cell_at(blank, 1, 1) == BLANK_CELL
+}
+
+test "braille: dots outside the canvas are dropped, not wrapped" {
+    let r = Raster.new(2, 1)
+    r.plot(-1, 0, 0.0, INK_QUERY)
+    r.plot(0, -1, 0.0, INK_QUERY)
+    r.plot(4, 0, 0.0, INK_QUERY)
+    r.plot(0, 4, 0.0, INK_QUERY)
+    r.line(Vec3.new(-50.0, -50.0, 0.0), Vec3.new(-10.0, -20.0, 0.0), INK_HIT, .Vector)
+    r.line(Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0e300, 0.0, 0.0), INK_NONE, .Context)
+    let vp = r.to_viewport()
+    assert cells_with_ink(vp, INK_QUERY) == 0 && cells_with_ink(vp, INK_HIT) == 0
+}
+
+test "depth: the nearer ink owns a dot and colours its cell, whatever the drawing order" {
+    let a = Raster.new(1, 1)
+    a.plot(0, 0, 1.0, INK_QUERY)
+    a.plot(0, 0, -1.0, INK_HIT)
+    assert dot_ink(a, 0, 0) == INK_QUERY
+    let b = Raster.new(1, 1)
+    b.plot(0, 0, -1.0, INK_HIT)
+    b.plot(0, 0, 1.0, INK_QUERY)
+    assert dot_ink(b, 0, 0) == INK_QUERY
+
+    // Two dots in one cell: the cell shows both dots, in the colour of the nearer one.
+    let c = Raster.new(1, 1)
+    c.plot(0, 0, -2.0, INK_QUERY)
+    c.plot(1, 3, -1.0, INK_HIT)
+    let cell = cell_at(c.to_viewport(), 0, 0)
+    assert cell.glyph == 0x2881
+    assert cell.ink == INK_HIT
+    c.plot(0, 1, 3.0, INK_QUERY)
+    assert cell_at(c.to_viewport(), 0, 0).ink == INK_QUERY
+}
+
+test "depth: the range of a scene is cut into a front, a middle and a back third" {
+    let bands = DepthBands.thirds(-3.0, 3.0)
+    assert bands.front_from == 1.0 && bands.back_until == -1.0
+    assert bands.band(3.0) == DEPTH_FRONT && bands.band(1.0) == DEPTH_FRONT
+    assert bands.band(0.99) == DEPTH_MID && bands.band(0.0) == DEPTH_MID && bands.band(-0.99) == DEPTH_MID
+    assert bands.band(-1.0) == DEPTH_BACK && bands.band(-3.0) == DEPTH_BACK
+    // Ink outside the range it was cut from still lands in the end bands.
+    assert bands.band(50.0) == DEPTH_FRONT && bands.band(-50.0) == DEPTH_BACK
+
+    // The cut follows the scene, not the origin.
+    let shifted = DepthBands.thirds(10.0, 16.0)
+    assert shifted.band(15.0) == DEPTH_FRONT && shifted.band(13.0) == DEPTH_MID && shifted.band(11.0) == DEPTH_BACK
+
+    // A scene with no depth to speak of, an inverted range and a NaN are one band, the middle.
+    for flat in [DepthBands.thirds(2.0, 2.0), DepthBands.thirds(0.0, MIN_DEPTH_SPAN / 2.0), DepthBands.thirds(3.0, -3.0), DepthBands.thirds(0.0, 0.0 / 0.0), DepthBands.flat()] {
+        assert flat.band(-100.0) == DEPTH_MID && flat.band(0.0) == DEPTH_MID && flat.band(100.0) == DEPTH_MID
+    }
+    assert DepthBands.thirds(0.0, MIN_DEPTH_SPAN).band(MIN_DEPTH_SPAN) == DEPTH_FRONT
+}
+
+test "depth: a cell takes the band of its nearest ink, and context never goes bright" {
+    // Three cells side by side, one per band, on a canvas cut at -1 and +1.
+    let r = Raster.new(4, 1)
+    r.shade(DepthBands.thirds(-3.0, 3.0))
+    r.plot(0, 0, 2.0, INK_QUERY)
+    r.plot(2, 0, 0.0, INK_QUERY)
+    r.plot(4, 0, -2.0, INK_QUERY)
+    let vp = r.to_viewport()
+    assert cell_at(vp, 0, 0).band == DEPTH_FRONT
+    assert cell_at(vp, 1, 0).band == DEPTH_MID
+    assert cell_at(vp, 2, 0).band == DEPTH_BACK
+    assert cell_at(vp, 3, 0) == BLANK_CELL
+    // One run per band, then the blank.
+    let runs = vp.runs(0)
+    assert runs.len() == 4
+    assert runs[0].band == DEPTH_FRONT && runs[1].band == DEPTH_MID && runs[2].band == DEPTH_BACK
+    assert runs[0].ink == INK_QUERY && runs[2].ink == INK_QUERY && runs[3].ink == INK_NONE
+
+    // Far ink and near ink in one cell: the near one decides the band as well as the colour.
+    let mixed = Raster.new(1, 1)
+    mixed.shade(DepthBands.thirds(-3.0, 3.0))
+    mixed.plot(0, 0, -2.5, INK_HIT)
+    assert cell_at(mixed.to_viewport(), 0, 0).band == DEPTH_BACK
+    mixed.plot(1, 1, 2.5, INK_QUERY)
+    let near = cell_at(mixed.to_viewport(), 0, 0)
+    assert near.band == DEPTH_FRONT && near.ink == INK_QUERY
+
+    // The same line at the same depth, once as a vector and once as context.
+    let vector = Raster.new(5, 1)
+    vector.shade(DepthBands.thirds(-3.0, 3.0))
+    vector.line(Vec3.new(0.0, 1.0, 2.0), Vec3.new(9.0, 1.0, 2.0), INK_QUERY, .Vector)
+    let context = Raster.new(5, 1)
+    context.shade(DepthBands.thirds(-3.0, 3.0))
+    context.line(Vec3.new(0.0, 1.0, 2.0), Vec3.new(9.0, 1.0, 2.0), INK_QUERY, .Context)
+    for col in 0..5 {
+        assert cell_at(vector.to_viewport(), col, 0).band == DEPTH_FRONT
+        let c = cell_at(context.to_viewport(), col, 0)
+        assert c.ink == INK_NONE || c.band == DEPTH_MID
+    }
+    assert cells_with_ink(context.to_viewport(), INK_QUERY) >= 2
+    // Context at the back is dim like everything else there, and a vector drawn over context
+    // in the same cell wins when it is nearer.
+    let back = Raster.new(5, 1)
+    back.shade(DepthBands.thirds(-3.0, 3.0))
+    back.line(Vec3.new(0.0, 1.0, -2.0), Vec3.new(9.0, 1.0, -2.0), INK_HIT, .Context)
+    assert cell_at(back.to_viewport(), 0, 0).band == DEPTH_BACK
+    back.line(Vec3.new(0.0, 2.0, 2.5), Vec3.new(1.0, 2.0, 2.5), INK_QUERY, .Vector)
+    assert cell_at(back.to_viewport(), 0, 0).band == DEPTH_FRONT
+    // A line that runs from the back to the front passes through all three bands.
+    let through = Raster.new(30, 1)
+    through.shade(DepthBands.thirds(-3.0, 3.0))
+    through.line(Vec3.new(0.0, 1.0, -3.0), Vec3.new(59.0, 1.0, 3.0), INK_QUERY, .Vector)
+    let fog = through.to_viewport()
+    assert cell_at(fog, 0, 0).band == DEPTH_BACK && cell_at(fog, 15, 0).band == DEPTH_MID && cell_at(fog, 29, 0).band == DEPTH_FRONT
+    assert cells_in_band(fog, DEPTH_BACK) >= 8 && cells_in_band(fog, DEPTH_MID) >= 8 && cells_in_band(fog, DEPTH_FRONT) >= 8
+}
+
+test "lines: a solid line raises every dot on its way, a dashed one leaves gaps" {
+    let solid = Raster.new(5, 1)
+    solid.line(Vec3.new(0.0, 1.0, 0.0), Vec3.new(9.0, 1.0, 0.0), INK_QUERY, .Vector)
+    for x in 0..10 { assert dot_ink(solid, x, 1) == INK_QUERY }
+    assert dot_ink(solid, 3, 0) == INK_NONE
+
+    let dashed = Raster.new(5, 1)
+    dashed.line(Vec3.new(0.0, 1.0, 0.0), Vec3.new(9.0, 1.0, 0.0), INK_HIT, .Context)
+    let on: u64 = 0
+    for x in 0..10 {
+        if dot_ink(dashed, x, 1) == INK_HIT { on += 1 }
+    }
+    assert on >= 4 && on <= 6
+
+    // A diagonal reaches both ends.
+    let diag = Raster.new(4, 2)
+    diag.line(Vec3.new(0.0, 0.0, 0.0), Vec3.new(7.0, 7.0, 0.0), INK_QUERY, .Vector)
+    assert dot_ink(diag, 0, 0) == INK_QUERY && dot_ink(diag, 7, 7) == INK_QUERY && dot_ink(diag, 4, 4) == INK_QUERY
+}
+
+test "runs: a row splits where the ink or the dimming changes and keeps every cell" {
+    let r = Raster.new(4, 1)
+    r.plot(0, 0, 1.0, INK_QUERY)
+    r.plot(2, 0, 1.0, INK_QUERY)
+    r.plot(4, 0, 1.0, INK_HIT)
+    let runs = r.to_viewport().runs(0)
+    assert runs.len() == 3
+    assert runs[0].ink == INK_QUERY && runs[0].text == "⠁⠁"
+    assert runs[1].ink == INK_HIT && runs[1].text == "⠁"
+    assert runs[2].ink == INK_NONE && runs[2].text == " "
+}
+
+test "render: a hit draws both motifs in Braille, with labels only when asked" {
+    let hit = viewer_hit("1CSE", 0.842, 0.6)
+    let bare = render_hit(hit, initial_view(), 1.0, false, 40, 16)
+    assert bare.cols == 40 && bare.rows == 16 && bare.cells.len() == 640
+    for c in bare.cells {
+        assert c.glyph == ' ' || is_braille(c.glyph)
+        assert (c.glyph == ' ') == (c.ink == INK_NONE)
+    }
+    assert cells_with_ink(bare, INK_QUERY) > 6
+    assert cells_with_ink(bare, INK_HIT) > 6
+
+    let labelled = render_hit(hit, initial_view(), 1.0, true, 40, 16)
+    let text: str = ""
+    for row in 0..labelled.rows {
+        for run in labelled.runs(row) { text.push(run.text) }
+        text.push_byte('\n')
+    }
+    assert text.contains("HIS57") || text.contains("ASP102") || text.contains("SER195")
+    assert text.contains("HIS64") || text.contains("ASP32") || text.contains("SER221")
+
+    // Degenerate panes and empty hits render to nothing instead of trapping.
+    assert render_hit(hit, initial_view(), 1.0, true, 0, 0).cells.len() == 0
+    assert render_hit(hit, initial_view(), 1.0, true, 1, 1).cells.len() == 1
+    let empty = MotifHit { structure_id: "none", rmsd: 0.0, max_dist_dev: 0.0, seq_identity: 0.0, votes: 0, zscore: 0.0, transform: no_motion(), matches: [] }
+    assert cells_with_ink(render_hit(empty, initial_view(), 1.0, true, 10, 4), INK_NONE) == 40
+}
+
+test "render: any camera gives a full grid of spaces and Braille, and zoom 1 keeps the motif in frame" (seed: u64, mut t: std.Tape) {
+    let hit = viewer_hit("1CSE", 0.842, gen_unit(mut t) * 1.5)
+    let view = gen_rotation(mut t)
+    let cols = 1 + t.pick(60)
+    let rows = 1 + t.pick(30)
+    let zoom = ZOOM_MIN + gen_unit(mut t).abs() * (ZOOM_MAX - ZOOM_MIN)
+    let vp = render_hit(hit, view, zoom, false, cols, rows)
+    assert vp.cells.len() == cols * rows
+    for c in vp.cells {
+        assert c.glyph == ' ' || is_braille(c.glyph)
+    }
+    // At zoom 1 every atom is inside the pane, so each residue's CA blob is on screen.
+    if cols >= 8 && rows >= 4 {
+        let framed = render_hit(hit, view, 1.0, false, cols, rows)
+        assert cells_with_ink(framed, INK_QUERY) + cells_with_ink(framed, INK_HIT) >= 3
+    }
+}
+
+test "render: a motif with depth shows all three bands, a flat one only the middle" {
+    let hit = viewer_hit("1CSE", 0.842, 0.6)
+    let vp = render_hit(hit, initial_view(), 1.0, false, 60, 24)
+    assert cells_in_band(vp, DEPTH_FRONT) >= 3
+    assert cells_in_band(vp, DEPTH_MID) >= 3
+    assert cells_in_band(vp, DEPTH_BACK) >= 3
+    // Both motifs are shaded, not just one of them.
+    let front_inks: Vec<u8> = [c.ink for c in vp.cells if c.band == DEPTH_FRONT && c.ink != INK_NONE]
+    assert front_inks.contains(INK_QUERY) && front_inks.contains(INK_HIT)
+
+    // Seen from behind, what was in front is at the back: the bands swap ends.
+    let behind = render_hit(hit, rotation_about_y(3.141592653589793).mul(initial_view()), 1.0, false, 60, 24)
+    assert cells_in_band(behind, DEPTH_FRONT) >= 3 && cells_in_band(behind, DEPTH_BACK) >= 3
+
+    // Every atom in one plane facing the camera: nothing is nearer than anything else.
+    let flat = MotifHit {
+        matches: [
+            viewer_match(0, "A:HIS57", "E:HIS64", "HIS", Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 1.2, 0.0), 0.0),
+            viewer_match(1, "A:ASP102", "E:ASP32", "ASP", Vec3.new(6.5, 0.0, 0.0), Vec3.new(6.0, 1.4, 0.0), 0.0),
+            viewer_match(2, "A:SER195", "E:SER221", "SER", Vec3.new(2.0, 7.0, 0.0), Vec3.new(2.5, 5.6, 0.0), 0.0),
+        ],
+        ..hit
+    }
+    let plane = render_hit(flat, Mat3.identity(), 1.0, false, 60, 24)
+    assert cells_in_band(plane, DEPTH_MID) >= 9
+    assert cells_in_band(plane, DEPTH_FRONT) == 0 && cells_in_band(plane, DEPTH_BACK) == 0
+}
+
+test "labels: a taken place sends the next label up, down, right, then short, then out" {
+    // Five labels ask for the same cell of a roomy picture, nearest first.
+    let same: Vec<LabelWish> = [
+        wish("HIS57", "H57", 10, 5, 5.0),
+        wish("ASP102", "D102", 10, 5, 4.0),
+        wish("SER195", "S195", 10, 5, 3.0),
+        wish("GLY193", "G193", 10, 5, 2.0),
+        wish("CYS42", "C42", 10, 5, 1.0),
+    ]
+    let placed = place_labels(same, 40, 12)
+    // The nearest keeps the place, the next goes a row up, the third a row down. Two columns
+    // right is still on top of the first, and so is every short form: the last two are left out.
+    assert placed.len() == 3
+    assert placed[0] == PlacedLabel { text: "HIS57", col: 10, row: 5, ink: INK_QUERY, band: DEPTH_MID }
+    assert placed[1] == PlacedLabel { text: "ASP102", col: 10, row: 4, ink: INK_QUERY, band: DEPTH_MID }
+    assert placed[2] == PlacedLabel { text: "SER195", col: 10, row: 6, ink: INK_QUERY, band: DEPTH_MID }
+
+    // Depth decides, not the order of the list: the same wishes reversed place the same labels.
+    let reversed: Vec<LabelWish> = [same[4].clone(), same[3].clone(), same[2].clone(), same[1].clone(), same[0].clone()]
+    let again = place_labels(reversed, 40, 12)
+    assert again.len() == 3 && again[0] == placed[0] && again[1] == placed[1] && again[2] == placed[2]
+
+    // One row only, so up and down are off the picture. A label that overlaps the tail of
+    // another moves two columns right when that clears it...
+    let tail = place_labels([wish("HIS57", "H57", 10, 0, 2.0), wish("ASP102", "D102", 14, 0, 1.0)], 40, 1)
+    assert tail.len() == 2 && tail[0].col == 10 && tail[1].text == "ASP102" && tail[1].col == 16
+    // ...and labels that would only touch are kept a cell apart the same way.
+    let touching = place_labels([wish("HIS57", "H57", 10, 0, 2.0), wish("ASP102", "D102", 15, 0, 1.0)], 40, 1)
+    assert touching.len() == 2 && touching[1].col == 17
+
+    // Too little room for the full label next to its neighbour, enough for the short one.
+    let squeezed = place_labels([wish("HIS57", "H57", 0, 0, 2.0), wish("ASP102", "D102", 5, 0, 1.0)], 11, 1)
+    assert squeezed.len() == 2
+    assert squeezed[0] == PlacedLabel { text: "HIS57", col: 0, row: 0, ink: INK_QUERY, band: DEPTH_MID }
+    assert squeezed[1].text == "D102" && squeezed[1].col == 7
+
+    // Off the edges: slid back inside its row; rows off the picture are tried one step in.
+    let edges = place_labels([wish("HIS57", "H57", 38, 3, 3.0), wish("ASP102", "D102", -4, 0, 2.0), wish("SER195", "S195", 8, -1, 1.0), wish("GLY193", "G193", 5, 12, 0.5)], 40, 12)
+    assert edges.len() == 4
+    assert edges[0].col == 35 && edges[0].row == 3
+    assert edges[1].col == 0 && edges[1].row == 0
+    assert edges[2].row == 0 && edges[2].col == 8
+    assert edges[3].row == 11 && edges[3].col == 5
+
+    // A picture too narrow for a label takes its short form, or nothing; no picture, nothing.
+    let narrow = place_labels([wish("HIS57", "H57", 0, 0, 1.0)], 4, 2)
+    assert narrow.len() == 1 && narrow[0].text == "H57"
+    assert place_labels([wish("HIS57", "H57", 0, 0, 1.0)], 2, 2).len() == 0
+    assert place_labels([wish("HIS57", "H57", 0, 0, 1.0)], 0, 0).len() == 0
+    assert place_labels([], 40, 12).len() == 0
+}
+
+// The case the occupancy grid exists for: two residues that sit one behind the other, so their
+// CAs project onto the same cell and both labels ask for the same place.
+test "labels: two residues that project onto the same cells keep both labels whole" {
+    let hit = MotifHit {
+        matches: [
+            viewer_match(0, "A:HIS57", "E:HIS64", "HIS", Vec3.new(0.0, 0.0, 4.0), Vec3.new(0.9, 1.2, 4.3), 0.0),
+            viewer_match(1, "A:ASP102", "E:ASP32", "ASP", Vec3.new(0.0, 0.0, -4.0), Vec3.new(0.5, 1.4, -4.5), 0.0),
+            viewer_match(2, "A:SER195", "E:SER221", "SER", Vec3.new(7.0, 5.0, 0.0), Vec3.new(6.5, 3.6, 0.4), 0.0),
+        ],
+        ..viewer_hit("1CSE", 0.842, 0.0)
+    }
+    // Straight down the Z axis the first two residues are one point on the screen.
+    let vp = render_hit(hit, Mat3.identity(), 1.0, true, 60, 24)
+    assert labels_are_whole(vp)
+    assert vp.labels.len() == 6
+
+    // All six names are on the screen, each spelled out in full.
+    let screen: str = ""
+    for row in 0..vp.rows {
+        screen.push(row_text(vp, row))
+        screen.push_byte('\n')
+    }
+    for name in ["HIS57", "ASP102", "SER195", "HIS64", "ASP32", "SER221"] {
+        assert screen.contains(name)
+    }
+
+    // HIS57 is the nearer of the two that collide: it keeps the place both asked for, and
+    // ASP102 is the one that moved, one row up.
+    let near = [l.clone() for l in vp.labels if l.text == "HIS57"]
+    let far = [l.clone() for l in vp.labels if l.text == "ASP102"]
+    assert near.len() == 1 && far.len() == 1
+    assert far[0].col == near[0].col && far[0].row + 1 == near[0].row
+    // The same below the CAs for the two hit residues.
+    let near_hit = [l.clone() for l in vp.labels if l.text == "HIS64"]
+    let far_hit = [l.clone() for l in vp.labels if l.text == "ASP32"]
+    assert near_hit.len() == 1 && far_hit.len() == 1
+    assert far_hit[0].row != near_hit[0].row || far_hit[0].col >= near_hit[0].col + 6 || near_hit[0].col >= far_hit[0].col + 6
+    // A label of a residue in the front band is bright; no label is ever dimmed.
+    assert near[0].band == DEPTH_FRONT && far[0].band == DEPTH_MID
+    for l in vp.labels { assert l.band != DEPTH_BACK }
+
+    // Without the grid the two would have been written over each other: the row both asked
+    // for holds one whole name, not the tail of one after the head of the other.
+    let shared = row_text(vp, near[0].row)
+    assert shared.contains("HIS57") && !shared.contains("ASP102")
+
+    // Labels off: no label, and no letters in the picture.
+    let bare = render_hit(hit, Mat3.identity(), 1.0, false, 60, 24)
+    assert bare.labels.len() == 0
+    for c in bare.cells { assert c.glyph == ' ' || is_braille(c.glyph) }
+}
+
+test "labels: from any camera and in any pane no label overwrites another" (seed: u64, mut t: std.Tape) {
+    // Residues are dropped on a coarse grid so that many of them share a place on the screen.
+    let names: [str; 4] = ["HIS", "ASP", "SER", "GLY"]
+    let n = 2 + t.pick(5)
+    let matches: Vec<MatchedResidue> = []
+    for i in 0..n {
+        let name = names[t.pick(4)]
+        let number = 1 + t.pick(300)
+        let ca = Vec3.new(t.pick(3).to_f64() * 3.0, t.pick(3).to_f64() * 3.0, t.pick(3).to_f64() * 3.0)
+        let cb = ca.add(gen_direction(mut t).scale(1.53))
+        matches.push(viewer_match(i, "A:$name$number", "B:$name${number + 7}", name, ca, cb, gen_unit(mut t) * 0.8))
+    }
+    let hit = MotifHit { matches, ..viewer_hit("rand", 0.5, 0.0) }
+    let cols = 1 + t.pick(70)
+    let rows = 1 + t.pick(30)
+    let zoom = ZOOM_MIN + gen_unit(mut t).abs() * (ZOOM_MAX - ZOOM_MIN)
+    let vp = render_hit(hit, gen_rotation(mut t), zoom, true, cols, rows)
+    assert vp.cells.len() == cols * rows
+    assert labels_are_whole(vp)
+    assert vp.labels.len() <= 2 * n
+    // Every cell is a blank, Braille, or a character of exactly one label.
+    let lettered: u64 = 0
+    for c in vp.cells {
+        if c.glyph != ' ' && !is_braille(c.glyph) { lettered += 1 }
+    }
+    let spelled: u64 = 0
+    for l in vp.labels { spelled += l.text.len() }
+    assert lettered == spelled
+    // The nearest residue always gets a label in a pane with room for one.
+    if cols >= 8 && rows >= 3 && zoom <= 1.0 { assert vp.labels.len() >= 1 }
+}
+
+test "keys: rotation, zoom, hit cycling, labels and quit" {
+    let s = viewer_state()
+    assert s.selected == 0 && s.labels && s.zoom == 1.0
+
+    // n and p walk the hit list and stop at its ends.
+    assert viewer_key(mut s, key_press('p')) == .Redraw
+    assert s.selected == 0
+    assert viewer_key(mut s, key_press('n')) == .Redraw
+    assert viewer_key(mut s, key_press('n')) == .Redraw
+    assert viewer_key(mut s, key_press('n')) == .Redraw
+    assert s.selected == 2
+    assert viewer_key(mut s, key_press('p')) == .Redraw
+    assert s.selected == 1
+
+    assert viewer_key(mut s, key_press('t')) == .Redraw
+    assert !s.labels
+
+    assert viewer_key(mut s, key_press('+')) == .Redraw
+    assert s.zoom == ZOOM_STEP
+    assert viewer_key(mut s, key_press('-')) == .Redraw
+    assert viewer_key(mut s, key_press('-')) == .Redraw
+    assert s.zoom < 1.0
+    for _ in 0..40 { let _ = viewer_key(mut s, key_press('-')) }
+    assert s.zoom == ZOOM_MIN
+    for _ in 0..40 { let _ = viewer_key(mut s, key_press('+')) }
+    assert s.zoom == ZOOM_MAX
+
+    // h then l is a turn and its inverse; so are k and j. Arrows do the same as the letters.
+    let before = s.view
+    assert viewer_key(mut s, key_press('h')) == .Redraw
+    assert mat_distance(s.view, before) > 0.1
+    let turned = s.view
+    assert viewer_key(mut s, key_press('l')) == .Redraw
+    assert mat_distance(s.view, before) < 1.0e-12
+    assert viewer_key(mut s, key_press(terminal.KEY_LEFT)) == .Redraw
+    assert mat_distance(s.view, turned) < 1.0e-12
+    assert viewer_key(mut s, key_press(terminal.KEY_RIGHT)) == .Redraw
+    assert viewer_key(mut s, key_press('k')) == .Redraw
+    assert mat_distance(s.view, before) > 0.1
+    assert viewer_key(mut s, key_press('j')) == .Redraw
+    assert mat_distance(s.view, before) < 1.0e-12
+    assert viewer_key(mut s, key_press(terminal.KEY_UP)) == .Redraw
+    assert viewer_key(mut s, key_press(terminal.KEY_DOWN)) == .Redraw
+    assert mat_distance(s.view, before) < 1.0e-12
+    // 24 turns of 15° come back to the start, and the view stays a proper rotation.
+    for _ in 0..24 { let _ = viewer_key(mut s, key_press('l')) }
+    assert mat_distance(s.view, before) < 1.0e-9
+    assert (s.view.det() - 1.0).abs() < 1.0e-9
+
+    assert viewer_key(mut s, key_press('r')) == .Redraw
+    assert s.zoom == 1.0 && mat_distance(s.view, initial_view()) < 1.0e-12
+
+    // Unbound keys, key releases and Ctrl-chords change nothing; q and Escape quit.
+    assert viewer_key(mut s, key_press('x')) == .None
+    assert viewer_key(mut s, terminal.Event.Key { code: 'n', mods: 0, kind: terminal.KEY_RELEASE }) == .None
+    assert viewer_key(mut s, terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) == .None
+    assert viewer_key(mut s, terminal.Event.Focus { gained: true }) == .None
+    assert s.selected == 1
+    assert viewer_key(mut s, key_press('q')) == .Quit
+    assert viewer_key(mut s, key_press(terminal.KEY_ESCAPE)) == .Quit
+}
+
+test "screen: the table lists the hits and the pane shows the open one in Braille" {
+    let s = viewer_state()
+    let app = tui.TestApp.new<ViewerMsg>(110, 30)
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("query 1SGT")
+    assert app.contains("3 hits")
+    assert app.contains("1CSE")
+    assert app.contains("2SUB")
+    assert app.contains("0.842")
+    assert app.contains("100%")
+    assert app.contains("H57>H64 D102>D32 S195>S221")
+    assert app.contains("A:HIS57")
+    assert app.contains("E:SER221")
+    assert app.contains("q quit")
+    let screen = app.text()
+    let dots: u64 = 0
+    let at: u64 = 0
+    // A Braille scalar is the three UTF-8 bytes E2 A0..A3 xx.
+    while at + 2 < screen.len() {
+        if screen.byte(at) == 0xE2 && screen.byte(at + 1) >= 0xA0 && screen.byte(at + 1) <= 0xA3 { dots += 1 }
+        at += 1
+    }
+    assert dots > 20
+    assert app.contains("HIS57") && app.contains("SER221")
+
+    // The next hit: its header replaces the first one's.
+    assert app.contains("1CSE  rmsd 0.842")
+    let _ = viewer_key(mut s, key_press('n'))
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("2SUB  rmsd 1.204")
+    assert !app.contains("1CSE  rmsd 0.842")
+
+    // Labels off: residue names stay in the table but leave the picture's column.
+    let _ = viewer_key(mut s, key_press('t'))
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert !app.contains("HIS57 ") || app.contains("A:HIS57")
+}
+
+// What reaches the terminal: the three depth bands as three intensities of each colour. The
+// runtime writes SGR 1 for bold, SGR 2 for dim and 38;2;R;G;B for a colour.
+test "screen: near ink is bold and bright, far ink dim and muted, in both colours" {
+    let s = viewer_state()
+    let app = tui.TestApp.new<ViewerMsg>(110, 30)
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("depth") && app.contains("near") && app.contains("mid") && app.contains("far")
+    let ansi = app.ansi_str()
+    // Query cyan: bright and bold in front, plain in the middle, muted and dim at the back.
+    assert ansi.contains("1;38;2;125;240;255")
+    assert ansi.contains("38;2;0;190;225")
+    assert ansi.contains("2;38;2;0;135;165")
+    // Hit amber, the same three steps.
+    assert ansi.contains("38;2;255;212;84")
+    assert ansi.contains("38;2;235;160;0")
+    assert ansi.contains("38;2;170;115;0")
+
+    // The picture on the screen is the picture `render_hit` made: every label it placed is
+    // there in one piece, on the row it was given.
+    let width: u64 = 110
+    let left = table_width(width, hit_row_text(s, 0).len())
+    let picture = render_hit(s.hits[0], s.view, s.zoom, true, width - left - 4, 30 - 4 - 2)
+    assert labels_are_whole(picture)
+    assert picture.labels.len() == 6
+    for label in picture.labels {
+        // Two rows of frame and title above the pane, two lines of heading inside it.
+        assert app.row(label.row + 4).contains(label.text)
+    }
+}
+
+test "screen: clicking a hit row opens that hit" {
+    let s = viewer_state()
+    let app = tui.TestApp.new<ViewerMsg>(110, 30)
+    app.draw { mut v => draw_viewer(s, mut v) }
+    // Row 0 is the title, row 1 the border, row 2 the table heading, rows 3.. the hits.
+    let .Some(i) = app.click(6, 5) else {
+        assert false
+        return
+    }
+    let msg = app.rt.view.msgs[i.to_u64()]
+    assert viewer_update(mut s, msg) == .Redraw
+    assert s.selected == 2
+}
+
+test "screen: an empty result and a tiny terminal still draw" {
+    let none = ViewerState.new("1SGT", [])
+    let app = tui.TestApp.new<ViewerMsg>(80, 24)
+    app.draw { mut v => draw_viewer(none, mut v) }
+    assert app.contains("no hits")
+    assert viewer_key(mut none, key_press('n')) == .Redraw
+    assert none.selected == 0
+
+    let s = viewer_state()
+    let small = tui.TestApp.new<ViewerMsg>(20, 5)
+    small.draw { mut v => draw_viewer(s, mut v) }
+    small.resize(200, 60)
+    small.draw { mut v => draw_viewer(s, mut v) }
+    assert small.contains("1CSE")
+}

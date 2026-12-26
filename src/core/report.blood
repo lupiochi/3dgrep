@@ -1,0 +1,174 @@
+/// Search results as text for people and JSON for programs. Pure: no `needs`.
+namespace grep3d
+
+/// `x` with `decimals` digits after the point.
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+/// `s` followed by spaces up to `width` bytes.
+pub fn pad_end(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push_byte(' ') }
+    out
+}
+
+/// `s` preceded by spaces up to `width` bytes.
+pub fn pad_start(s: str, width: u64) -> str {
+    let out: str = ""
+    let n = s.len()
+    while out.len() + n < width { out.push_byte(' ') }
+    out.push(s)
+    out
+}
+
+/// A hit's residue mapping in query order: `A:HIS57>E:HIS64 A:ASP102>E:ASP32`.
+pub fn hit_mapping(hit: MotifHit) -> str {
+    let out: str = ""
+    for m in hit.matches {
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push(m.query_label)
+        out.push_byte('>')
+        out.push(m.hit_label)
+    }
+    out
+}
+
+/// The labels of a motif's residues, separated by spaces.
+pub fn motif_labels(query: MotifQuery) -> str {
+    let out: str = ""
+    for r in query.residues {
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push(r.label())
+    }
+    out
+}
+
+/// A duration in nanoseconds as milliseconds with two decimals.
+pub fn millis_text(ns: u64) -> str { fixed(ns.to_f64() / 1.0e6, 2) }
+
+/// The hit table `3dgrep query` prints.
+pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> str {
+    let out: str = "query ${query.id}: ${query.residues.len()} residues: ${motif_labels(query)}\n"
+    if report.hits.len() == 0 {
+        out.push("no hits\n")
+    } else {
+        let id_width: u64 = 9
+        for h in report.hits {
+            if h.structure_id.len() > id_width { id_width = h.structure_id.len() }
+        }
+        out.push(pad_start("#", 4))
+        out.push("  ")
+        out.push(pad_end("structure", id_width))
+        out.push("    rmsd  maxdev  ident  votes       z  mapping\n")
+        for i in 0..report.hits.len() {
+            let h = report.hits[i]
+            out.push(pad_start("${i + 1}", 4))
+            out.push("  ")
+            out.push(pad_end(h.structure_id, id_width))
+            out.push(pad_start(fixed(h.rmsd, 3), 8))
+            out.push(pad_start(fixed(h.max_dist_dev, 3), 8))
+            out.push(pad_start(fixed(h.seq_identity, 2), 7))
+            out.push(pad_start("${h.votes}", 7))
+            out.push(pad_start(fixed(h.zscore, 2), 8))
+            out.push("  ")
+            out.push(hit_mapping(h))
+            out.push_byte('\n')
+        }
+    }
+    out.push("${report.hits.len()} of ${report.total_hits} hits shown, ${millis_text(elapsed_ns)} ms")
+    out.push(" (${report.probes} probes, ${report.seeds} seeds, ${report.voted_structures} structures voted, ${report.candidates} alignments scored)\n")
+    if report.truncated {
+        out.push("warning: the seed limit was reached, so some hits may be missing\n")
+    }
+    out
+}
+
+/// One matched residue pair of a hit, as JSON.
+@derive(std.Json)
+pub struct PairJson {
+    pub query: str,
+    pub hit: str,
+    /// Distance between the superposed query CA and the hit CA, in Å.
+    pub ca_dev: f64,
+    pub cb_dev: f64,
+}
+
+/// One hit, as JSON. `rotation` is row-major 3×3 and, with `translation`, maps query coordinates
+/// onto the hit: `x' = R·x + t`.
+@derive(std.Json)
+pub struct HitJson {
+    pub structure: str,
+    pub rmsd: f64,
+    pub max_dist_dev: f64,
+    pub seq_identity: f64,
+    pub votes: u64,
+    pub zscore: f64,
+    pub rotation: Vec<f64>,
+    pub translation: Vec<f64>,
+    pub pairs: Vec<PairJson>,
+}
+
+/// A whole search, as JSON.
+@derive(std.Json)
+pub struct ReportJson {
+    pub query: str,
+    pub residues: Vec<str>,
+    pub hits: Vec<HitJson>,
+    pub total_hits: u64,
+    pub probes: u64,
+    pub seeds: u64,
+    pub voted_structures: u64,
+    pub candidates: u64,
+    pub truncated: bool,
+    pub elapsed_ms: f64,
+}
+
+/// The rotation of `t` as nine numbers, row by row.
+pub fn rotation_rows(t: Rigid) -> Vec<f64> {
+    let m = t.rot
+    [m.xx, m.xy, m.xz, m.yx, m.yy, m.yz, m.zx, m.zy, m.zz]
+}
+
+pub fn hit_json(hit: MotifHit) -> HitJson {
+    let pairs: Vec<PairJson> = []
+    for m in hit.matches {
+        pairs.push(PairJson {
+            query: m.query_label.clone(),
+            hit: m.hit_label.clone(),
+            ca_dev: m.query_ca.dist(m.hit_ca),
+            cb_dev: m.query_cb.dist(m.hit_cb),
+        })
+    }
+    HitJson {
+        structure: hit.structure_id.clone(),
+        rmsd: hit.rmsd,
+        max_dist_dev: hit.max_dist_dev,
+        seq_identity: hit.seq_identity,
+        votes: hit.votes,
+        zscore: hit.zscore,
+        rotation: rotation_rows(hit.transform),
+        translation: [hit.transform.shift.x, hit.transform.shift.y, hit.transform.shift.z],
+        pairs,
+    }
+}
+
+pub fn report_json(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> ReportJson {
+    ReportJson {
+        query: query.id.clone(),
+        residues: [r.label() for r in query.residues],
+        hits: [hit_json(h) for h in report.hits],
+        total_hits: report.total_hits,
+        probes: report.probes,
+        seeds: report.seeds,
+        voted_structures: report.voted_structures,
+        candidates: report.candidates,
+        truncated: report.truncated,
+        elapsed_ms: elapsed_ns.to_f64() / 1.0e6,
+    }
+}
+
+/// The search as one line of JSON.
+pub fn render_json(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> str {
+    let out = std.json.encode(report_json(query, report, elapsed_ns))
+    out.push_byte('\n')
+    out
+}

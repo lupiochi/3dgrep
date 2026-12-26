@@ -1,0 +1,195 @@
+namespace grep3d
+
+priv fn left_padded(s: str, width: u64) -> str {
+    let out: str = ""
+    for _ in s.len()..width { out.push(" ") }
+    out.push(s)
+    out
+}
+
+priv fn push_pdb_atom(mut out: str, serial: u64, name: str, r: ResidueFrame, at: Vec3) {
+    out.push("ATOM  ")
+    out.push(left_padded("$serial", 5))
+    out.push(" ")
+    out.push(name)
+    out.push(" ")
+    out.push(r.res_name)
+    out.push(" ")
+    out.push(r.chain)
+    out.push(left_padded("${r.res_seq}", 4))
+    out.push("    ")
+    out.push(left_padded(std.text.fmt_f64_fixed(at.x, 3), 8))
+    out.push(left_padded(std.text.fmt_f64_fixed(at.y, 3), 8))
+    out.push(left_padded(std.text.fmt_f64_fixed(at.z, 3), 8))
+    out.push("  1.00  0.00\n")
+}
+
+/// `pocket` as a structure file would give it back: a glycine has no CB atom, so its CB is the
+/// virtual one placed from its backbone.
+priv fn as_read_from_file(pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for r in pocket {
+        let glycine = r.res_name == "GLY"
+        out.push(ResidueFrame {
+            chain: r.chain.clone(),
+            res_seq: r.res_seq,
+            ins_code: r.ins_code,
+            res_name: r.res_name.clone(),
+            aa: r.aa,
+            n: r.n,
+            ca: r.ca,
+            c: r.c,
+            o: r.o,
+            cb: if glycine { virtual_cb(r.n, r.ca, r.c) } else { r.cb },
+            virtual_cb: glycine,
+        })
+    }
+    out
+}
+
+/// `residues` as a legacy PDB file: N, CA, C, O and CB of each, coordinates to 0.001 Å.
+priv fn pdb_text(residues: [ResidueFrame]) -> str {
+    let out: str = "HEADER    GENERATED\n"
+    let serial: u64 = 1
+    for r in residues {
+        push_pdb_atom(mut out, serial, " N  ", r, r.n)
+        push_pdb_atom(mut out, serial + 1, " CA ", r, r.ca)
+        push_pdb_atom(mut out, serial + 2, " C  ", r, r.c)
+        push_pdb_atom(mut out, serial + 3, " O  ", r, r.o)
+        // A virtual CB is derived from the backbone when the file is read; it is never written.
+        if !r.virtual_cb { push_pdb_atom(mut out, serial + 4, " CB ", r, r.cb) }
+        serial += 5
+    }
+    out.push("END\n")
+    out
+}
+
+test "store: structure files are recognised by extension and named by their stem" {
+    assert is_structure_file("1sgt.cif") && is_structure_file("x.pdb") && is_structure_file("pdb1cse.ent")
+    assert is_structure_file("AF-P00761.mmcif") && is_structure_file("1SGT.PDB")
+    assert !is_structure_file("notes.txt") && !is_structure_file("cif") && !is_structure_file("index.3dg")
+    assert structure_id_of("/data/pdb/1sgt.cif") == "1sgt"
+    assert structure_id_of("1cse.pdb") == "1cse"
+    assert structure_id_of("dir.v2/AF-P00761-F1.model.cif") == "AF-P00761-F1.model"
+    assert structure_id_of(".hidden") == ".hidden"
+}
+
+test "pdb text written by the test helper reads back to the same residues" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 6)
+    let pocket = as_read_from_file(gen_pocket(mut t, n, 3))
+    let back = parse_structure("generated", bytes_of(pdb_text(pocket)))?
+    assert back.residues.len() == n
+    for i in 0..n {
+        assert back.residues[i].label() == pocket[i].label()
+        assert back.residues[i].ca.dist(pocket[i].ca) < 0.001
+        // A virtual CB is rebuilt from three rounded atoms, so it inherits several roundings.
+        assert back.residues[i].cb.dist(pocket[i].cb) < (if pocket[i].res_name == "GLY" { 0.01 } else { 0.001 })
+        assert back.residues[i].virtual_cb == (pocket[i].res_name == "GLY")
+    }
+}
+
+test "test_mock_fs: a directory is indexed and searched through an in-memory file system and a test clock" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(4, 7)
+    let first = t.pick(20)
+    let pocket = as_read_from_file(with_distinct_types(gen_pocket(mut t, n, 3), first))
+    if !has_triple_within(pocket, 3.3, 13.7) { return }
+    // A host structure: the pocket somewhere else, in a PDB file.
+    let host = moved_pocket(pocket, Rigid { rot: gen_rotation(mut t), shift: Vec3.new(40.0, -25.0, 60.0) })
+
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/data/structures")?
+        std.sys.Fs.make_dir_all("/data/out")?
+        std.sys.Fs.write("/data/structures/host.pdb", bytes_of(pdb_text(host)))?
+        std.sys.Fs.write("/data/structures/small.cif", bytes_of(sample_cif()))?
+        // Left out, each for its own reason: two residues, a broken loop, not a structure file,
+        // and a folder that only looks like one.
+        std.sys.Fs.write("/data/structures/tiny.pdb", bytes_of(sample_pdb()))?
+        std.sys.Fs.write("/data/structures/broken.cif", bytes_of("data_X\nloop_\n_atom_site.group_PDB\n_atom_site.Cartn_x\nATOM 1.0 2.0\n"))?
+        std.sys.Fs.write("/data/structures/notes.txt", bytes_of("not a structure"))?
+        std.sys.Fs.make_dir_all("/data/structures/folder.pdb")?
+
+        let files = list_structure_files("/data/structures")?
+        assert files.len() == 4
+        assert files[0] == "/data/structures/broken.cif" && files[3] == "/data/structures/tiny.pdb"
+
+        let stats = index_directory("/data/structures", "/data/out/pockets.3dg", BuildOptions {})?
+        assert stats.structures == 2
+        assert stats.residues == n + 3
+        assert stats.triplets >= 2
+        assert stats.skipped.len() == 2
+        assert stats.skipped[0].starts_with("/data/structures/broken.cif: line ")
+        assert stats.skipped[1] == "/data/structures/tiny.pdb: fewer than 3 amino-acid residues"
+        // The test clock only moves when told to, so the run took exactly no time.
+        assert stats.elapsed_ns == 0
+        let before = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.nanos(7))
+        assert std.sys.Clock.now() - before == 7
+
+        // What was written is what was reported, and a second run writes the same bytes.
+        let written = std.sys.Fs.read("/data/out/pockets.3dg")?
+        assert written.len() == stats.bytes
+        let rerun = index_directory("/data/structures", "/data/out/again.3dg", BuildOptions {})?
+        let rewritten = std.sys.Fs.read("/data/out/again.3dg")?
+        assert rerun.bytes == stats.bytes
+        assert std.bytes.eq(written, rewritten)
+
+        // Map the index back in and search it.
+        let file = open_index("/data/out/pockets.3dg")?
+        defer { IndexFile.close(move file) }
+        let index = IndexView.open(file.bytes())?
+        assert index.n_structures == 2
+        assert index.n_residues == n + 3
+        let id0 = index.structure_id(0)?
+        let id1 = index.structure_id(1)?
+        assert id0 == "host" && id1 == "small"
+
+        let report = search(index, MotifQuery { id: "pocket", residues: pocket.clone() }, SearchOptions.new())?
+        assert report.hits.len() >= 1
+        assert report.hits[0].structure_id == "host"
+        // The file holds coordinates rounded to 0.001 Å.
+        assert report.hits[0].rmsd < 0.005
+        assert maps_onto_itself(report.hits[0])
+
+        // A query read from disk finds its own file.
+        let small = read_structure("/data/structures/small.cif")?
+        assert small.id == "small" && small.residues.len() == 3
+        let own = search(index, MotifQuery { id: small.id.clone(), residues: small.residues.clone() }, SearchOptions.new())?
+        assert own.hits.len() == 1
+        assert own.hits[0].structure_id == "small"
+        assert own.hits[0].rmsd < 1.0e-9
+        assert own.hits[0].matches[2].hit_label == "A:SER2A"
+
+        // Failures are typed: a missing folder, a missing index, a file that is not an index.
+        let no_dir = try list_structure_files("/data/absent")
+        assert no_dir is .Err(_)
+        let no_file = try read_structure("/data/structures/absent.cif")
+        assert no_file is .Err(_)
+        let bad_file = try read_structure("/data/structures/broken.cif")
+        assert bad_file is .Err(_)
+        let no_run: Option<IndexStats> = try index_directory("/data/absent", "/data/out/x.3dg", BuildOptions {})
+        assert no_run is .None
+        let bad_window: Option<IndexStats> = try index_directory("/data/structures", "/data/out/x.3dg", BuildOptions { max_dist: 40.0 })
+        assert bad_window is .None
+        let absent = std.sys.Fs.exists("/data/out/x.3dg")?
+        assert !absent
+        let text = open_index("/data/structures/notes.txt")?
+        defer { IndexFile.close(move text) }
+        let not_index = try IndexView.open(text.bytes())
+        assert not_index is .Err(_)
+    }
+}
+
+test "test_mock_fs: an empty folder gives an empty index" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/empty")?
+        let stats = index_directory("/empty", "/empty.3dg", BuildOptions {})?
+        assert stats.structures == 0 && stats.residues == 0 && stats.triplets == 0
+        assert stats.skipped.len() == 0
+        let file = open_index("/empty.3dg")?
+        defer { IndexFile.close(move file) }
+        let index = IndexView.open(file.bytes())?
+        assert index.n_structures == 0
+        assert index.n_postings == 0
+    }
+}

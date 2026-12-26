@@ -1,0 +1,317 @@
+namespace grep3d
+
+// ---- generators shared by the geometry tests ------------------------------------------------
+
+/// The motion that moves nothing.
+priv fn no_motion() -> Rigid { Rigid { rot: Mat3.identity(), shift: Vec3.zero() } }
+
+/// The three-letter name of amino-acid index `aa` (`UNK` when out of range): the inverse of
+/// `aa_index`, which only the generators need.
+priv fn aa_name(aa: u8) -> str {
+    let names: Vec<str> = [
+        "ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU",
+        "MET", "ASN", "PRO", "GLN", "ARG", "SER", "THR", "VAL", "TRP", "TYR",
+    ]
+    if aa < 20 { names[aa.to_u64()].clone() } else { "UNK" }
+}
+
+/// A value in [-1, 1] with 1e-6 resolution.
+priv fn gen_unit(mut t: std.Tape) -> f64 {
+    t.pick(2_000_001).to_f64() / 1_000_000.0 - 1.0
+}
+
+/// A direction of length 1. A draw that lands too close to the origin becomes the x axis, so the
+/// generator is total and never needs a trial thrown away.
+priv fn gen_direction(mut t: std.Tape) -> Vec3 {
+    let v = Vec3.new(gen_unit(mut t), gen_unit(mut t), gen_unit(mut t))
+    let n = v.norm()
+    if !(n > 0.05) { return Vec3.new(1.0, 0.0, 0.0) }
+    v.scale(1.0 / n)
+}
+
+/// A uniformly awkward rotation: a random quaternion, normalized by `Mat3.from_quat`.
+priv fn gen_rotation(mut t: std.Tape) -> Mat3 {
+    let w = gen_unit(mut t)
+    let x = gen_unit(mut t)
+    let y = gen_unit(mut t)
+    let z = gen_unit(mut t)
+    if !(w * w + x * x + y * y + z * z > 0.01) { return Mat3.identity() }
+    Mat3.from_quat(w, x, y, z)
+}
+
+/// A rigid motion with a random rotation and a shift of up to ±500 Å on every axis.
+priv fn gen_rigid(mut t: std.Tape) -> Rigid {
+    let rot = gen_rotation(mut t)
+    let shift = Vec3.new(gen_unit(mut t) * 500.0, gen_unit(mut t) * 500.0, gen_unit(mut t) * 500.0)
+    Rigid { rot, shift }
+}
+
+/// A pocket of `n` residues (n <= 64). CA atoms sit in distinct cells of a 4 Å grid with ±0.5 Å
+/// of jitter, so every CA-CA distance is at least 3 Å and at most about 14 Å for nearby cells;
+/// N, C and CB hang off CA at bond length in random directions, O off C.
+priv fn gen_pocket(mut t: std.Tape, n: u64, cells_per_axis: u64) -> Vec<ResidueFrame> {
+    let cells = cells_per_axis * cells_per_axis * cells_per_axis
+    let used: Vec<bool> = [false for _ in 0..cells]
+    let out: Vec<ResidueFrame> = []
+    for i in 0..n {
+        let cell = t.pick(cells)
+        while used[cell] { cell = (cell + 1) % cells }
+        used[cell] = true
+        let gx = (cell % cells_per_axis).to_f64()
+        let gy = ((cell / cells_per_axis) % cells_per_axis).to_f64()
+        let gz = (cell / (cells_per_axis * cells_per_axis)).to_f64()
+        let ca = Vec3.new(
+            gx * 4.0 + gen_unit(mut t) * 0.5,
+            gy * 4.0 + gen_unit(mut t) * 0.5,
+            gz * 4.0 + gen_unit(mut t) * 0.5,
+        )
+        let c = ca.add(gen_direction(mut t).scale(1.52))
+        let aa = t.pick(20).to_u8()
+        out.push(ResidueFrame {
+            chain: "A",
+            res_seq: i.to_i64() + 1,
+            ins_code: ' ',
+            res_name: aa_name(aa),
+            aa,
+            n: ca.add(gen_direction(mut t).scale(1.46)),
+            ca,
+            c,
+            o: c.add(gen_direction(mut t).scale(1.23)),
+            cb: ca.add(gen_direction(mut t).scale(1.53)),
+            virtual_cb: false,
+        })
+    }
+    out
+}
+
+/// `r` with every atom moved by `m`.
+priv fn moved_frame(r: ResidueFrame, m: Rigid) -> ResidueFrame {
+    ResidueFrame {
+        chain: r.chain.clone(),
+        res_seq: r.res_seq,
+        ins_code: r.ins_code,
+        res_name: r.res_name.clone(),
+        aa: r.aa,
+        n: m.apply(r.n),
+        ca: m.apply(r.ca),
+        c: m.apply(r.c),
+        o: m.apply(r.o),
+        cb: m.apply(r.cb),
+        virtual_cb: r.virtual_cb,
+    }
+}
+
+priv fn moved_pocket(pocket: Vec<ResidueFrame>, m: Rigid) -> Vec<ResidueFrame> {
+    [moved_frame(r, m) for r in pocket]
+}
+
+priv fn mirror_x(p: Vec3) -> Vec3 { Vec3.new(-p.x, p.y, p.z) }
+
+/// The mirror image of `pocket` through the plane x = 0.
+priv fn mirrored_pocket(pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for r in pocket {
+        out.push(ResidueFrame {
+            chain: r.chain.clone(),
+            res_seq: r.res_seq,
+            ins_code: r.ins_code,
+            res_name: r.res_name.clone(),
+            aa: r.aa,
+            n: mirror_x(r.n),
+            ca: mirror_x(r.ca),
+            c: mirror_x(r.c),
+            o: mirror_x(r.o),
+            cb: mirror_x(r.cb),
+            virtual_cb: r.virtual_cb,
+        })
+    }
+    out
+}
+
+/// The smallest eigenvalue of the scatter matrix of `points` about their centroid, by the
+/// closed-form trigonometric solution for symmetric 3x3 matrices. Independent of the Jacobi
+/// code under test.
+priv fn smallest_scatter_eigenvalue(points: [Vec3]) -> f64 {
+    let c = centroid(points)
+    let xx = 0.0
+    let yy = 0.0
+    let zz = 0.0
+    let xy = 0.0
+    let xz = 0.0
+    let yz = 0.0
+    for p in points {
+        let d = p.sub(c)
+        xx += d.x * d.x
+        yy += d.y * d.y
+        zz += d.z * d.z
+        xy += d.x * d.y
+        xz += d.x * d.z
+        yz += d.y * d.z
+    }
+    let p1 = xy * xy + xz * xz + yz * yz
+    let q = (xx + yy + zz) / 3.0
+    let p2 = (xx - q) * (xx - q) + (yy - q) * (yy - q) + (zz - q) * (zz - q) + 2.0 * p1
+    let p = (p2 / 6.0).sqrt()
+    if !(p > 0.0) { return q }
+    let b = Mat3 {
+        xx: (xx - q) / p, xy: xy / p, xz: xz / p,
+        yx: xy / p, yy: (yy - q) / p, yz: yz / p,
+        zx: xz / p, zy: yz / p, zz: (zz - q) / p,
+    }
+    let r = b.det() / 2.0
+    if r > 1.0 { r = 1.0 }
+    if r < -1.0 { r = -1.0 }
+    let phi = std.f64.acos(r) / 3.0
+    q + 2.0 * p * std.f64.cos(phi + 2.0 * 3.141592653589793 / 3.0)
+}
+
+priv fn mat_distance(a: Mat3, b: Mat3) -> f64 {
+    let d = [a.xx - b.xx, a.xy - b.xy, a.xz - b.xz, a.yx - b.yx, a.yy - b.yy, a.yz - b.yz, a.zx - b.zx, a.zy - b.zy, a.zz - b.zz]
+    let worst = 0.0
+    for e in d {
+        if e.abs() > worst { worst = e.abs() }
+    }
+    worst
+}
+
+/// A residue frame with a name and nothing else, for tests that only look at identity.
+priv fn bare_frame(name: str) -> ResidueFrame {
+    ResidueFrame {
+        chain: "A", res_seq: 1, ins_code: ' ', res_name: name.clone(), aa: aa_index(name),
+        n: Vec3.zero(), ca: Vec3.zero(), c: Vec3.zero(), o: Vec3.zero(), cb: Vec3.zero(), virtual_cb: false,
+    }
+}
+
+// ---- tests ----------------------------------------------------------------------------------
+
+test "kabsch: a known rotation and shift are recovered exactly" {
+    let a: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(3.8, 0.0, 0.0), Vec3.new(1.0, 5.0, 0.0), Vec3.new(2.0, 1.0, 4.0)]
+    // A quarter turn about z, then a shift.
+    let m = Rigid { rot: Mat3.from_quat(0.7071067811865476, 0.0, 0.0, 0.7071067811865476), shift: Vec3.new(10.0, -20.0, 30.0) }
+    let b: Vec<Vec3> = [m.apply(p) for p in a]
+    let fit = superpose(a, b)?
+    assert fit.rmsd < 1.0e-10
+    assert fit.max_dist_dev < 1.0e-10
+    assert mat_distance(fit.transform.rot, m.rot) < 1.0e-10
+    assert fit.transform.shift.dist(m.shift) < 1.0e-9
+    assert (fit.transform.rot.det() - 1.0).abs() < 1.0e-12
+}
+
+test "kabsch: rmsd and max deviation of an imperfect fit" {
+    // Two points 2 Å apart against two points 4 Å apart: the best fit centers them, leaving
+    // 1 Å at each end.
+    let a: Vec<Vec3> = [Vec3.new(-1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0)]
+    let b: Vec<Vec3> = [Vec3.new(5.0, 5.0, 3.0), Vec3.new(5.0, 5.0, 7.0)]
+    let fit = superpose(a, b)?
+    assert (fit.rmsd - 1.0).abs() < 1.0e-9
+    assert (fit.max_dist_dev - 1.0).abs() < 1.0e-9
+}
+
+test "kabsch: mismatched, empty and non-finite input is a typed error" {
+    let a: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0)]
+    let short: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0)]
+    let none: Vec<Vec3> = []
+    let bad: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0 / 0.0, 0.0, 0.0)]
+    let r1 = try superpose(a, short)
+    assert r1 is .Err(_)
+    let r2 = try superpose(none, none)
+    assert r2 is .Err(_)
+    let r3 = try superpose(a, bad)
+    assert r3 is .Err(_)
+    // A single point is fine: a pure shift.
+    let one = superpose(short, [Vec3.new(4.0, 5.0, 6.0)])?
+    assert one.rmsd < 1.0e-12
+    assert one.transform.shift.dist(Vec3.new(4.0, 5.0, 6.0)) < 1.0e-12
+}
+
+test "kabsch: sequence identity counts matching positions" {
+    let q: Vec<ResidueFrame> = [bare_frame("HIS"), bare_frame("ASP"), bare_frame("SER"), bare_frame("HOH")]
+    let h: Vec<ResidueFrame> = [bare_frame("HIS"), bare_frame("GLU"), bare_frame("SER"), bare_frame("ZZZ")]
+    assert (sequence_identity(q, h) - 0.5).abs() < 1.0e-12
+    assert (sequence_identity(q, q) - 1.0).abs() < 1.0e-12
+    let none: Vec<ResidueFrame> = []
+    assert sequence_identity(none, none) == 0.0
+}
+
+test "test_se3_invariance: a rotated and shifted pocket superposes to zero and maps onto itself" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 8)
+    let pocket = gen_pocket(mut t, n, 4)
+    let motion = gen_rigid(mut t)
+    let moved = moved_pocket(pocket, motion)
+
+    // CA+CB: RMSD below 1e-4 Å, a proper rotation, and the motion itself recovered.
+    let fit = superpose_residues(pocket, moved, .CaCb)?
+    assert fit.rmsd < 1.0e-4
+    assert fit.max_dist_dev < 1.0e-4
+    assert (fit.transform.rot.det() - 1.0).abs() < 1.0e-9
+    for i in 0..n {
+        // Atoms that took no part in the fit land on their images too.
+        assert fit.transform.apply(pocket[i].n).dist(moved[i].n) < 1.0e-4
+        assert fit.transform.apply(pocket[i].c).dist(moved[i].c) < 1.0e-4
+        assert fit.transform.apply(pocket[i].o).dist(moved[i].o) < 1.0e-4
+    }
+
+    // CA only: still an exact fit.
+    let ca_fit = superpose_residues(pocket, moved, .CaOnly)?
+    assert ca_fit.rmsd < 1.0e-4
+    assert (ca_fit.transform.rot.det() - 1.0).abs() < 1.0e-9
+
+    // The identity mapping is recovered: after superposition every residue's nearest partner in
+    // the moved pocket is its own image, and nothing else comes within reach.
+    for i in 0..n {
+        let at = fit.transform.apply(pocket[i].ca)
+        let nearest: u64 = 0
+        for j in 1..n {
+            if at.dist(moved[j].ca) < at.dist(moved[nearest].ca) { nearest = j }
+        }
+        assert nearest == i
+        for j in 0..n {
+            if j != i { assert at.dist(moved[j].ca) > 2.0 }
+        }
+    }
+    assert sequence_identity(pocket, moved) == 1.0
+
+    // Invariance of the score itself: fitting against a third copy, moved differently, gives
+    // the same RMSD as fitting against the original.
+    let noisy = moved_pocket(gen_pocket(mut t, n, 4), no_motion())
+    let other = gen_rigid(mut t)
+    let base = superpose_residues(pocket, noisy, .CaCb)?
+    let again = superpose_residues(moved, moved_pocket(noisy, other), .CaCb)?
+    assert (base.rmsd - again.rmsd).abs() < 1.0e-4
+    assert (base.max_dist_dev - again.max_dist_dev).abs() < 1.0e-4
+}
+
+test "test_chirality_rejection: a mirrored pocket cannot be superposed by a proper rotation" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 8)
+    let pocket = gen_pocket(mut t, n, 4)
+    let mirror = mirrored_pocket(pocket)
+    let points = frame_points(pocket, .CaCb)
+    let count = points.len().to_f64()
+
+    // A mirror image costs exactly 2 * (RMS thickness along the thinnest axis) when reflections
+    // are not allowed: the scatter matrix's smallest eigenvalue c3 gives RMSD = 2 * sqrt(c3 / N).
+    let c3 = smallest_scatter_eigenvalue(points)
+    // Skip pockets that are flat to within 0.1 Å: a flat pocket is its own mirror image.
+    if !(c3 / count > 0.01) {
+        t.reject()
+        return
+    }
+    let expected = 2.0 * (c3 / count).sqrt()
+
+    let fit = superpose_residues(pocket, mirror, .CaCb)?
+    assert (fit.transform.rot.det() - 1.0).abs() < 1.0e-9
+    assert fit.rmsd > 0.19
+    assert (fit.rmsd - expected).abs() < 1.0e-5
+    assert fit.max_dist_dev >= fit.rmsd
+
+    // The same holds wherever the mirror image is put.
+    let motion = gen_rigid(mut t)
+    let moved_mirror = moved_pocket(mirror, motion)
+    let far = superpose_residues(pocket, moved_mirror, .CaCb)?
+    assert (far.transform.rot.det() - 1.0).abs() < 1.0e-9
+    assert (far.rmsd - expected).abs() < 1.0e-5
+
+    // Control: the pocket against its own moved copy is an exact fit.
+    let own = superpose_residues(pocket, moved_pocket(pocket, motion), .CaCb)?
+    assert own.rmsd < 1.0e-4
+}

@@ -1,0 +1,300 @@
+namespace grep3d
+
+priv fn sites_of(pocket: Vec<ResidueFrame>) -> Vec<Site> { [Site.of(r) for r in pocket] }
+
+/// Reads the handedness bit back out of a key. Searching never decodes a key, it only compares
+/// them, so the layout is read here, by the tests that pin it down.
+priv fn key_right_handed(k: TripletKey) -> bool { (k.bits >> 14) & 1 == 1 }
+
+/// True for a key built from physicochemical groups: its top bit.
+priv fn key_is_group(k: TripletKey) -> bool { (k.bits >> 63) == 1 }
+
+/// `pocket` with every CA and CB pushed up to `amount` Å in its own random direction.
+priv fn jittered_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>, amount: f64) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for r in pocket {
+        let ca_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        let cb_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        out.push(ResidueFrame {
+            chain: r.chain.clone(),
+            res_seq: r.res_seq,
+            ins_code: r.ins_code,
+            res_name: r.res_name.clone(),
+            aa: r.aa,
+            n: r.n,
+            ca: r.ca.add(ca_step),
+            c: r.c,
+            o: r.o,
+            cb: r.cb.add(cb_step),
+            virtual_cb: r.virtual_cb,
+        })
+    }
+    out
+}
+
+/// A pocket whose first three CA atoms form a triangle with every side within 0.01 Å of a CA
+/// bin boundary (6.5, 8.0 or 9.5 Å), next to `n - 3` ordinary residues.
+priv fn gen_boundary_pocket(mut t: std.Tape, n: u64) -> Vec<ResidueFrame> {
+    let pocket = gen_pocket(mut t, n, 3)
+    let a = 6.5 + t.pick(3).to_f64() * CA_BIN_WIDTH + (t.pick(21).to_f64() - 10.0) / 1000.0
+    let b = 6.5 + t.pick(3).to_f64() * CA_BIN_WIDTH + (t.pick(21).to_f64() - 10.0) / 1000.0
+    let c = 6.5 + t.pick(3).to_f64() * CA_BIN_WIDTH + (t.pick(21).to_f64() - 10.0) / 1000.0
+    // A at the origin of the plane z = 12, B along x, C where the side lengths put it.
+    let cx = (a * a + b * b - c * c) / (2.0 * a)
+    let cy = (b * b - cx * cx).sqrt()
+    let corners: Vec<Vec3> = [Vec3.new(0.0, 0.0, 12.0), Vec3.new(a, 0.0, 12.0), Vec3.new(cx, cy, 12.0)]
+    for i in 0..3 {
+        let shift = corners[i].sub(pocket[i].ca)
+        pocket[i] = moved_frame(pocket[i], Rigid { rot: Mat3.identity(), shift })
+    }
+    pocket
+}
+
+/// `pocket` with residue `i` given amino acid `(first + i) % 20`: no two residues alike.
+priv fn with_distinct_types(pocket: Vec<ResidueFrame>, first: u64) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for i in 0..pocket.len() {
+        let r = pocket[i]
+        let aa = ((first + i) % 20).to_u8()
+        out.push(ResidueFrame {
+            chain: r.chain.clone(),
+            res_seq: r.res_seq,
+            ins_code: r.ins_code,
+            res_name: aa_name(aa),
+            aa,
+            n: r.n,
+            ca: r.ca,
+            c: r.c,
+            o: r.o,
+            cb: r.cb,
+            virtual_cb: r.virtual_cb,
+        })
+    }
+    out
+}
+
+/// `pocket` in a random order.
+priv fn shuffled_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
+    let order: Vec<u64> = [i for i in 0..pocket.len()]
+    let i = order.len()
+    while i > 1 {
+        let j = t.pick(i)
+        let s = order[i - 1]
+        order[i - 1] = order[j]
+        order[j] = s
+        i -= 1
+    }
+    [pocket[k].clone() for k in order]
+}
+
+test "key: fields land in their own bits" {
+    let k = pack_key(.Group, 6, 5, 4, 31, 0, 17, 63, 0, 33, true)
+    assert key_is_group(k)
+    assert key_right_handed(k)
+    assert !key_right_handed(k.mirrored())
+    assert k.mirrored().mirrored() == k
+    assert (k.bits >> 58) & 31 == 6
+    assert (k.bits >> 53) & 31 == 5
+    assert (k.bits >> 48) & 31 == 4
+    assert (k.bits >> 43) & 31 == 31
+    assert (k.bits >> 38) & 31 == 0
+    assert (k.bits >> 33) & 31 == 17
+    assert (k.bits >> 27) & 63 == 63
+    assert (k.bits >> 21) & 63 == 0
+    assert (k.bits >> 15) & 63 == 33
+    assert k.bits & 0x3fff == 0
+    let e = pack_key(.Exact, 20, 0, 0, 0, 0, 0, 0, 0, 0, false)
+    assert !key_is_group(e) && !key_right_handed(e)
+    // Exact keys sort before group keys, and by type before geometry.
+    assert e < k
+    // CA bins are 1.5 Å wide and start at 2 Å; CB bins are 1.25 Å wide and start at 0.
+    assert ca_bin(7.99) == 3 && ca_bin(8.0) == 4 && ca_bin(2.0) == 0 && ca_bin(3.49) == 0 && ca_bin(3.5) == 1
+    assert ca_bin(-1.0) == 0 && ca_bin(0.0 / 0.0) == 0 && ca_bin(1.0e12) == 31
+    assert cb_bin(6.24) == 4 && cb_bin(6.25) == 5 && cb_bin(0.0) == 0 && cb_bin(-3.0) == 0 && cb_bin(1.0e12) == 63
+}
+
+test "key: a distance on a bin boundary needs the multi-probe" {
+    // CA1-CA2 is 7.99 Å in the query and 8.01 Å in the stored copy: neighbouring bins.
+    let a = Site { aa: 6, ca: Vec3.new(0.0, 0.0, 0.0), cb: Vec3.new(0.0, 0.0, 1.53) }
+    let c = Site { aa: 15, ca: Vec3.new(3.0, 6.0, 0.0), cb: Vec3.new(3.0, 6.0, 1.53) }
+    let b_query = Site { aa: 2, ca: Vec3.new(7.99, 0.0, 0.0), cb: Vec3.new(7.99, 0.0, 1.53) }
+    let b_stored = Site { aa: 2, ca: Vec3.new(8.01, 0.0, 0.0), cb: Vec3.new(8.01, 0.0, 1.53) }
+    // Canonical order is by amino-acid index: ASP (2), HIS (6), SER (15).
+    let stored = triplet_key(.Exact, b_stored, a, c)
+    let strict = triplet_key(.Exact, b_query, a, c)
+    assert strict != stored
+    let exact: Vec<TripletKey> = []
+    probe_keys(.Exact, b_query, a, c, 0.0, mut exact)
+    assert exact.len() == 1 && exact[0] == strict
+    let probes: Vec<TripletKey> = []
+    probe_keys(.Exact, b_query, a, c, DEFAULT_TOLERANCE, mut probes)
+    assert probes.contains(stored)
+    assert probes.contains(strict)
+    assert probes.len() <= MAX_PROBES_PER_ORDER
+    // 0.01 Å below the boundary, a tolerance of 0.005 Å stays in its own bin on that axis.
+    let narrow: Vec<TripletKey> = []
+    probe_keys(.Exact, b_query, a, c, 0.005, mut narrow)
+    assert !narrow.contains(stored)
+    assert narrow.contains(strict)
+}
+
+test "probe: one neighbour per axis, the nearer one, and only within tolerance" {
+    // An isosceles triangle 7.1 Å along x with its apex 6 Å up: CA sides 7.1, 6.97, 6.97 Å.
+    // Bin 3 is [6.5, 8.0): 7.1 is 0.6 Å above its lower edge and 0.9 Å below its upper one.
+    let cb_up = Vec3.new(0.0, 0.0, 1.53)
+    let a = Site { aa: 2, ca: Vec3.new(0.0, 0.0, 0.0), cb: cb_up }
+    let b = Site { aa: 6, ca: Vec3.new(7.1, 0.0, 0.0), cb: Vec3.new(7.1, 0.0, 0.0).add(cb_up) }
+    let c = Site { aa: 15, ca: Vec3.new(3.55, 6.0, 0.0), cb: Vec3.new(3.55, 6.0, 0.0).add(cb_up) }
+    let own = triplet_key(.Exact, a, b, c)
+    assert (own.bits >> 43) & 31 == 3
+
+    // The CB sides equal the CA sides, in bin 5 = [6.25, 7.5): the nearest edge of all six is
+    // 0.40 Å away. Below that no neighbour is in reach: one key.
+    let tight: Vec<TripletKey> = []
+    probe_keys(.Exact, a, b, c, 0.35, mut tight)
+    assert tight.len() == 1 && tight[0] == own
+
+    // At the default tolerance every axis takes its nearer neighbour: 2^6 keys, twice that only
+    // if the hand is in doubt. The lower CA1-CA2 bin is probed, the upper one never.
+    let wide: Vec<TripletKey> = []
+    probe_keys(.Exact, a, b, c, DEFAULT_TOLERANCE, mut wide)
+    assert wide.len() == 64 || wide.len() == 128
+    let lower = false
+    for k in wide {
+        let bin = (k.bits >> 43) & 31
+        assert bin == 3 || bin == 2
+        if bin == 2 { lower = true }
+    }
+    assert lower
+    for i in 0..wide.len() {
+        for j in (i + 1)..wide.len() { assert wide[i] != wide[j] }
+    }
+
+    // A tolerance far past the bin width changes nothing: the lookup stays 2 bins per axis.
+    let huge: Vec<TripletKey> = []
+    probe_keys(.Exact, a, b, c, 4.0, mut huge)
+    assert huge.len() <= MAX_PROBES_PER_ORDER
+}
+
+test "probe: never more than 128 keys per vertex order, and always the query's own key" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 7)
+    let q = sites_of(gen_pocket(mut t, n, 3))
+    let tolerances: Vec<f64> = [0.0, 0.3, 0.75, DEFAULT_TOLERANCE, 4.0]
+    let all: Vec<Triplet> = []
+    enumerate_triplets(q, .Exact, 0.0, MAX_INDEXABLE_DIST, mut all)
+    for tr in all {
+        let a = q[tr.a.to_u64()]
+        let b = q[tr.b.to_u64()]
+        let c = q[tr.c.to_u64()]
+        for tol in tolerances {
+            let probes: Vec<TripletKey> = []
+            probe_keys(.Exact, a, b, c, tol, mut probes)
+            assert probes.len() >= 1 && probes.len() <= MAX_PROBES_PER_ORDER
+            assert probes.contains(tr.key)
+            if tol == 0.0 { assert probes.len() == 1 }
+        }
+    }
+}
+
+test "triplets: only in-window triples, each once, in canonical order" {
+    // Four residues on a line 5 Å apart: 0-3 is 15 Å, outside the 3-14 Å window.
+    let sites: Vec<Site> = []
+    let kinds: Vec<u8> = [15, 6, 2, 6]
+    for i in 0..4 {
+        let x = i.to_f64() * 5.0
+        sites.push(Site { aa: kinds[i], ca: Vec3.new(x, 0.0, 0.0), cb: Vec3.new(x, 1.53, 0.0) })
+    }
+    let out: Vec<Triplet> = []
+    enumerate_triplets(sites, .Exact, DEFAULT_MIN_DIST, DEFAULT_MAX_DIST, mut out)
+    // (0,1,2) and (1,2,3) qualify; (0,1,3) and (0,2,3) contain the 15 Å pair.
+    assert out.len() == 2
+    // (0,1,2) = SER, HIS, ASP -> canonical ASP(2), HIS(1), SER(0).
+    assert out[0].a == 2 && out[0].b == 1 && out[0].c == 0
+    // (1,2,3) = HIS, ASP, HIS -> ASP(2), then the two HIS in residue order.
+    assert out[1].a == 2 && out[1].b == 1 && out[1].c == 3
+    let few: Vec<Triplet> = []
+    enumerate_triplets(sites.slice(0, 2), .Exact, DEFAULT_MIN_DIST, DEFAULT_MAX_DIST, mut few)
+    assert few.len() == 0
+}
+
+test "keys do not change under rotation, translation or residue order" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 8)
+    let pocket = gen_pocket(mut t, n, 3)
+    let moved = moved_pocket(pocket, gen_rigid(mut t))
+    let q = sites_of(pocket)
+    let h = sites_of(moved)
+    let base: Vec<Triplet> = []
+    enumerate_triplets(q, .Exact, 0.0, MAX_INDEXABLE_DIST, mut base)
+    for tr in base {
+        // The moved copy's key may differ only by floating-point rounding at a bin edge, which a
+        // probe a millionth of an Å wide absorbs.
+        let moved_key = triplet_key(.Exact, h[tr.a.to_u64()], h[tr.b.to_u64()], h[tr.c.to_u64()])
+        let probes: Vec<TripletKey> = []
+        probe_keys(.Exact, q[tr.a.to_u64()], q[tr.b.to_u64()], q[tr.c.to_u64()], 1.0e-6, mut probes)
+        assert probes.contains(moved_key)
+        // Handing the residues over in any order gives the same canonical triplet.
+        let again = canonical_triplet(q, .Exact, tr.c.to_u64(), tr.a.to_u64(), tr.b.to_u64())
+        assert again == tr
+    }
+    // Group keys are built from groups, not amino acids.
+    let grouped: Vec<Triplet> = []
+    enumerate_triplets(q, .Group, 0.0, MAX_INDEXABLE_DIST, mut grouped)
+    assert grouped.len() == base.len()
+    for tr in grouped {
+        assert key_is_group(tr.key)
+        assert (tr.key.bits >> 58) & 31 == aa_group(q[tr.a.to_u64()].aa).to_u64()
+    }
+}
+
+test "test_chirality_rejection: a mirror image differs in exactly the handedness bit" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 8)
+    let pocket = gen_pocket(mut t, n, 3)
+    let q = sites_of(pocket)
+    let m = sites_of(mirrored_pocket(pocket))
+    let base: Vec<Triplet> = []
+    let flipped: Vec<Triplet> = []
+    enumerate_triplets(q, .Exact, 0.0, MAX_INDEXABLE_DIST, mut base)
+    enumerate_triplets(m, .Exact, 0.0, MAX_INDEXABLE_DIST, mut flipped)
+    assert base.len() == flipped.len()
+    assert base.len() == n * (n - 1) * (n - 2) / 6
+    for i in 0..base.len() {
+        let tr = base[i]
+        let volume = handedness(q[tr.a.to_u64()], q[tr.b.to_u64()], q[tr.c.to_u64()])
+        if volume == 0.0 {
+            t.reject()
+            return
+        }
+        assert flipped[i].a == tr.a && flipped[i].b == tr.b && flipped[i].c == tr.c
+        // Same types, same six distances, opposite hand: a strict lookup cannot confuse them.
+        assert flipped[i].key == tr.key.mirrored()
+        assert flipped[i].key != tr.key
+        assert key_right_handed(tr.key) == (volume > 0.0)
+        let exact: Vec<TripletKey> = []
+        probe_keys(.Exact, q[tr.a.to_u64()], q[tr.b.to_u64()], q[tr.c.to_u64()], 0.0, mut exact)
+        assert !exact.contains(flipped[i].key)
+    }
+}
+
+test "test_jitter_recall: 0.30 Å of noise across bin boundaries is recalled by the multi-probe" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(3, 8)
+    let pocket = gen_boundary_pocket(mut t, n)
+    let noisy = jittered_pocket(mut t, pocket, 0.30)
+    let q = sites_of(pocket)
+    let h = sites_of(noisy)
+    // What an index holds for the noisy copy.
+    let stored: Vec<Triplet> = []
+    enumerate_triplets(h, .Exact, DEFAULT_MIN_DIST, DEFAULT_MAX_DIST, mut stored)
+    let saw_boundary_triangle = false
+    for tr in stored {
+        let a = tr.a.to_u64()
+        let b = tr.b.to_u64()
+        let c = tr.c.to_u64()
+        if a < 3 && b < 3 && c < 3 { saw_boundary_triangle = true }
+        // The clean query, probing the same three residues, must reach the stored key.
+        let probes: Vec<TripletKey> = []
+        probe_keys(.Exact, q[a], q[b], q[c], DEFAULT_TOLERANCE, mut probes)
+        assert probes.contains(tr.key)
+    }
+    // The triangle built on the bin boundaries is always in the window, so always tested.
+    assert saw_boundary_triangle
+}

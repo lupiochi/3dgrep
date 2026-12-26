@@ -1,0 +1,755 @@
+/// The terminal pocket viewer: a hit table on the left, the superposed motif on the right.
+///
+/// The 3D view is drawn with Unicode Braille (U+2800..U+28FF): each terminal cell holds a 2×4
+/// grid of dots, so an 80×24 pane is a 160×96 canvas. Every dot keeps the depth of what was
+/// drawn there, nearer ink wins, and a cell takes the colour of its nearest dot. The query motif
+/// is cyan, the hit amber.
+///
+/// Depth reads from intensity. The scene is cut into three bands along the camera's Z axis
+/// (`DepthBands`): the front third is bright and bold, the middle third plain, the back third
+/// muted and dim. The solid CA–CB vectors take the full range; the dashed CA–CA outline is
+/// context and never goes brighter than plain, so the residues nearest the viewer stand out.
+///
+/// Residue labels never overwrite each other. They are placed nearest residue first on a grid
+/// of taken cells (`place_labels`); a label whose place is taken tries a row up, a row down and
+/// two columns right, then the same places in its short form (`H57` for `HIS57`), and is left
+/// out only when all of those are taken too.
+///
+/// Everything up to `run_viewer` is pure: it turns a hit and a camera into cells, so tests can
+/// check the picture without a terminal.
+namespace grep3d
+
+pub const INK_NONE: u8 = 0
+pub const INK_QUERY: u8 = 1
+pub const INK_HIT: u8 = 2
+
+/// The three depth bands of the picture, nearest first.
+pub const DEPTH_FRONT: u8 = 0
+pub const DEPTH_MID: u8 = 1
+pub const DEPTH_BACK: u8 = 2
+
+/// A scene thinner than this along the camera axis, in Å, has no depth worth showing: all of it
+/// is drawn in the middle band.
+pub const MIN_DEPTH_SPAN: f64 = 0.5
+
+/// Where a scene is cut into depth bands along the camera's Z axis. Larger Z is nearer.
+@derive(Copy)
+pub struct DepthBands {
+    /// Ink at this depth or nearer is in the front band.
+    pub front_from: f64,
+    /// Ink at this depth or farther is in the back band.
+    pub back_until: f64,
+}
+
+/// No cuts at all: everything is in the middle band.
+pub fn DepthBands.flat() -> DepthBands {
+    DepthBands { front_from: 1.0e300, back_until: -1.0e300 }
+}
+
+/// The scene between depths `farthest` and `nearest` cut into thirds. A scene thinner than
+/// `MIN_DEPTH_SPAN`, or depths that are not numbers, give `flat`.
+pub fn DepthBands.thirds(farthest: f64, nearest: f64) -> DepthBands {
+    let span = nearest - farthest
+    if !(span >= MIN_DEPTH_SPAN) || !(span < 1.0e300) { return DepthBands.flat() }
+    DepthBands { front_from: nearest - span / 3.0, back_until: farthest + span / 3.0 }
+}
+
+/// The band of depth `z`.
+pub fn DepthBands.band(b: DepthBands, z: f64) -> u8 {
+    if z >= b.front_from {
+        DEPTH_FRONT
+    } else if z <= b.back_until {
+        DEPTH_BACK
+    } else {
+        DEPTH_MID
+    }
+}
+
+/// What a line stands for, which decides how it is drawn.
+@derive(Copy, Eq)
+pub enum Stroke {
+    /// A catalytic CA–CB vector: solid, and bright when it is in the front band.
+    Vector,
+    /// The outline that ties the motif together: dashed, and never brighter than the middle
+    /// band.
+    Context,
+}
+
+/// A context line alternates this many dots on and off.
+pub const CONTEXT_DASH: u64 = 2
+
+/// The first Braille scalar: a cell with no dots raised.
+pub const BRAILLE_BASE: u32 = 0x2800
+
+/// The Braille bit of the dot at column `dx` (0..2) and row `dy` (0..4) of a cell.
+pub fn braille_bit(dx: u64, dy: u64) -> u8 {
+    let bits: [u8; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80]
+    bits[(dy % 4) * 2 + dx % 2]
+}
+
+// ── dot canvas ───────────────────────────────────────────────────────────────────────────────
+
+/// A canvas of dots with a depth buffer: `cols * 2` dots wide, `rows * 4` dots high.
+pub struct Raster {
+    pub cols: u64,
+    pub rows: u64,
+    /// Depth of the ink at each dot. Larger is nearer the viewer.
+    priv depth: Vec<f64>,
+    priv ink: Vec<u8>,
+    /// True where the ink is context (`Stroke.Context`).
+    priv context: Vec<bool>,
+    priv bands: DepthBands,
+}
+
+pub fn Raster.new(cols: u64, rows: u64) -> Raster {
+    let dots = cols * 2 * rows * 4
+    let depth: Vec<f64> = [0.0 for _ in 0..dots]
+    let ink: Vec<u8> = [INK_NONE for _ in 0..dots]
+    let context: Vec<bool> = [false for _ in 0..dots]
+    Raster { cols, rows, depth, ink, context, bands: DepthBands.flat() }
+}
+
+/// Sets where the canvas is cut into depth bands. A new canvas has no cuts.
+pub fn Raster.shade(mut r: Raster, bands: DepthBands) { r.bands = bands }
+
+priv fn Raster.put(mut r: Raster, x: i64, y: i64, z: f64, ink: u8, context: bool) {
+    if x < 0 || y < 0 { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= r.cols * 2 || uy >= r.rows * 4 { return }
+    let at = uy * r.cols * 2 + ux
+    if r.ink[at] == INK_NONE || z > r.depth[at] {
+        r.ink[at] = ink
+        r.depth[at] = z
+        r.context[at] = context
+    }
+}
+
+/// Raises dot `(x, y)` with `ink` at depth `z` unless nearer ink is already there. Dots outside
+/// the canvas are dropped.
+pub fn Raster.plot(mut r: Raster, x: i64, y: i64, z: f64, ink: u8) { r.put(x, y, z, ink, false) }
+
+/// The nearest whole dot to coordinate `x`, kept inside a range that cannot overflow.
+priv fn dot_of(x: f64) -> i64 {
+    if !(x > -1.0e6) { return -1_000_000 }
+    if !(x < 1.0e6) { return 1_000_000 }
+    (x + 0.5).floor().to_i64()
+}
+
+/// Draws the segment from `a` to `b`. Both are in dot space: `x` and `y` in dots, `z` depth.
+/// A `Vector` is solid; `Context` alternates `CONTEXT_DASH` dots on and off.
+pub fn Raster.line(mut r: Raster, a: Vec3, b: Vec3, ink: u8, stroke: Stroke) {
+    if !a.is_finite() || !b.is_finite() { return }
+    let context = stroke == .Context
+    let dx = (b.x - a.x).abs()
+    let dy = (b.y - a.y).abs()
+    let longest = if dx > dy { dx } else { dy }
+    let steps: u64 = if longest < 1.0 { 1 } else if longest > 20000.0 { 20000 } else { longest.floor().to_u64() + 1 }
+    for i in 0..(steps + 1) {
+        if context && (i / CONTEXT_DASH) % 2 == 1 { continue }
+        let t = i.to_f64() / steps.to_f64()
+        r.put(dot_of(a.x + (b.x - a.x) * t), dot_of(a.y + (b.y - a.y) * t), a.z + (b.z - a.z) * t, ink, context)
+    }
+}
+
+/// The column of the cell that holds dot-space point `p`. Negative left of the canvas.
+priv fn cell_col(p: Vec3) -> i64 { (dot_of(p.x).to_f64() / 2.0).floor().to_i64() }
+
+/// The row of the cell that holds dot-space point `p`. Negative above the canvas.
+priv fn cell_row(p: Vec3) -> i64 { (dot_of(p.y).to_f64() / 4.0).floor().to_i64() }
+
+/// Draws a small plus-shaped blob at `p` (dot space): the mark of an atom.
+pub fn Raster.ball(mut r: Raster, p: Vec3, ink: u8) {
+    if !p.is_finite() { return }
+    let x = dot_of(p.x)
+    let y = dot_of(p.y)
+    r.plot(x, y, p.z, ink)
+    r.plot(x - 1, y, p.z, ink)
+    r.plot(x + 1, y, p.z, ink)
+    r.plot(x, y - 1, p.z, ink)
+    r.plot(x, y + 1, p.z, ink)
+}
+
+// ── cells ────────────────────────────────────────────────────────────────────────────────────
+
+/// One terminal cell of the picture.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    /// The scalar to print: a Braille pattern, a label character, or a space.
+    pub glyph: u32,
+    pub ink: u8,
+    /// The depth band the cell is drawn in: `DEPTH_FRONT`, `DEPTH_MID` or `DEPTH_BACK`.
+    pub band: u8,
+}
+
+/// A cell with nothing in it.
+pub const BLANK_CELL: Cell = Cell { glyph: ' ', ink: INK_NONE, band: DEPTH_MID }
+
+/// A residue label with the place it was given.
+@derive(Eq, Show)
+pub struct PlacedLabel {
+    pub text: str,
+    /// The cell of the label's first character.
+    pub col: u64,
+    pub row: u64,
+    pub ink: u8,
+    pub band: u8,
+}
+
+/// A rendered picture: `rows` rows of `cols` cells, row by row.
+pub struct Viewport {
+    pub cols: u64,
+    pub rows: u64,
+    pub cells: Vec<Cell>,
+    /// The residue labels written over the cells, nearest residue first.
+    pub labels: Vec<PlacedLabel>,
+}
+
+/// Folds the dots into cells: each cell's Braille pattern, and the ink and depth band of its
+/// nearest dot. Context ink in the front band is shown in the middle one.
+pub fn Raster.to_viewport(r: Raster) -> Viewport {
+    let cells: Vec<Cell> = []
+    for row in 0..r.rows {
+        for col in 0..r.cols {
+            let mask: u8 = 0
+            let ink: u8 = INK_NONE
+            let nearest: f64 = 0.0
+            let context = false
+            for dy in 0..4 {
+                for dx in 0..2 {
+                    let at = (row * 4 + dy) * r.cols * 2 + col * 2 + dx
+                    if r.ink[at] == INK_NONE { continue }
+                    mask = mask | braille_bit(dx, dy)
+                    if ink == INK_NONE || r.depth[at] > nearest {
+                        ink = r.ink[at]
+                        nearest = r.depth[at]
+                        context = r.context[at]
+                    }
+                }
+            }
+            if mask == 0 {
+                cells.push(BLANK_CELL)
+            } else {
+                let band = r.bands.band(nearest)
+                let shown = if context && band == DEPTH_FRONT { DEPTH_MID } else { band }
+                cells.push(Cell { glyph: BRAILLE_BASE + mask.to_u32(), ink, band: shown })
+            }
+        }
+    }
+    Viewport { cols: r.cols, rows: r.rows, cells, labels: [] }
+}
+
+/// A stretch of one row that shares ink and depth band, ready to print as one span.
+pub struct Run {
+    pub text: str,
+    pub ink: u8,
+    pub band: u8,
+}
+
+/// Row `row` of the picture as runs of equal style, left to right.
+pub fn Viewport.runs(vp: Viewport, row: u64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    if row >= vp.rows { return out }
+    let text: str = ""
+    let ink: u8 = INK_NONE
+    let band: u8 = DEPTH_MID
+    for col in 0..vp.cols {
+        let c = vp.cells[row * vp.cols + col]
+        if col > 0 && (c.ink != ink || c.band != band) {
+            out.push(Run { text, ink, band })
+            text = ""
+        }
+        ink = c.ink
+        band = c.band
+        std.text.push_scalar(mut text, c.glyph)
+    }
+    if text.len() > 0 { out.push(Run { text, ink, band })}
+    out
+}
+
+// ── camera and scene ─────────────────────────────────────────────────────────────────────────
+
+/// Rotation by `angle` radians about the screen's horizontal axis.
+pub fn rotation_about_x(angle: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    Mat3 { xx: 1.0, xy: 0.0, xz: 0.0, yx: 0.0, yy: c, yz: 0.0 - s, zx: 0.0, zy: s, zz: c }
+}
+
+/// Rotation by `angle` radians about the screen's vertical axis.
+pub fn rotation_about_y(angle: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    Mat3 { xx: c, xy: 0.0, xz: s, yx: 0.0, yy: 1.0, yz: 0.0, zx: 0.0 - s, zy: 0.0, zz: c }
+}
+
+/// The view a hit opens in: turned a little so depth shows.
+pub fn initial_view() -> Mat3 { rotation_about_x(-0.35).mul(rotation_about_y(0.5)) }
+
+/// The part of a residue label after the chain, with anything unprintable replaced: `HIS57`.
+pub fn residue_tag(label: str) -> str {
+    let from: u64 = 0
+    for i in 0..label.len() {
+        if label.byte(i) == ':' {
+            from = i + 1
+            break
+        }
+    }
+    let out: str = ""
+    for i in from..label.len() {
+        let b = label.byte(i)
+        out.push_byte(if b > 32 && b < 127 { b } else { '?' })
+    }
+    out
+}
+
+/// One-letter residue code followed by the residue number: `H57`.
+priv fn compact_tag(label: str, aa: u8) -> str {
+    let tag = residue_tag(label)
+    let out: str = ""
+    out.push_byte(aa_letter(aa) & 127)
+    let at: u64 = 0
+    while at < tag.len() && !((tag.byte(at) >= '0' && tag.byte(at) <= '9') || tag.byte(at) == '-') { at += 1 }
+    out.push(text_range(tag, at, tag.len()))
+    out
+}
+
+/// A residue label before it has a place.
+pub struct LabelWish {
+    /// The label in full: `HIS57`.
+    pub text: str,
+    /// What to write when the full label finds no room: `H57`.
+    pub short: str,
+    /// The cell the label would like to start in. It may lie off the picture.
+    pub col: i64,
+    pub row: i64,
+    pub ink: u8,
+    /// Depth of the residue the label names. Nearer residues are placed first.
+    pub depth: f64,
+    /// The band the label is drawn in.
+    pub band: u8,
+}
+
+/// How many places a label tries before it is shortened or left out.
+pub const LABEL_SLOTS: u64 = 4
+
+/// The first column of a label `len` cells long that asks for column `col` in a row of `cols`
+/// cells: slid left or right until it is inside the row. `.None` when the row is too short.
+priv fn label_start(col: i64, len: u64, cols: u64) -> Option<u64> {
+    if len == 0 || len > cols { return .None }
+    let room = (cols - len).to_i64()
+    if col < 0 { return .Some(0) }
+    .Some(if col > room { room.to_u64() } else { col.to_u64() })
+}
+
+/// True when the `len` cells from `start` in row `row`, and one cell either side of them, are
+/// free in `taken`. The cell either side keeps two labels from reading as one word.
+priv fn label_room(taken: [bool], cols: u64, row: u64, start: u64, len: u64) -> bool {
+    let from = if start > 0 { start - 1 } else { 0 }
+    let until = if start + len + 1 < cols { start + len + 1 } else { cols }
+    for c in from..until {
+        if taken[row * cols + c] { return false }
+    }
+    true
+}
+
+/// Gives every label a place in a picture of `cols` × `rows` cells where no two labels share a
+/// cell or touch end to end.
+///
+/// `taken` is the occupancy grid: one flag per cell, row by row, set for every cell a placed
+/// label covers. Labels are placed nearest residue first, so when room runs out it is the
+/// farther label that gives way. Each label tries, in order, the cell it asked for and then
+/// that cell moved by `(row, col)` offsets `(-1, 0)`, `(+1, 0)` and `(0, +2)`. If all four are
+/// taken it tries the same four with its short text, and if those are taken as well it is left
+/// out. A place that would run off either side is slid back inside the row first.
+pub fn place_labels(wishes: [LabelWish], cols: u64, rows: u64) -> Vec<PlacedLabel> {
+    let placed: Vec<PlacedLabel> = []
+    if cols == 0 || rows == 0 { return placed }
+    let taken: Vec<bool> = [false for _ in 0..(cols * rows)]
+    let order: Vec<u64> = [i for i in 0..wishes.len]
+    order.sort_by { a, b =>
+        if wishes[a].depth != wishes[b].depth { wishes[b].depth.cmp(wishes[a].depth) } else { a.cmp(b) }
+    }
+    let row_step: [i64; 4] = [0, -1, 1, 0]
+    let col_step: [i64; 4] = [0, 0, 0, 2]
+    for at in order {
+        let wish = wishes[at]
+        let done = false
+        for attempt in 0..2 {
+            if done { break }
+            if attempt == 1 && wish.short == wish.text { break }
+            let text = if attempt == 0 { wish.text } else { wish.short }
+            for slot in 0..LABEL_SLOTS {
+                let row = wish.row + row_step[slot]
+                if row < 0 || row.to_u64() >= rows { continue }
+                let .Some(start) = label_start(wish.col + col_step[slot], text.len(), cols) else { continue }
+                if !label_room(taken, cols, row.to_u64(), start, text.len()) { continue }
+                for c in start..(start + text.len()) { taken[row.to_u64() * cols + c] = true }
+                placed.push(PlacedLabel { text: text.clone(), col: start, row: row.to_u64(), ink: wish.ink, band: wish.band })
+                done = true
+                break
+            }
+        }
+    }
+    placed
+}
+
+/// Writes the placed labels over the cells of `vp` and keeps the list in `vp.labels`.
+priv fn stamp_labels(mut vp: Viewport, move labels: Vec<PlacedLabel>) {
+    for label in labels {
+        for i in 0..label.text.len() {
+            vp.cells[label.row * vp.cols + label.col + i] = Cell { glyph: label.text.byte(i).to_u32(), ink: label.ink, band: label.band }
+        }
+    }
+    vp.labels = labels
+}
+
+/// The band a residue's label is drawn in: bright for a residue in the front band, plain for
+/// every other, so a label stays readable however far back its residue is.
+priv fn label_band(bands: DepthBands, depth: f64) -> u8 {
+    if bands.band(depth) == DEPTH_FRONT { DEPTH_FRONT } else { DEPTH_MID }
+}
+
+/// Draws `hit` as seen through rotation `view` at magnification `zoom` into `cols` × `rows`
+/// cells.
+///
+/// Each residue is a CA blob with a solid stick to its CB. Dashed lines join the CAs in query
+/// order, closing the loop, so the shape of the motif reads at a glance. The query (already
+/// superposed onto the hit) is `INK_QUERY`, the hit `INK_HIT`. The depth range of the atoms is
+/// cut into three bands (`DepthBands.thirds`) and every cell carries the band of its nearest
+/// ink. With `labels`, each query residue is named above its CA and each hit residue below,
+/// moved or shortened where two would collide (`place_labels`).
+pub fn render_hit(hit: MotifHit, view: Mat3, zoom: f64, labels: bool, cols: u64, rows: u64) -> Viewport {
+    let raster = Raster.new(cols, rows)
+    let n = hit.matches.len()
+    if n == 0 || cols == 0 || rows == 0 { return raster.to_viewport() }
+
+    // Frame the scene: centre on the centroid, scale the farthest atom to the pane's edge.
+    let sum = Vec3.zero()
+    for m in hit.matches {
+        sum = sum.add(m.query_ca).add(m.query_cb).add(m.hit_ca).add(m.hit_cb)
+    }
+    let centre = sum.scale(1.0 / (4 * n).to_f64())
+    let radius: f64 = 1.0
+    for m in hit.matches {
+        let points: [Vec3; 4] = [m.query_ca, m.query_cb, m.hit_ca, m.hit_cb]
+        for p in points {
+            let d = p.dist(centre)
+            if d > radius { radius = d }
+        }
+    }
+    let width = (cols * 2).to_f64()
+    let height = (rows * 4).to_f64()
+    let half = if width < height { width / 2.0 } else { height / 2.0 }
+    let scale = zoom * 0.85 * half / radius
+    let cx = (width - 1.0) / 2.0
+    let cy = (height - 1.0) / 2.0
+
+    // Project every atom to dot space once.
+    let qca: Vec<Vec3> = []
+    let qcb: Vec<Vec3> = []
+    let hca: Vec<Vec3> = []
+    let hcb: Vec<Vec3> = []
+    let farthest: f64 = 0.0
+    let nearest: f64 = 0.0
+    let any_depth = false
+    for m in hit.matches {
+        let points: [Vec3; 4] = [m.query_ca, m.query_cb, m.hit_ca, m.hit_cb]
+        let dots: Vec<Vec3> = []
+        for p in points {
+            let v = view.apply(p.sub(centre))
+            dots.push(Vec3.new(cx + v.x * scale, cy - v.y * scale, v.z))
+            if !any_depth || v.z < farthest { farthest = v.z }
+            if !any_depth || v.z > nearest { nearest = v.z }
+            any_depth = true
+        }
+        qca.push(dots[0])
+        qcb.push(dots[1])
+        hca.push(dots[2])
+        hcb.push(dots[3])
+    }
+
+    let bands = DepthBands.thirds(farthest, nearest)
+    raster.shade(bands)
+
+    for i in 0..n {
+        let next = (i + 1) % n
+        if n >= 3 || next > i {
+            raster.line(qca[i], qca[next], INK_QUERY, .Context)
+            raster.line(hca[i], hca[next], INK_HIT, .Context)
+        }
+        raster.line(qca[i], qcb[i], INK_QUERY, .Vector)
+        raster.line(hca[i], hcb[i], INK_HIT, .Vector)
+        raster.ball(qca[i], INK_QUERY)
+        raster.ball(hca[i], INK_HIT)
+    }
+
+    let vp = raster.to_viewport()
+    if labels {
+        let wishes: Vec<LabelWish> = []
+        for i in 0..n {
+            let m = hit.matches[i]
+            wishes.push(LabelWish {
+                text: residue_tag(m.query_label),
+                short: compact_tag(m.query_label, m.query_aa),
+                col: cell_col(qca[i]) + 1,
+                row: cell_row(qca[i]) - 1,
+                ink: INK_QUERY,
+                depth: qca[i].z,
+                band: label_band(bands, qca[i].z),
+            })
+            wishes.push(LabelWish {
+                text: residue_tag(m.hit_label),
+                short: compact_tag(m.hit_label, m.hit_aa),
+                col: cell_col(hca[i]) + 1,
+                row: cell_row(hca[i]) + 1,
+                ink: INK_HIT,
+                depth: hca[i].z,
+                band: label_band(bands, hca[i].z),
+            })
+        }
+        stamp_labels(mut vp, place_labels(wishes, cols, rows))
+    }
+    vp
+}
+
+// ── state and keys ───────────────────────────────────────────────────────────────────────────
+
+/// Everything the viewer shows: the hits, which one is open, and the camera.
+pub struct ViewerState {
+    pub query_id: str,
+    pub hits: Vec<MotifHit>,
+    pub selected: u64,
+    /// Rotation applied to the scene before projection.
+    pub view: Mat3,
+    pub zoom: f64,
+    pub labels: bool,
+}
+
+pub fn ViewerState.new(query_id: str, move hits: Vec<MotifHit>) -> ViewerState {
+    ViewerState { query_id: query_id.clone(), hits, selected: 0, view: initial_view(), zoom: 1.0, labels: true }
+}
+
+/// A message from a control of the viewer.
+@derive(Copy)
+pub enum ViewerMsg {
+    /// A hit row was clicked.
+    Pick { at: u64 },
+}
+
+/// One key press turns the scene by this many radians (15°).
+pub const ROTATE_STEP: f64 = 0.2617993877991494
+pub const ZOOM_STEP: f64 = 1.25
+pub const ZOOM_MIN: f64 = 0.2
+pub const ZOOM_MAX: f64 = 8.0
+
+/// Opens hit `at`, if there is one.
+pub fn ViewerState.pick(mut s: ViewerState, at: u64) {
+    if at < s.hits.len() { s.selected = at }
+}
+
+pub fn viewer_update(mut s: ViewerState, msg: ViewerMsg) -> tui.Action {
+    match msg {
+        .Pick { at } => {
+            s.pick(at)
+            .Redraw
+        },
+    }
+}
+
+/// Applies one key to the viewer.
+///
+/// `h`/`l` and the left/right arrows turn the scene about the vertical axis, `k`/`j` and
+/// up/down about the horizontal one, `+`/`-` zoom, `n`/`p` open the next/previous hit, `t`
+/// toggles residue labels, `r` resets the camera, `q` or Escape quits. Key releases and
+/// Ctrl-chords are left alone, so Ctrl-C keeps its meaning.
+pub fn viewer_key(mut s: ViewerState, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE || (mods & terminal.MOD_CTRL) != 0 { return .None }
+            if code == 'q' || code == 'Q' || code == terminal.KEY_ESCAPE { return .Quit }
+            if code == 'h' || code == terminal.KEY_LEFT {
+                s.view = rotation_about_y(0.0 - ROTATE_STEP).mul(s.view)
+            } else if code == 'l' || code == terminal.KEY_RIGHT {
+                s.view = rotation_about_y(ROTATE_STEP).mul(s.view)
+            } else if code == 'k' || code == terminal.KEY_UP {
+                s.view = rotation_about_x(0.0 - ROTATE_STEP).mul(s.view)
+            } else if code == 'j' || code == terminal.KEY_DOWN {
+                s.view = rotation_about_x(ROTATE_STEP).mul(s.view)
+            } else if code == '+' || code == '=' {
+                s.zoom = if s.zoom * ZOOM_STEP > ZOOM_MAX { ZOOM_MAX } else { s.zoom * ZOOM_STEP }
+            } else if code == '-' || code == '_' {
+                s.zoom = if s.zoom / ZOOM_STEP < ZOOM_MIN { ZOOM_MIN } else { s.zoom / ZOOM_STEP }
+            } else if code == 'n' {
+                if s.selected + 1 < s.hits.len() { s.selected += 1 }
+            } else if code == 'p' {
+                if s.selected > 0 { s.selected -= 1 }
+            } else if code == 't' {
+                s.labels = !s.labels
+            } else if code == 'r' {
+                s.view = initial_view()
+                s.zoom = 1.0
+            } else {
+                return .None
+            }
+            .Redraw
+        },
+        _ => .None,
+    }
+}
+
+// ── drawing ──────────────────────────────────────────────────────────────────────────────────
+
+/// The colour of `ink` in depth band `band`: cyan for the query and amber for the hit, each in
+/// a bright, a plain and a muted shade.
+priv fn ink_color(ink: u8, band: u8) -> tui.Color {
+    if ink == INK_QUERY {
+        if band == DEPTH_FRONT {
+            tui.Color.rgb(125, 240, 255)
+        } else if band == DEPTH_MID {
+            tui.Color.rgb(0, 190, 225)
+        } else {
+            tui.Color.rgb(0, 135, 165)
+        }
+    } else if ink == INK_HIT {
+        if band == DEPTH_FRONT {
+            tui.Color.rgb(255, 212, 84)
+        } else if band == DEPTH_MID {
+            tui.Color.rgb(235, 160, 0)
+        } else {
+            tui.Color.rgb(170, 115, 0)
+        }
+    } else {
+        tui.Color.default()
+    }
+}
+
+/// A hit's mapping in compact form: `H57>H64 D102>D32 S195>S221`.
+pub fn compact_mapping(hit: MotifHit) -> str {
+    let out: str = ""
+    for m in hit.matches {
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push(compact_tag(m.query_label, m.query_aa))
+        out.push_byte('>')
+        out.push(compact_tag(m.hit_label, m.hit_aa))
+    }
+    out
+}
+
+/// The table line of hit `at`: rank, structure, RMSD, sequence identity, residue mapping.
+pub fn hit_row_text(s: ViewerState, at: u64) -> str {
+    let h = s.hits[at]
+    let out: str = if at == s.selected { "> " } else { "  " }
+    out.push(pad_start("${at + 1}", 3))
+    out.push_byte(' ')
+    out.push(pad_end(h.structure_id, 10))
+    out.push(pad_start(fixed(h.rmsd, 3), 6))
+    out.push(pad_start("${fixed(h.seq_identity * 100.0, 0)}%", 6))
+    out.push("  ")
+    out.push(compact_mapping(h))
+    out
+}
+
+/// Width of the hit table, borders included, for a terminal `width` cells wide whose longest
+/// table line is `content` cells: as wide as its content needs, but never more than 60% of the
+/// terminal, so the picture keeps the larger share.
+pub fn table_width(width: u64, content: u64) -> u64 {
+    let most = width * 60 / 100
+    let want = content + 2
+    let w = if want > most { most } else { want }
+    if w < 30 { 30 } else { w }
+}
+
+/// Declares one frame of the viewer.
+pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
+    let width = v.width().to_u64()
+    let height = v.height().to_u64()
+    let content: u64 = 40
+    for at in 0..s.hits.len() {
+        let w = hit_row_text(s, at).len()
+        if w > content { content = w }
+    }
+    let left = table_width(width, content)
+    // Borders take two cells each way; the title and the key line take one row each.
+    let pane_rows: u64 = if height > 4 { height - 4 } else { 1 }
+    let view_cols: u64 = if width > left + 4 { width - left - 4 } else { 1 }
+    let view_rows: u64 = if pane_rows > 2 { pane_rows - 2 } else { 1 }
+    let n = s.hits.len()
+
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text_untrusted("3dgrep  query ${s.query_id}  $n hits", .{ bold: true })
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .fixed(left.to_u16()), height: .Fill, border: .Single }) { mut v =>
+                v.text("    # structure   rmsd ident  mapping", .{ dim: true })
+                if n == 0 {
+                    v.text("  no hits")
+                } else {
+                    // The mapping of the open hit takes one line per residue plus a heading.
+                    let detail = s.hits[s.selected].matches.len() + 1
+                    let room: u64 = if pane_rows > detail + 1 { pane_rows - detail - 1 } else { 1 }
+                    let first: u64 = if s.selected >= room { s.selected + 1 - room } else { 0 }
+                    let last = if first + room < n { first + room } else { n }
+                    for at in first..last {
+                        v.text_untrusted(hit_row_text(s, at), .{ reverse: at == s.selected })
+                        v.on_click(.Pick { at })
+                    }
+                    let open = s.hits[s.selected]
+                    v.text("    query      hit        CA    CB  (Å)", .{ dim: true })
+                    for m in open.matches {
+                        let line: str = "    "
+                        line.push(pad_end(m.query_label, 11))
+                        line.push(pad_end(m.hit_label, 9))
+                        line.push(pad_start(fixed(m.query_ca.dist(m.hit_ca), 2), 6))
+                        line.push(pad_start(fixed(m.query_cb.dist(m.hit_cb), 2), 6))
+                        v.text_untrusted(line)
+                    }
+                }
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
+                if n == 0 {
+                    v.text("nothing to show")
+                } else {
+                    let open = s.hits[s.selected]
+                    v.text_untrusted("${open.structure_id}  rmsd ${fixed(open.rmsd, 3)} Å  max ${fixed(open.max_dist_dev, 3)} Å  zoom ${fixed(s.zoom, 2)}", .{ bold: true })
+                    v.rich { mut v =>
+                        v.span("⣿ query ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
+                        v.span("⣿ hit", .{ foreground: ink_color(INK_HIT, DEPTH_MID) })
+                        v.span("   depth ", .{ dim: true })
+                        v.span("⣿ near ", .{ foreground: ink_color(INK_QUERY, DEPTH_FRONT), bold: true })
+                        v.span("⣿ mid ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
+                        v.span("⣿ far", .{ foreground: ink_color(INK_QUERY, DEPTH_BACK), dim: true })
+                    }
+                    let picture = render_hit(open, s.view, s.zoom, s.labels, view_cols, view_rows)
+                    for row in 0..picture.rows {
+                        v.rich { mut v =>
+                            for run in picture.runs(row) {
+                                let inked = run.ink != INK_NONE
+                                v.span(run.text, .{
+                                    foreground: ink_color(run.ink, run.band),
+                                    bold: inked && run.band == DEPTH_FRONT,
+                                    dim: inked && run.band == DEPTH_BACK,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.text("h/j/k/l or arrows rotate   +/- zoom   n/p hit   t labels   r reset   q quit", .{ dim: true })
+    }
+}
+
+/// Runs the viewer on the terminal until the user quits. Returns the terminal status code.
+pub fn run_viewer(query_id: str, move hits: Vec<MotifHit>) -> i32 needs { std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let state = ViewerState.new(query_id, move hits)
+    let config = tui.RunConfig { title: "3dgrep" }
+    let rt = tui.Runtime.new<ViewerMsg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<ViewerMsg>(16)
+    defer std.sync.Channel.release(inbox)
+    tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw_viewer(s, mut v) },
+        { mut s, move msg => viewer_update(mut s, msg) },
+        { mut s, ev, _ => viewer_key(mut s, ev) },
+    )
+}

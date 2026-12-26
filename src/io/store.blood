@@ -1,0 +1,271 @@
+/// Disk access: reading structure files, writing index files and mapping them back in.
+///
+/// Capability invariant: every function here names `std.sys.Fs` and nothing else in `needs`.
+/// There is no network, HTTP, process or environment capability in this file, so a structure or
+/// an index that passes through it cannot leave the machine.
+///
+/// Two ways of reading a structure live here. `read_structure` reads the path it is given, links
+/// and all: the command line uses it, where the person typing names the file. `read_structure_guarded`
+/// is for paths that arrive from somewhere else (an MCP tool call): it reads regular files only,
+/// and under a root folder it follows no symbolic link at all (`read_file_inside`).
+namespace grep3d
+
+/// A file that could not be read, parsed or written.
+@derive(Show)
+pub struct StoreError {
+    pub path: str,
+    pub why: str,
+}
+
+/// True for file names 3dgrep reads as structures: `.cif`, `.mmcif`, `.pdb`, `.ent`.
+pub fn is_structure_file(name: str) -> bool {
+    name.ends_with(".cif") || name.ends_with(".mmcif") || name.ends_with(".pdb") || name.ends_with(".ent")
+        || name.ends_with(".CIF") || name.ends_with(".PDB") || name.ends_with(".ENT")
+}
+
+/// The id a structure file is indexed under: its name without folders and extension.
+pub fn structure_id_of(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 }
+    }
+    let to: u64 = path.len()
+    for i in from..path.len() {
+        if path.byte(i) == '.' && i > from { to = i }
+    }
+    text_range(path, from, to)
+}
+
+/// The structure files directly inside `dir`, as full paths in name order.
+pub fn list_structure_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: dir.clone(), why: "$kind" },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        if is_structure_file(e.name) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    [if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } for name in names]
+}
+
+/// The raw bytes of `path`.
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+}
+
+/// Reads and parses one mmCIF or PDB file.
+pub fn read_structure(path: str) -> Structure needs { std.sys.Fs } fails { StoreError } {
+    let data = read_file(path)?
+    try { parse_structure(structure_id_of(path), data)? } catch {
+        ParseError { line, why } => fail StoreError { path: path.clone(), why: "line $line: $why" },
+    }
+}
+
+/// The largest file a guarded read accepts: 1 GiB. The biggest mmCIF entries in the PDB are a few
+/// hundred MiB, and a tool call must not be able to make the server swallow something unbounded.
+pub const MAX_GUARDED_FILE: u64 = 1_073_741_824
+
+priv fn has_parent_step(path: str) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' || path.byte(i) == '\\' {
+            if i - start == 2 && path.byte(start) == '.' && path.byte(start + 1) == '.' { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn without_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    text_range(path, 0, end)
+}
+
+/// The names between the slashes of `path`, without empty ones and without `.`.
+priv fn path_steps(path: str) -> Vec<str> {
+    let steps: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            let lone_dot = i - start == 1 && path.byte(start) == '.'
+            if i > start && !lone_dot { steps.push(text_range(path, start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    steps
+}
+
+/// The text half of confinement: the names `asked` walks through below the folder `root`.
+///
+/// A relative path is taken from the root. An absolute one must spell out the root first, either
+/// as it was given or as `real_root`, the same folder with its own links resolved. Refused on
+/// sight: an empty path, a NUL byte, a `..` step anywhere, an absolute path that starts anywhere
+/// else, and a path that names the root itself. Nothing is read from disk here, so this alone
+/// does not stop a symbolic link inside the root: `read_file_inside` does that.
+pub fn steps_inside(root: str, real_root: str, asked: str) -> Vec<str> fails { StoreError } {
+    if asked.len() == 0 { fail StoreError { path: asked.clone(), why: "a structure path is empty" } }
+    for i in 0..asked.len() {
+        if asked.byte(i) == 0 { fail StoreError { path: "(path with a NUL byte)", why: "a path may not hold a NUL byte" } }
+    }
+    if has_parent_step(asked) {
+        fail StoreError { path: asked.clone(), why: "a path may not step out with '..'" }
+    }
+    let steps = if asked.byte(0) != '/' {
+        path_steps(asked)
+    } else {
+        let given = without_trailing_slash(root)
+        let real = without_trailing_slash(real_root)
+        if given == "/" || real == "/" {
+            path_steps(asked)
+        } else if asked.starts_with("$given/") {
+            path_steps(text_range(asked, given.len(), asked.len()))
+        } else if asked.starts_with("$real/") {
+            path_steps(text_range(asked, real.len(), asked.len()))
+        } else {
+            fail StoreError { path: asked.clone(), why: "outside the folder this server may read ($given)" }
+        }
+    }
+    if steps.len() == 0 {
+        fail StoreError { path: asked.clone(), why: "names the folder itself, not a file in it" }
+    }
+    steps
+}
+
+/// The bytes of the regular file `asked` names inside the folder `root`, following no symbolic
+/// link on the way.
+///
+/// How the file is pinned, in order:
+///
+/// 1. `root` is resolved once (`std.sys.Fs.resolve`, a realpath) and must be a folder. The root
+///    is the operator's choice, so a link in the root's own spelling is honoured; everything
+///    below it is not.
+/// 2. `steps_inside` checks the text of `asked`.
+/// 3. Every step below the root is looked at with `std.sys.Fs.lstat`, which describes the entry
+///    itself and never what a link points to. A symbolic link at any step is refused, wherever
+///    it points; a step in the middle must be a folder; the last one must be a regular file, so
+///    folders, FIFOs, sockets and devices are refused before anything is opened.
+/// 4. The walked path is resolved again and must come back unchanged.
+/// 5. The file is opened with `OpenHow.ReadNonBlockNoFollow` (`O_NOFOLLOW | O_NONBLOCK`): the
+///    kernel itself refuses a link at the last step, and a FIFO cannot hang the open.
+/// 6. The open descriptor must be the very file step 3 saw (same device and inode,
+///    `std.sys.Fs.stat_fd`). If a folder on the way was swapped for a link between steps 3 and
+///    5, the descriptor is some other file and is closed unread.
+/// 7. Only then are the bytes read, from that descriptor, never from the path again.
+pub fn read_file_inside(root: str, asked: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    let base = try { std.sys.Fs.resolve(root)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: root.clone(), why: "the folder this server may read: $kind" },
+    }
+    let base_kind = try { std.sys.Fs.lstat(base)?.kind } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: root.clone(), why: "the folder this server may read: $kind" },
+    }
+    if !(base_kind is .Dir) {
+        fail StoreError { path: root.clone(), why: "the folder this server may read is not a folder" }
+    }
+    let steps = steps_inside(root, base, asked)?
+    let path = if base == "/" { "" } else { without_trailing_slash(base) }
+    let seen: Option<std.sys.FileId> = .None
+    let i: u64 = 0
+    while i < steps.len() {
+        path = "$path/${steps[i]}"
+        let st = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+        }
+        if st.kind is .Symlink {
+            fail StoreError { path: asked.clone(), why: "$path is a symbolic link, and links are not followed here" }
+        }
+        if i + 1 < steps.len() {
+            if !(st.kind is .Dir) { fail StoreError { path: asked.clone(), why: "$path is not a folder" } }
+        } else {
+            if st.kind is .Dir { fail StoreError { path: asked.clone(), why: "a folder, not a structure file" } }
+            if !(st.kind is .File) { fail StoreError { path: asked.clone(), why: "not a regular file" } }
+            seen = st.file_id()
+        }
+        i += 1
+    }
+    let real = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+    }
+    if real != path {
+        fail StoreError { path: asked.clone(), why: "resolves to $real, which is not where it sits in the folder this server may read" }
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+    }
+    let same = seen is .Some(before) && opened.file_id() is .Some(now) && before == now
+    if !same {
+        fail StoreError { path: asked.clone(), why: "changed while it was being opened" }
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded_fd(fd, MAX_GUARDED_FILE)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// The bytes of the regular file at `path`, links followed. A folder, FIFO, socket or device is
+/// refused, a FIFO without hanging, and so is a file over `MAX_GUARDED_FILE`.
+pub fn read_regular_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    if path.len() == 0 { fail StoreError { path: path.clone(), why: "a structure path is empty" } }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_GUARDED_FILE)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Reads and parses a structure named by someone other than the operator. With a `root`, the
+/// file must sit inside it and no symbolic link is followed (`read_file_inside`); without one,
+/// any regular file is read (`read_regular_file`).
+pub fn read_structure_guarded(root: Option<str>, asked: str) -> Structure needs { std.sys.Fs } fails { StoreError } {
+    let data = match root {
+        .Some(folder) => read_file_inside(folder, asked)?,
+        .None => read_regular_file(asked)?,
+    }
+    try { parse_structure(structure_id_of(asked), data)? } catch {
+        ParseError { line, why } => fail StoreError { path: asked.clone(), why: "line $line: $why" },
+    }
+}
+
+/// Writes an index image to `path`, replacing what was there.
+pub fn save_index(path: str, move image: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
+    try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move image))? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+}
+
+/// An index file mapped read-only. Linear: it must be handed to `close` exactly once, which is
+/// what keeps the bytes behind an `IndexView` alive for as long as the view is in use.
+pub linear struct IndexFile {
+    priv map: std.ReadMap,
+}
+
+/// Maps the index at `path` read-only. Nothing is read until a search touches it.
+pub fn open_index(path: str) -> IndexFile needs { std.sys.Fs } fails { StoreError } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+    IndexFile { map }
+}
+
+/// The mapped bytes, for `IndexView.open`.
+pub fn IndexFile.bytes(f: IndexFile) -> [u8] { std.ReadMap.view_of(f.map) }
+
+/// Unmaps the file.
+pub fn IndexFile.close(move f: IndexFile) {
+    match f {
+        IndexFile { map } => {
+            let _closed: bool = try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
+        },
+    }
+}

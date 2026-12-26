@@ -1,0 +1,251 @@
+/// `3dgrep`: order-independent, SE(3)-invariant search for 3D protein pockets and catalytic motifs.
+///
+/// Capabilities: `main` provides the file system, standard streams, the environment, a clock, a
+/// task pool and (for `--tui`) the terminal. It never provides a network or a process service,
+/// and the package manifest grants neither, so no code path in this program can open a socket.
+namespace grep3d
+
+pub const VERSION: str = "0.1.0"
+
+/// Search protein structures for a 3D motif or ligand pocket, wherever and however it is placed.
+@derive(cli.Command)
+@cli.Command(name: "3dgrep", version: "0.1.0")
+pub enum Cmd {
+    @cli.Command(help: "Index a folder of mmCIF/PDB structures")
+    Index {
+        @cli.Command(positional: true, help: "Folder holding .cif / .pdb files")
+        dir: str,
+        @cli.Command(short: "o", help: "Index file to write", default: "index.3dg")
+        out: str,
+        @cli.Command(help: "Smallest CA-CA distance of a query triplet, in Å (the index stores 1.0 Å below it)", default: "3.0")
+        min_dist: f64,
+        @cli.Command(help: "Largest CA-CA distance of a query triplet, in Å (the index stores 1.5 Å past it)", default: "14.0")
+        max_dist: f64,
+        @cli.Command(help: "Also index physicochemical-group keys, which `query --group` needs")
+        groups: bool,
+    },
+    @cli.Command(help: "Search an index for a 3D motif or a ligand pocket")
+    Query {
+        @cli.Command(positional: true, help: "Index file written by `3dgrep index`")
+        index: str,
+        @cli.Command(short: "s", help: "mmCIF/PDB file that holds the query motif")
+        structure: str,
+        @cli.Command(short: "r", help: "Motif residues, e.g. A:57,A:102,A:195 (or A:HIS57,...)")
+        residues: Option<str>,
+        @cli.Command(short: "l", help: "Use the pocket around this ligand (HET id) as the motif")
+        ligand: Option<str>,
+        @cli.Command(help: "Pocket radius around --ligand, in Å", default: "5.0")
+        radius: f64,
+        @cli.Command(help: "Largest CA+CB RMSD of a reported hit, in Å", default: "1.5")
+        max_rmsd: f64,
+        @cli.Command(help: "How far a CA-CA distance between matched residues may differ from the query, in Å", default: "1.25")
+        tolerance: f64,
+        @cli.Command(help: "Match residues by physicochemical group instead of exact amino acid")
+        group: bool,
+        @cli.Command(help: "Report at most this many hits", default: "50")
+        max_hits: u64,
+        @cli.Command(help: "Print the result as one line of JSON")
+        json: bool,
+        @cli.Command(help: "Open the hits in the interactive 3D viewer")
+        tui: bool,
+    },
+    @cli.Command(help: "Serve the index to agents over MCP (stdio only, no network)")
+    Mcp {
+        @cli.Command(positional: true, help: "Index file written by `3dgrep index`")
+        index: str,
+        @cli.Command(help: "Only read structure files inside this folder")
+        root: Option<str>,
+    },
+}
+
+/// Why a command stopped, as the line to print after `3dgrep: `.
+@derive(Show)
+pub struct CliError {
+    pub why: str,
+}
+
+/// The folder part of `path`, when it has one.
+pub fn parent_folder(path: str) -> Option<str> {
+    let cut: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { cut = i }
+    }
+    if cut == 0 { return .None }
+    .Some(text_range(path, 0, cut))
+}
+
+/// A byte count for people: `812 B`, `3.4 KiB`, `12.0 MiB`.
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 { return "${fixed(bytes.to_f64() / 1024.0, 1)} KiB" }
+    if bytes < 1024 * 1024 * 1024 { return "${fixed(bytes.to_f64() / 1048576.0, 1)} MiB" }
+    "${fixed(bytes.to_f64() / 1073741824.0, 2)} GiB"
+}
+
+/// `3dgrep index`: hashes every structure in `dir` in parallel and writes the index to `out`.
+/// Returns the summary to print.
+pub fn exec_index(dir: str, out: str, opts: BuildOptions) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+    if parent_folder(out) is .Some(folder) {
+        let made: Option<()> = try std.sys.Fs.make_dir_all(folder)
+        if made is .None {
+            fail CliError { why: "$folder: cannot create the folder for the index" }
+        }
+    }
+    let stats = try { index_directory(dir, out, opts)? } catch {
+        StoreError { path, why } => fail CliError { why: "$path: $why" },
+        IndexError { why } => fail CliError { why },
+    }
+    let text: str = "indexed ${stats.structures} structures (${stats.residues} residues, ${stats.triplets} triplets) into $out: ${size_text(stats.bytes)} in ${millis_text(stats.elapsed_ns)} ms\n"
+    for line in stats.skipped {
+        text.push("skipped $line\n")
+    }
+    text
+}
+
+/// What `3dgrep query` was asked.
+pub struct QueryArgs {
+    pub index: str,
+    pub structure: str,
+    pub residues: Option<str>,
+    pub ligand: Option<str>,
+    pub radius: f64 = 5.0,
+    pub max_rmsd: f64 = 1.5,
+    pub tolerance: f64 = 1.25,
+    pub group: bool = false,
+    pub max_hits: u64 = 50,
+}
+
+/// A finished query: the motif, what was found, and how long the search took.
+pub struct QueryRun {
+    pub query: MotifQuery,
+    pub report: SearchReport,
+    /// Time spent opening the index and searching it, by `std.sys.Clock`.
+    pub elapsed_ns: u64,
+}
+
+/// The search options `args` ask for.
+pub fn search_options(args: QueryArgs) -> SearchOptions {
+    let opts = SearchOptions.new()
+    opts.mode = if args.group { .Group } else { .Exact }
+    opts.tolerance = args.tolerance
+    opts.max_rmsd = args.max_rmsd
+    opts.max_hits = args.max_hits
+    opts
+}
+
+/// The motif source `args` name: exactly one of `--residues` and `--ligand`.
+pub fn motif_source(args: QueryArgs) -> MotifSource fails { CliError } {
+    match (args.residues, args.ligand) {
+        (.Some(selectors), .None) => .Residues { selectors: selectors.clone() },
+        (.None, .Some(het_id)) => .Ligand { het_id: het_id.clone(), radius: args.radius },
+        (.Some(_), .Some(_)) => fail CliError { why: "give either --residues or --ligand, not both" },
+        (.None, .None) => fail CliError { why: "name the motif with --residues A:57,A:102,A:195 or --ligand HET" },
+    }
+}
+
+/// `3dgrep query`: reads the motif from its structure file and searches the index.
+pub fn exec_query(args: QueryArgs) -> QueryRun needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let source = motif_source(args)?
+    let query = try { load_motif(args.structure, source)? } catch {
+        StoreError { path, why } => fail CliError { why: "$path: $why" },
+        QueryError { why } => fail CliError { why },
+    }
+    let started = std.sys.Clock.now()
+    let report = try { search_index_file(args.index, query, search_options(args))? } catch {
+        StoreError { path, why } => fail CliError { why: "$path: $why" },
+        IndexError { why } => fail CliError { why: "${args.index}: $why" },
+        QueryError { why } => fail CliError { why },
+    }
+    let elapsed_ns = std.sys.Clock.now() - started
+    QueryRun { query, report, elapsed_ns }
+}
+
+priv fn print_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 2,
+    }
+}
+
+priv fn print_error(why: str) -> u8 needs { std.sys.Stdio } {
+    let _sent: bool = try {
+        std.sys.Stdio.write_err_bytes("3dgrep: $why\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    2
+}
+
+/// Runs one command. Exit status follows grep: 0 when something was found (or written), 1 when a
+/// query found nothing, 2 on an error.
+pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    match move cmd {
+        .Index { dir, out, min_dist, max_dist, groups } => {
+            let done = try exec_index(dir, out, BuildOptions { min_dist, max_dist, groups })
+            match done {
+                .Ok(text) => print_out(text),
+                .Err(e) => print_error(e.why),
+            }
+        },
+        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, json, tui } => {
+            if json && tui { return print_error("--json and --tui cannot be combined") }
+            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits })
+            match done {
+                .Err(e) => print_error(e.why),
+                .Ok(found) => {
+                    let status: u8 = if found.report.hits.len() > 0 { 0 } else { 1 }
+                    if json {
+                        let sent = print_out(render_json(found.query, found.report, found.elapsed_ns))
+                        if sent != 0 { sent } else { status }
+                    } else if tui {
+                        let query_id = found.query.id.clone()
+                        match move found {
+                            QueryRun { query: _, report, elapsed_ns: _ } => match move report {
+                                SearchReport { hits, .. } => {
+                                    if run_viewer(query_id, move hits) != 0 { 2 } else { status }
+                                },
+                            },
+                        }
+                    } else {
+                        let sent = print_out(render_text(found.query, found.report, found.elapsed_ns))
+                        if sent != 0 { sent } else { status }
+                    }
+                },
+            }
+        },
+        .Mcp { index, root } => {
+            // A server that cannot read its index would answer every call with the same error:
+            // say so once, on stderr, before speaking the protocol.
+            let unreadable: Option<str> = try {
+                let _ = summarize_index(index)?
+                .None
+            } catch {
+                StoreError { path, why } => .Some("$path: $why"),
+                IndexError { why } => .Some("$index: $why"),
+            }
+            if unreadable is .Some(why) { return print_error(why) }
+            match try serve_mcp(McpConfig { index, root }) {
+                .Ok(_) => 0,
+                .Err(e) => print_error(e.why),
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+    } {
+        let cmd: Cmd = try {
+            cli.parse_versioned<Cmd>("3dgrep", VERSION, std.os.args())?
+        } catch {
+            u => return cli.report(u),
+        }
+        run(move cmd)
+    }
+}

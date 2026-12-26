@@ -1,0 +1,364 @@
+/// The MCP server: three read-only tools over stdio, so an agent can search local structures
+/// without the structures leaving the machine.
+///
+/// Every structure path in a tool call is read through `load_motif_guarded`: regular files only,
+/// and with `--root DIR` only files that really sit inside `DIR`, reached without following a
+/// single symbolic link. The checks themselves live in `store.blood` (`read_file_inside`).
+///
+/// Capability invariant: a tool call runs under `needs { std.sys.Fs }` and nothing else, and the
+/// serving loop adds only `std.sys.Stdio`. No function in this file names a network, HTTP,
+/// process or environment capability, so the compiler rejects any path from a tool call to an
+/// outbound request. Not even a clock is needed: results carry no timings.
+namespace grep3d
+
+pub const MCP_SERVER_NAME: str = "3dgrep"
+
+/// How many hits a tool reports when the caller does not say.
+pub const MCP_DEFAULT_HITS: u64 = 20
+
+/// The most hits one tool call may ask for.
+pub const MCP_MAX_HITS: u64 = 200
+
+/// What the server was started with.
+pub struct McpConfig {
+    /// The index file every search tool reads.
+    pub index: str,
+    /// When set, structure paths in tool calls must stay inside this folder, and no symbolic
+    /// link below it is followed (`read_file_inside` in `store.blood`).
+    pub root: Option<str> = .None,
+}
+
+/// Arguments of `search_3d_motif`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchMotifArgs {
+    pub structure: str,
+    pub residues: str,
+    pub max_rmsd: Option<f64> = .None,
+    pub tolerance: Option<f64> = .None,
+    pub group: Option<bool> = .None,
+    pub max_hits: Option<u64> = .None,
+}
+
+/// Arguments of `search_ligand_pocket`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchPocketArgs {
+    pub structure: str,
+    pub ligand: str,
+    pub radius: Option<f64> = .None,
+    pub max_rmsd: Option<f64> = .None,
+    pub tolerance: Option<f64> = .None,
+    pub group: Option<bool> = .None,
+    pub max_hits: Option<u64> = .None,
+}
+
+/// Arguments of `superimpose_motifs`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SuperimposeArgs {
+    pub mobile_structure: str,
+    pub mobile_residues: str,
+    pub target_structure: str,
+    pub target_residues: str,
+}
+
+/// What the two search tools answer.
+@derive(std.Json)
+pub struct McpSearchOut {
+    pub query: str,
+    pub residues: Vec<str>,
+    pub hits: Vec<HitJson>,
+    pub total_hits: u64,
+    pub probes: u64,
+    pub seeds: u64,
+    pub voted_structures: u64,
+    pub candidates: u64,
+    pub truncated: bool,
+}
+
+/// What `superimpose_motifs` answers. `rotation` is row-major 3×3 and, with `translation`, maps
+/// mobile coordinates onto the target: `x' = R·x + t`.
+@derive(std.Json)
+pub struct McpSuperposeOut {
+    pub mobile: str,
+    pub target: str,
+    pub rmsd: f64,
+    pub max_dist_dev: f64,
+    pub seq_identity: f64,
+    pub rotation: Vec<f64>,
+    pub translation: Vec<f64>,
+    pub pairs: Vec<PairJson>,
+}
+
+priv const SEARCH_MOTIF_SCHEMA: str = r#"{
+  "type": "object",
+  "properties": {
+    "structure": { "type": "string", "description": "Path of the mmCIF or PDB file holding the query motif" },
+    "residues": { "type": "string", "description": "Residues of the motif as CHAIN:[NAME]NUMBER, comma separated, for example A:HIS57,A:ASP102,A:SER195" },
+    "max_rmsd": { "type": "number", "description": "Largest CA+CB RMSD of a reported hit in angstrom (default 1.5)" },
+    "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25, which reaches convergently evolved sites; lower it for stricter matches)" },
+    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
+  },
+  "required": ["structure", "residues"],
+  "additionalProperties": false
+}"#
+
+priv const SEARCH_POCKET_SCHEMA: str = r#"{
+  "type": "object",
+  "properties": {
+    "structure": { "type": "string", "description": "Path of the mmCIF or PDB file holding the ligand" },
+    "ligand": { "type": "string", "description": "HET code of the ligand, for example BEN" },
+    "radius": { "type": "number", "description": "Residues with an atom within this many angstrom of the ligand form the pocket (default 5.0)" },
+    "max_rmsd": { "type": "number", "description": "Largest CA+CB RMSD of a reported hit in angstrom (default 1.5)" },
+    "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25)" },
+    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
+  },
+  "required": ["structure", "ligand"],
+  "additionalProperties": false
+}"#
+
+priv const SUPERIMPOSE_SCHEMA: str = r#"{
+  "type": "object",
+  "properties": {
+    "mobile_structure": { "type": "string", "description": "Path of the structure file whose residues are moved" },
+    "mobile_residues": { "type": "string", "description": "Residues to move, as CHAIN:[NAME]NUMBER, comma separated" },
+    "target_structure": { "type": "string", "description": "Path of the structure file the residues are fitted onto" },
+    "target_residues": { "type": "string", "description": "Residues to fit onto, paired with mobile_residues in order" }
+  },
+  "required": ["mobile_structure", "mobile_residues", "target_structure", "target_residues"],
+  "additionalProperties": false
+}"#
+
+/// What a tool says about itself, each text under its own name so none can be swapped for
+/// another at the call.
+priv struct ToolCard {
+    /// The name an agent calls.
+    name: str,
+    /// The short human-readable heading.
+    title: str,
+    /// What the tool does, for the model that decides whether to call it.
+    about: str,
+    /// JSON Schema of the arguments.
+    schema: str,
+}
+
+priv fn read_only_tool(card: ToolCard) -> mcp.Tool fails { mcp.Error } {
+    let parsed = mcp.Schema.parse(card.schema)?
+    mcp.Tool.new(card.name.clone(), card.about.clone(), move parsed)
+        .with_title(card.title.clone())
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        })
+}
+
+/// The three tools the server offers.
+pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let motif = read_only_tool(ToolCard {
+        name: "search_3d_motif",
+        title: "Search a 3D residue motif",
+        about: "Find every place in the local structure index where the named residues occur in the same 3D arrangement, in any order along the chain and in any orientation. Returns hits ranked by CA+CB RMSD with the residue mapping and the rigid transform. Reads local files only.",
+        schema: SEARCH_MOTIF_SCHEMA,
+    })?
+    let pocket = read_only_tool(ToolCard {
+        name: "search_ligand_pocket",
+        title: "Search a ligand binding pocket",
+        about: "Take the residues around a ligand in a local structure file as a motif and find similar pockets in the local structure index. Reads local files only.",
+        schema: SEARCH_POCKET_SCHEMA,
+    })?
+    let fit = read_only_tool(ToolCard {
+        name: "superimpose_motifs",
+        title: "Superimpose two residue motifs",
+        about: "Superpose named residues of one local structure onto named residues of another (CA+CB, proper rotation only) and report RMSD, the largest deviation, sequence identity and the rigid transform. Reads local files only.",
+        schema: SUPERIMPOSE_SCHEMA,
+    })?
+    mcp.Catalog.new(tools: [move motif, move pocket, move fit])?
+}
+
+/// A fresh protocol session offering `mcp_catalog`.
+pub fn mcp_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = mcp_catalog()?
+    mcp.Session.new(mcp.Session.Config.new(MCP_SERVER_NAME.clone(), VERSION.clone()), move catalog)?
+}
+
+priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Option<bool>, max_hits: Option<u64>) -> SearchOptions fails { QueryError } {
+    let opts = SearchOptions.new()
+    opts.max_hits = MCP_DEFAULT_HITS
+    if max_rmsd is .Some(x) { opts.max_rmsd = x }
+    if tolerance is .Some(x) { opts.tolerance = x }
+    if group is .Some(on) && on { opts.mode = .Group }
+    if max_hits is .Some(n) {
+        if n == 0 || n > MCP_MAX_HITS {
+            fail QueryError { why: "max_hits must be between 1 and $MCP_MAX_HITS" }
+        }
+        opts.max_hits = n
+    }
+    opts
+}
+
+priv fn search_out(query: MotifQuery, report: SearchReport) -> McpSearchOut {
+    McpSearchOut {
+        query: query.id.clone(),
+        residues: [r.label() for r in query.residues],
+        hits: [hit_json(h) for h in report.hits],
+        total_hits: report.total_hits,
+        probes: report.probes,
+        seeds: report.seeds,
+        voted_structures: report.voted_structures,
+        candidates: report.candidates,
+        truncated: report.truncated,
+    }
+}
+
+/// The residues `selectors` of the structure file a tool call names, read under the server's
+/// confinement.
+priv fn tool_motif(config: McpConfig, structure: str, selectors: str) -> MotifQuery needs { std.sys.Fs } fails { QueryError } {
+    try { load_motif_guarded(config.root, structure, .Residues { selectors: selectors.clone() })? } catch {
+        StoreError { path: at, why } => fail QueryError { why: "$at: $why" },
+        QueryError { why } => fail QueryError { why },
+    }
+}
+
+priv fn tool_search(config: McpConfig, structure: str, source: MotifSource, opts: SearchOptions) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
+    let query = try { load_motif_guarded(config.root, structure, source)? } catch {
+        StoreError { path: at, why } => fail QueryError { why: "$at: $why" },
+        QueryError { why } => fail QueryError { why },
+    }
+    let report = try { search_index_file(config.index, query, opts)? } catch {
+        StoreError { path: at, why } => fail QueryError { why: "$at: $why" },
+        IndexError { why } => fail QueryError { why: "${config.index}: $why" },
+        QueryError { why } => fail QueryError { why },
+    }
+    search_out(query, report)
+}
+
+/// `search_3d_motif`: hand-picked residues of a structure file against the index.
+pub fn tool_search_motif(config: McpConfig, args: SearchMotifArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
+    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits)?
+    tool_search(config, args.structure, .Residues { selectors: args.residues.clone() }, opts)?
+}
+
+/// `search_ligand_pocket`: the residues around a ligand against the index.
+pub fn tool_search_pocket(config: McpConfig, args: SearchPocketArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
+    let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits)?
+    let radius = match args.radius {
+        .Some(r) => r,
+        .None => DEFAULT_POCKET_RADIUS,
+    }
+    tool_search(config, args.structure, .Ligand { het_id: args.ligand.clone(), radius }, opts)?
+}
+
+/// `superimpose_motifs`: two residue lists, paired in order, fitted CA+CB.
+pub fn tool_superimpose(config: McpConfig, args: SuperimposeArgs) -> McpSuperposeOut needs { std.sys.Fs } fails { QueryError } {
+    let mobile = tool_motif(config, args.mobile_structure, args.mobile_residues)?
+    let target = tool_motif(config, args.target_structure, args.target_residues)?
+    let done = superimpose_motifs(move mobile, move target)?
+    let fit = done.fit.transform
+    let pairs: Vec<PairJson> = []
+    let i: u64 = 0
+    while i < done.mobile.residues.len() {
+        let from = done.mobile.residues[i]
+        let onto = done.target.residues[i]
+        pairs.push(PairJson {
+            query: from.label(),
+            hit: onto.label(),
+            ca_dev: fit.apply(from.ca).dist(onto.ca),
+            cb_dev: fit.apply(from.cb).dist(onto.cb),
+        })
+        i += 1
+    }
+    McpSuperposeOut {
+        mobile: done.mobile.id.clone(),
+        target: done.target.id.clone(),
+        rmsd: done.fit.rmsd,
+        max_dist_dev: done.fit.max_dist_dev,
+        seq_identity: done.seq_identity,
+        rotation: rotation_rows(fit),
+        translation: [fit.shift.x, fit.shift.y, fit.shift.z],
+        pairs,
+    }
+}
+
+priv fn structured_or_error<T: std.Json>(value: T) -> mcp.Tool.Result {
+    match try mcp.Tool.Result.structured<T>(value) {
+        .Ok(result) => result,
+        .Err(e) => mcp.Tool.Result.error(e.message),
+    }
+}
+
+priv fn bad_arguments(tool: str, bad: std.json.Bad) -> mcp.Tool.Result {
+    mcp.Tool.Result.error("$tool: bad arguments: ${bad.format()}")
+}
+
+/// Answers one tool call. Whatever goes wrong (arguments, a missing file, a damaged index) comes
+/// back as an error result the agent can read, never as a crash of the server.
+pub fn handle_tool(config: McpConfig, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if call.name == "search_3d_motif" {
+        let args = match try call.decode<SearchMotifArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return bad_arguments(call.name, bad),
+        }
+        return match try tool_search_motif(config, args) {
+            .Ok(out) => structured_or_error<McpSearchOut>(out),
+            .Err(e) => mcp.Tool.Result.error(e.why),
+        }
+    }
+    if call.name == "search_ligand_pocket" {
+        let args = match try call.decode<SearchPocketArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return bad_arguments(call.name, bad),
+        }
+        return match try tool_search_pocket(config, args) {
+            .Ok(out) => structured_or_error<McpSearchOut>(out),
+            .Err(e) => mcp.Tool.Result.error(e.why),
+        }
+    }
+    if call.name == "superimpose_motifs" {
+        let args = match try call.decode<SuperimposeArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return bad_arguments(call.name, bad),
+        }
+        return match try tool_superimpose(config, args) {
+            .Ok(out) => structured_or_error<McpSuperposeOut>(out),
+            .Err(e) => mcp.Tool.Result.error(e.why),
+        }
+    }
+    mcp.Tool.Result.error("${call.name}: no such tool")
+}
+
+/// Handles one event of the session. Only tool calls need an answer from here; the session
+/// answers the protocol's own requests (initialize, ping, tools/list) by itself.
+pub fn handle_mcp_event(config: McpConfig, mut session: mcp.Session, move event: mcp.Event) needs { std.sys.Fs } {
+    match move event {
+        .CallTool(call) => {
+            let result = handle_tool(config, call)
+            let _ = session.reply_tool(call.id, move result)
+        },
+        _ => (),
+    }
+}
+
+/// Why the server stopped early.
+pub struct McpServeError {
+    pub why: str,
+}
+
+/// Serves MCP on stdin/stdout until the client closes the stream. Standard output carries
+/// protocol messages only.
+pub fn serve_mcp(config: McpConfig) needs { std.sys.Fs, std.sys.Stdio } fails { McpServeError } {
+    try {
+        let session = mcp_session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            handle_mcp_event(config, mut session, move event)
+        }
+    } catch {
+        mcp.Error { message, .. } => fail McpServeError { why: message },
+        mcp.stdio.Error { message, .. } => fail McpServeError { why: message },
+    }
+}

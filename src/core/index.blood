@@ -1,0 +1,427 @@
+/// The index image: one deterministic byte string that holds every structure's residues and
+/// every triplet key with its postings. Pure: this file builds and reads the bytes; getting them
+/// on and off disk is `src/io/store.blood`.
+///
+/// All integers are little-endian. Layout:
+///
+/// ```text
+/// header      128 bytes   magic "3DGIDX02", flags, CA window, counts, section offsets, length
+/// structures  (S+1) x 16  name string id (u64), first residue (u64); last row is a sentinel
+/// residues    R x 72      CA xyz, CB xyz (f64), residue number (i64), chain and name string
+///                         ids (u32), amino acid, insertion code, flags, padding
+/// strings     (N+1) x 8   end-to-end offsets into the string bytes, then the bytes, padded to 8
+/// keys        (K+1) x 16  key (u64), first posting (u64), sorted by key; last row is a sentinel
+/// postings    P x 12      three global residue numbers (u32) in the key's vertex order
+/// ```
+///
+/// The header's CA window is the one queries draw their triplets from. The postings cover a
+/// wider envelope around it (`BuildOptions.envelope_min` to `envelope_max`), so a triplet whose
+/// sides sit just outside the window in one structure and just inside in another is still met.
+///
+/// A reader never decodes the whole image: `IndexView` keeps the bytes (usually a read-only
+/// memory map) and binary-searches the key table in place. Every accessor checks its bounds and
+/// fails with `IndexError` on a damaged image instead of trapping.
+namespace grep3d
+
+/// Why an index image could not be built or read.
+@derive(Show)
+pub struct IndexError {
+    pub why: str,
+}
+
+priv const INDEX_MAGIC: str = "3DGIDX02"
+/// The magic of images written before the 1.5 Å / 1.25 Å bins: same layout, different keys.
+priv const INDEX_MAGIC_V1: str = "3DGIDX01"
+priv const INDEX_HEADER_LEN: u64 = 128
+priv const STRUCTURE_ROW: u64 = 16
+priv const RESIDUE_ROW: u64 = 72
+priv const KEY_ROW: u64 = 16
+priv const POSTING_ROW: u64 = 12
+priv const FLAG_GROUPS: u64 = 1
+priv const RESIDUE_VIRTUAL_CB: u8 = 1
+
+/// What goes into an index.
+@derive(Copy, Show)
+pub struct BuildOptions {
+    /// CA-CA window of query triplets, in Å. The index stores a padded envelope around it.
+    pub min_dist: f64 = DEFAULT_MIN_DIST,
+    pub max_dist: f64 = DEFAULT_MAX_DIST,
+    /// Also store physicochemical-group keys, so queries can match by group. Doubles the size.
+    pub groups: bool = false,
+}
+
+/// Refuses windows the key cannot represent.
+pub fn BuildOptions.validate(opts: BuildOptions) fails { IndexError } {
+    if !(opts.min_dist >= 0.0) || !(opts.max_dist > opts.min_dist) {
+        fail IndexError { why: "the CA-CA window must satisfy 0 <= min < max" }
+    }
+    if opts.max_dist > MAX_INDEXABLE_DIST {
+        fail IndexError { why: "the CA-CA window cannot reach past $MAX_INDEXABLE_DIST Å" }
+    }
+}
+
+/// The shortest CA-CA side of a stored triplet for a window that starts at `min_dist`.
+pub fn envelope_min(min_dist: f64) -> f64 {
+    if min_dist > ENVELOPE_PAD_BELOW { min_dist - ENVELOPE_PAD_BELOW } else { 0.0 }
+}
+
+/// The longest CA-CA side of a stored triplet for a window that ends at `max_dist`.
+pub fn envelope_max(max_dist: f64) -> f64 { max_dist + ENVELOPE_PAD_ABOVE }
+
+/// One structure after hashing: what `encode_index` needs from it.
+pub struct HashedStructure {
+    pub id: str,
+    pub residues: Vec<ResidueFrame>,
+    /// Triplets with residue numbers local to this structure.
+    pub triplets: Vec<Triplet>,
+}
+
+/// Hashes one structure's residues. This is the per-file work the indexer runs in parallel.
+pub fn hash_structure(id: str, move residues: Vec<ResidueFrame>, opts: BuildOptions) -> HashedStructure {
+    let sites: Vec<Site> = [Site.of(r) for r in residues]
+    let triplets: Vec<Triplet> = []
+    let lo = envelope_min(opts.min_dist)
+    let hi = envelope_max(opts.max_dist)
+    enumerate_triplets(sites, .Exact, lo, hi, mut triplets)
+    if opts.groups {
+        enumerate_triplets(sites, .Group, lo, hi, mut triplets)
+    }
+    HashedStructure { id: id.clone(), residues, triplets }
+}
+
+priv struct StringPool {
+    ids: Map<str, u64>,
+    items: Vec<str>,
+}
+
+priv fn intern(mut pool: StringPool, s: str) -> u64 {
+    if pool.ids.lookup(s) is .Some(id) { return id }
+    let id = pool.items.len()
+    pool.ids.insert(s.clone(), id)
+    pool.items.push(s.clone())
+    id
+}
+
+/// Builds the index image of `parts`. The result depends only on the set of structures and the
+/// options: structures are sorted by id and postings by key, so any input order, and any
+/// scheduling of the hashing, gives the same bytes.
+pub fn encode_index(move parts: Vec<HashedStructure>, opts: BuildOptions) -> std.bytes.Bytes fails { IndexError } {
+    opts.validate()?
+    parts.sort_by { a, b => a.id.cmp(b.id) }
+    for i in 1..parts.len() {
+        if parts[i].id == parts[i - 1].id {
+            fail IndexError { why: "two structures share the id '${parts[i].id}'" }
+        }
+    }
+    let pool = StringPool { ids: Map.new(), items: [] }
+    let structure_rows = std.bytes.Bytes.new()
+    let residue_rows = std.bytes.Bytes.new()
+    let postings: Vec<Triplet> = []
+    let n_residues: u64 = 0
+    for part in parts {
+        let first = n_residues
+        if first + part.residues.len() > 0xffff_ffff {
+            fail IndexError { why: "an index holds at most 4294967295 residues" }
+        }
+        structure_rows.push_u64_le(intern(mut pool, part.id))
+        structure_rows.push_u64_le(first)
+        for r in part.residues {
+            residue_rows.push_u64_le(r.ca.x.to_bits())
+            residue_rows.push_u64_le(r.ca.y.to_bits())
+            residue_rows.push_u64_le(r.ca.z.to_bits())
+            residue_rows.push_u64_le(r.cb.x.to_bits())
+            residue_rows.push_u64_le(r.cb.y.to_bits())
+            residue_rows.push_u64_le(r.cb.z.to_bits())
+            residue_rows.push_u64_le(r.res_seq.to_u64())
+            residue_rows.push_u32_le(intern(mut pool, r.chain).to_u32())
+            residue_rows.push_u32_le(intern(mut pool, r.res_name).to_u32())
+            residue_rows.push_byte(r.aa)
+            residue_rows.push_byte(r.ins_code)
+            residue_rows.push_byte(if r.virtual_cb { RESIDUE_VIRTUAL_CB } else { 0 })
+            for _ in 0..5 { residue_rows.push_byte(0) }
+        }
+        let base = first.to_u32()
+        for t in part.triplets {
+            postings.push(Triplet { key: t.key, a: t.a + base, b: t.b + base, c: t.c + base })
+        }
+        n_residues += part.residues.len()
+    }
+    // Sentinel row: where the residues of a structure past the last one would start.
+    structure_rows.push_u64_le(0)
+    structure_rows.push_u64_le(n_residues)
+
+    postings.sort()
+    let key_rows = std.bytes.Bytes.new()
+    let posting_rows = std.bytes.Bytes.new()
+    let n_keys: u64 = 0
+    for p in 0..postings.len() {
+        let t = postings[p]
+        if p == 0 || postings[p - 1].key != t.key {
+            key_rows.push_u64_le(t.key.bits)
+            key_rows.push_u64_le(p)
+            n_keys += 1
+        }
+        posting_rows.push_u32_le(t.a)
+        posting_rows.push_u32_le(t.b)
+        posting_rows.push_u32_le(t.c)
+    }
+    key_rows.push_u64_le(0xffff_ffff_ffff_ffff)
+    key_rows.push_u64_le(postings.len())
+
+    let string_offsets = std.bytes.Bytes.new()
+    let string_bytes = std.bytes.Bytes.new()
+    string_offsets.push_u64_le(0)
+    for s in pool.items {
+        string_bytes.push_str(s)
+        string_offsets.push_u64_le(string_bytes.len())
+    }
+    while string_bytes.len() % 8 != 0 { string_bytes.push_byte(0) }
+
+    let off_structures = INDEX_HEADER_LEN
+    let off_residues = off_structures + structure_rows.len()
+    let off_string_offsets = off_residues + residue_rows.len()
+    let off_string_bytes = off_string_offsets + string_offsets.len()
+    let off_keys = off_string_bytes + string_bytes.len()
+    let off_postings = off_keys + key_rows.len()
+    let total = off_postings + posting_rows.len()
+
+    let out = std.bytes.Bytes.new()
+    out.reserve(total)
+    out.push_str(INDEX_MAGIC)
+    out.push_u64_le(if opts.groups { FLAG_GROUPS } else { 0 })
+    out.push_u64_le(opts.min_dist.to_bits())
+    out.push_u64_le(opts.max_dist.to_bits())
+    out.push_u64_le(parts.len())
+    out.push_u64_le(n_residues)
+    out.push_u64_le(pool.items.len())
+    out.push_u64_le(n_keys)
+    out.push_u64_le(postings.len())
+    out.push_u64_le(off_structures)
+    out.push_u64_le(off_residues)
+    out.push_u64_le(off_string_offsets)
+    out.push_u64_le(off_string_bytes)
+    out.push_u64_le(off_keys)
+    out.push_u64_le(off_postings)
+    out.push_u64_le(total)
+    out.push_bytes(structure_rows.view_of())
+    out.push_bytes(residue_rows.view_of())
+    out.push_bytes(string_offsets.view_of())
+    out.push_bytes(string_bytes.view_of())
+    out.push_bytes(key_rows.view_of())
+    out.push_bytes(posting_rows.view_of())
+    out
+}
+
+/// A half-open range of row numbers.
+@derive(Copy, Eq, Show)
+pub struct RowRange {
+    pub from: u64,
+    pub to: u64,
+}
+
+/// A read-only window onto an index image. Holds the bytes; decodes rows on demand.
+pub struct IndexView {
+    pub data: [u8],
+    /// True when the index also holds physicochemical-group keys.
+    pub groups: bool,
+    pub min_dist: f64,
+    pub max_dist: f64,
+    pub n_structures: u64,
+    pub n_residues: u64,
+    pub n_strings: u64,
+    pub n_keys: u64,
+    pub n_postings: u64,
+    priv off_structures: u64,
+    priv off_residues: u64,
+    priv off_string_offsets: u64,
+    priv off_string_bytes: u64,
+    priv off_keys: u64,
+    priv off_postings: u64,
+}
+
+/// Checks that `rows` rows of `row` bytes starting at `off` lie inside an image of `len` bytes.
+priv fn section_fits(off: u64, rows: u64, row: u64, len: u64) -> bool {
+    off <= len && rows <= (len - off) / row
+}
+
+/// Opens an index image, checking the header and that every section lies inside `data`.
+pub fn IndexView.open(data: [u8]) -> IndexView fails { IndexError } {
+    if data.len < INDEX_HEADER_LEN {
+        fail IndexError { why: "not a 3dgrep index: shorter than its header" }
+    }
+    if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V1)) {
+        fail IndexError { why: "this index was written by an older 3dgrep whose keys no longer match: rebuild it with `3dgrep index`" }
+    }
+    if !std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC)) {
+        fail IndexError { why: "not a 3dgrep index: wrong magic" }
+    }
+    let flags = std.bytes.load_u64_le(data, 8)
+    let view = IndexView {
+        data,
+        groups: flags & FLAG_GROUPS != 0,
+        min_dist: std.f64.from_bits(std.bytes.load_u64_le(data, 16)),
+        max_dist: std.f64.from_bits(std.bytes.load_u64_le(data, 24)),
+        n_structures: std.bytes.load_u64_le(data, 32),
+        n_residues: std.bytes.load_u64_le(data, 40),
+        n_strings: std.bytes.load_u64_le(data, 48),
+        n_keys: std.bytes.load_u64_le(data, 56),
+        n_postings: std.bytes.load_u64_le(data, 64),
+        off_structures: std.bytes.load_u64_le(data, 72),
+        off_residues: std.bytes.load_u64_le(data, 80),
+        off_string_offsets: std.bytes.load_u64_le(data, 88),
+        off_string_bytes: std.bytes.load_u64_le(data, 96),
+        off_keys: std.bytes.load_u64_le(data, 104),
+        off_postings: std.bytes.load_u64_le(data, 112),
+    }
+    let len = data.len
+    if std.bytes.load_u64_le(data, 120) != len {
+        fail IndexError { why: "index is truncated or has trailing bytes" }
+    }
+    // Row counts are bounded by the image length before any `+ 1`, so nothing below can wrap.
+    if view.n_structures >= len || view.n_strings >= len || view.n_keys >= len {
+        fail IndexError { why: "index header holds impossible counts" }
+    }
+    let ok = section_fits(view.off_structures, view.n_structures + 1, STRUCTURE_ROW, len)
+        && section_fits(view.off_residues, view.n_residues, RESIDUE_ROW, len)
+        && section_fits(view.off_string_offsets, view.n_strings + 1, 8, len)
+        && view.off_string_bytes <= len
+        && section_fits(view.off_keys, view.n_keys + 1, KEY_ROW, len)
+        && section_fits(view.off_postings, view.n_postings, POSTING_ROW, len)
+    if !ok {
+        fail IndexError { why: "index sections do not fit inside the file" }
+    }
+    if !std.f64.is_finite(view.min_dist) || !std.f64.is_finite(view.max_dist) {
+        fail IndexError { why: "index header holds a CA window that is not finite" }
+    }
+    view
+}
+
+/// String `id` of the pool.
+priv fn IndexView.string(v: IndexView, id: u64) -> str fails { IndexError } {
+    if id >= v.n_strings {
+        fail IndexError { why: "index is damaged: string $id does not exist" }
+    }
+    let from = std.bytes.load_u64_le(v.data, v.off_string_offsets + id * 8)
+    let to = std.bytes.load_u64_le(v.data, v.off_string_offsets + id * 8 + 8)
+    let room = v.data.len - v.off_string_bytes
+    if from > to || to > room {
+        fail IndexError { why: "index is damaged: string $id points outside the pool" }
+    }
+    let bytes = v.data[(v.off_string_bytes + from)..(v.off_string_bytes + to)]
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail IndexError { why: "index is damaged: string $id is not UTF-8" },
+    }
+}
+
+/// The id of structure `s`.
+pub fn IndexView.structure_id(v: IndexView, s: u64) -> str fails { IndexError } {
+    if s >= v.n_structures {
+        fail IndexError { why: "structure $s does not exist" }
+    }
+    v.string(std.bytes.load_u64_le(v.data, v.off_structures + s * STRUCTURE_ROW))?
+}
+
+/// The global residue numbers that belong to structure `s`.
+pub fn IndexView.structure_residues(v: IndexView, s: u64) -> RowRange fails { IndexError } {
+    if s >= v.n_structures {
+        fail IndexError { why: "structure $s does not exist" }
+    }
+    let from = std.bytes.load_u64_le(v.data, v.off_structures + s * STRUCTURE_ROW + 8)
+    let to = std.bytes.load_u64_le(v.data, v.off_structures + (s + 1) * STRUCTURE_ROW + 8)
+    if from > to || to > v.n_residues {
+        fail IndexError { why: "index is damaged: structure $s has an impossible residue range" }
+    }
+    RowRange { from, to }
+}
+
+/// The structure that global residue `g` belongs to.
+pub fn IndexView.structure_of(v: IndexView, g: u64) -> u64 fails { IndexError } {
+    if g >= v.n_residues || v.n_structures == 0 {
+        fail IndexError { why: "index is damaged: residue $g does not exist" }
+    }
+    // The last structure whose first residue is at or before g.
+    let lo: u64 = 0
+    let hi: u64 = v.n_structures
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.load_u64_le(v.data, v.off_structures + mid * STRUCTURE_ROW + 8) <= g { lo = mid } else { hi = mid }
+    }
+    let range = v.structure_residues(lo)?
+    if g < range.from || g >= range.to {
+        fail IndexError { why: "index is damaged: residue $g lies in no structure" }
+    }
+    lo
+}
+
+/// The hashing view of global residue `g`: amino acid, CA and CB.
+pub fn IndexView.site(v: IndexView, g: u64) -> Site fails { IndexError } {
+    if g >= v.n_residues {
+        fail IndexError { why: "index is damaged: residue $g does not exist" }
+    }
+    let at = v.off_residues + g * RESIDUE_ROW
+    let site = Site {
+        aa: v.data[at + 64],
+        ca: Vec3 {
+            x: std.f64.from_bits(std.bytes.load_u64_le(v.data, at)),
+            y: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 8)),
+            z: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 16)),
+        },
+        cb: Vec3 {
+            x: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 24)),
+            y: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 32)),
+            z: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 40)),
+        },
+    }
+    if !site.ca.is_finite() || !site.cb.is_finite() {
+        fail IndexError { why: "index is damaged: residue $g has a coordinate that is not finite" }
+    }
+    site
+}
+
+/// The label of global residue `g`, e.g. `A:HIS57`.
+pub fn IndexView.residue_label(v: IndexView, g: u64) -> str fails { IndexError } {
+    if g >= v.n_residues {
+        fail IndexError { why: "index is damaged: residue $g does not exist" }
+    }
+    let at = v.off_residues + g * RESIDUE_ROW
+    let seq = std.bytes.load_u64_le(v.data, at + 48).to_i64()
+    let chain = v.string(std.bytes.load_u32_le(v.data, at + 56).to_u64())?
+    let name = v.string(std.bytes.load_u32_le(v.data, at + 60).to_u64())?
+    let out: str = "$chain:$name$seq"
+    let ins = v.data[at + 65]
+    if ins > ' ' && ins < 127 { out.push_byte(ins) }
+    out
+}
+
+/// The postings of `key`: an empty range when the key is not in the index.
+pub fn IndexView.postings(v: IndexView, key: TripletKey) -> RowRange fails { IndexError } {
+    let lo: u64 = 0
+    let hi: u64 = v.n_keys
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.load_u64_le(v.data, v.off_keys + mid * KEY_ROW) < key.bits { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= v.n_keys || std.bytes.load_u64_le(v.data, v.off_keys + lo * KEY_ROW) != key.bits {
+        return RowRange { from: 0, to: 0 }
+    }
+    let from = std.bytes.load_u64_le(v.data, v.off_keys + lo * KEY_ROW + 8)
+    let to = std.bytes.load_u64_le(v.data, v.off_keys + (lo + 1) * KEY_ROW + 8)
+    if from > to || to > v.n_postings {
+        fail IndexError { why: "index is damaged: a key has an impossible posting range" }
+    }
+    RowRange { from, to }
+}
+
+/// Posting `p`: three global residue numbers in the vertex order of `key`.
+pub fn IndexView.posting(v: IndexView, key: TripletKey, p: u64) -> Triplet fails { IndexError } {
+    if p >= v.n_postings {
+        fail IndexError { why: "index is damaged: posting $p does not exist" }
+    }
+    let at = v.off_postings + p * POSTING_ROW
+    Triplet {
+        key,
+        a: std.bytes.load_u32_le(v.data, at),
+        b: std.bytes.load_u32_le(v.data, at + 4),
+        c: std.bytes.load_u32_le(v.data, at + 8),
+    }
+}

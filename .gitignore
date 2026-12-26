@@ -1,0 +1,31 @@
+# Blood build cache and code database
+.blood/
+
+# Compiled binaries (`blood build -o 3dgrep`, and the package's default name)
+/3dgrep
+/grep3d
+*.exe
+*.dll
+*.lib
+*.exp
+*.o
+*.obj
+
+# Windows debug symbols share their extension with PDB structure files, so only the ones a
+# build drops next to the binary are ignored: a structure in a subfolder such as testdata/ is
+# still tracked.
+/*.pdb
+
+# Index outputs of `3dgrep index`
+*.3dg
+*.idx
+*.db
+
+# Temporary test and smoke-test artifacts
+*.tmp
+*.log
+/tmp/
+/scratch/
+
+# macOS
+.DS_Store

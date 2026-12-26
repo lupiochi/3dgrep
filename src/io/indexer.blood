@@ -1,0 +1,92 @@
+/// The indexing pipeline: read structure files, parse and hash them in parallel, write one index.
+///
+/// Files are read in batches on the calling task; parsing and hashing, which is where the time
+/// goes, runs on every worker through `std.tasks.par_map`. The workers get bytes and return
+/// values, so they need no capability at all.
+namespace grep3d
+
+/// One file's worth of work for a worker: everything it needs, nothing shared.
+pub struct IndexJob {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub opts: BuildOptions,
+}
+
+/// What a worker made of one file.
+pub enum JobOutcome {
+    Hashed { part: HashedStructure },
+    /// The file was not indexed; `why` says what was wrong with it.
+    Skipped { path: str, why: str },
+}
+
+/// Parses and hashes one file. Pure: this is the function the workers run.
+pub fn run_index_job(job: IndexJob) -> JobOutcome {
+    let id = structure_id_of(job.path)
+    let parsed = try parse_structure(id, job.data)
+    match parsed {
+        .Err(e) => .Skipped { path: job.path.clone(), why: "line ${e.line}: ${e.why}" },
+        .Ok(structure) => {
+            if structure.residues.len() < 3 {
+                return .Skipped { path: job.path.clone(), why: "fewer than 3 amino-acid residues" }
+            }
+            .Hashed { part: hash_structure(structure.id, structure.residues.clone(), job.opts) }
+        },
+    }
+}
+
+/// What an indexing run did.
+pub struct IndexStats {
+    pub structures: u64,
+    pub residues: u64,
+    pub triplets: u64,
+    /// Size of the index file in bytes.
+    pub bytes: u64,
+    /// One `path: reason` line per file that was left out.
+    pub skipped: Vec<str>,
+    /// Wall time of the run in nanoseconds, by `std.sys.Clock`.
+    pub elapsed_ns: u64,
+}
+
+priv const INDEX_BATCH: u64 = 64
+
+/// Indexes every structure file directly inside `dir` and writes the index to `out`.
+///
+/// A file that cannot be parsed is skipped and reported, not fatal. The index bytes depend only
+/// on the files and `opts`, never on worker count or scheduling.
+pub fn index_directory(dir: str, out: str, opts: BuildOptions) -> IndexStats needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { StoreError, IndexError } {
+    opts.validate()?
+    let started = std.sys.Clock.now()
+    let paths = list_structure_files(dir)?
+    let stats = IndexStats { structures: 0, residues: 0, triplets: 0, bytes: 0, skipped: [], elapsed_ns: 0 }
+    let parts: Vec<HashedStructure> = []
+    let next: u64 = 0
+    while next < paths.len() {
+        let end = if next + INDEX_BATCH < paths.len() { next + INDEX_BATCH } else { paths.len() }
+        let jobs: Vec<IndexJob> = []
+        for i in next..end {
+            let read = try read_file(paths[i])
+            match read {
+                .Ok(data) => jobs.push(IndexJob { path: paths[i].clone(), data, opts }),
+                .Err(e) => stats.skipped.push("${e.path}: ${e.why}"),
+            }
+        }
+        let outcomes = std.tasks.par_map(jobs) { job => run_index_job(job) }
+        for outcome in move outcomes {
+            match move outcome {
+                .Hashed { part } => {
+                    stats.structures += 1
+                    stats.residues += part.residues.len()
+                    stats.triplets += part.triplets.len()
+                    parts.push(part)
+                },
+                .Skipped { path, why } => stats.skipped.push("$path: $why"),
+            }
+        }
+        next = end
+    }
+    let image = encode_index(move parts, opts)?
+    stats.bytes = image.len()
+    save_index(out, move image)?
+    stats.elapsed_ns = std.sys.Clock.now() - started
+    stats
+}

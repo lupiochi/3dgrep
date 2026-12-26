@@ -1,0 +1,711 @@
+namespace grep3d
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// Hashes and encodes `structures` the way the indexer does for files, `hash_structure` on each
+/// and one `encode_index` over all, without a file system or a worker pool.
+priv fn build_index(structures: Vec<MotifQuery>, opts: BuildOptions) -> std.bytes.Bytes fails { IndexError } {
+    let parts: Vec<HashedStructure> = []
+    for s in structures {
+        parts.push(hash_structure(s.id, s.residues.clone(), opts))
+    }
+    encode_index(move parts, opts)?
+}
+
+/// True when some three residues of `pocket` have all their CA-CA distances inside `[lo, hi]`.
+priv fn has_triple_within(pocket: [ResidueFrame], lo: f64, hi: f64) -> bool {
+    let n = pocket.len
+    for x in 0..n {
+        for y in (x + 1)..n {
+            let xy = pocket[x].ca.dist(pocket[y].ca)
+            if xy < lo || xy > hi { continue }
+            for z in (y + 1)..n {
+                let xz = pocket[x].ca.dist(pocket[z].ca)
+                let yz = pocket[y].ca.dist(pocket[z].ca)
+                if xz >= lo && xz <= hi && yz >= lo && yz <= hi { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A residue with its CA at `ca` and its CB 1.53 Å away along `cb_dir`.
+priv fn placed_frame(name: str, seq: i64, ca: Vec3, cb_dir: Vec3) -> ResidueFrame {
+    let c = ca.add(Vec3.new(0.0, -1.52, 0.0))
+    ResidueFrame {
+        chain: "A",
+        res_seq: seq,
+        ins_code: ' ',
+        res_name: name.clone(),
+        aa: aa_index(name),
+        n: ca.add(Vec3.new(-1.46, 0.0, 0.0)),
+        ca,
+        c,
+        o: c.add(Vec3.new(0.0, 0.0, -1.23)),
+        cb: ca.add(cb_dir.scale(1.53 / cb_dir.norm())),
+        virtual_cb: false,
+    }
+}
+
+/// A fixed four-residue site: HIS 1, ASP 2, `third` 3, LEU 4. Every CA-CA distance is 6-8.4 Å.
+priv fn fixed_site(third: str) -> Vec<ResidueFrame> {
+    [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("ASP", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame(third, 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0)),
+        placed_frame("LEU", 4, Vec3.new(4.0, 3.0, 5.0), Vec3.new(0.6, 0.8, 0.0)),
+    ]
+}
+
+priv fn fixed_motion() -> Rigid {
+    Rigid { rot: Mat3.from_quat(0.3, 0.5, -0.2, 0.7), shift: Vec3.new(120.0, -45.0, 300.0) }
+}
+
+/// The position of the first hit in `id`, if there is one.
+priv fn first_hit_in(report: SearchReport, id: str) -> Option<u64> {
+    for i in 0..report.hits.len() {
+        if report.hits[i].structure_id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// True when every query residue is matched to the residue with its own label.
+priv fn maps_onto_itself(hit: MotifHit) -> bool {
+    for m in hit.matches {
+        if m.query_label != m.hit_label { return false }
+    }
+    true
+}
+
+/// How a search ended, for tests that expect a refusal.
+priv fn search_outcome(index: IndexView, query: MotifQuery, opts: SearchOptions) -> str {
+    try { let r = search(index, query, opts)?; "hits ${r.hits.len()}" } catch {
+        QueryError { why: _ } => "query error",
+        IndexError { why: _ } => "index error",
+    }
+}
+
+/// `pocket` with every residue moved to chain `chain`.
+priv fn on_chain(pocket: Vec<ResidueFrame>, chain: str) -> Vec<ResidueFrame> {
+    [ResidueFrame { chain: chain.clone(), ..r } for r in pocket]
+}
+
+/// True when two hits are the same answer: same structure, RMSDs within `slack`, and every
+/// query residue (found by its label, whatever position it was given in) on the same residue.
+priv fn same_hit(a: MotifHit, b: MotifHit, slack: f64) -> bool {
+    if a.structure_id != b.structure_id || a.matches.len() != b.matches.len() { return false }
+    if (a.rmsd - b.rmsd).abs() > slack { return false }
+    for m in a.matches {
+        let agreed = for o in b.matches {
+            if o.query_label == m.query_label { break o.hit_label == m.hit_label }
+        } else { false }
+        if !agreed { return false }
+    }
+    true
+}
+
+priv fn store_u64_le(mut data: Vec<u8>, at: u64, value: u64) {
+    for i in 0..8 {
+        data[at + i] = ((value >> (8 * i)) & 255).to_u8()
+    }
+}
+
+// ---- search ---------------------------------------------------------------------------------
+//
+// The property tests below draw their input from `std.tape.fresh(seed)` instead of taking a
+// `std.Tape` parameter: a tape parameter pins a test to the VM, whose 64 MiB budget a full search
+// outgrows, while a seed parameter lets it run natively. A seed whose pocket cannot be used
+// returns early.
+
+test "test_se3_invariance: search finds a rotated, shifted and reordered pocket and maps it onto itself" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(3, 8)
+    let pocket = gen_pocket(mut t, n, 3)
+    // The index only holds triplets inside its CA-CA window; a pocket needs one to be found.
+    if !has_triple_within(pocket, 3.2, 13.8) { return }
+    let motion = gen_rigid(mut t)
+    let decoy1 = gen_pocket(mut t, n + 2, 3)
+    let decoy2 = moved_pocket(gen_pocket(mut t, n + 2, 3), gen_rigid(mut t))
+    let structures: Vec<MotifQuery> = [
+        MotifQuery { id: "decoy1", residues: decoy1 },
+        MotifQuery { id: "target", residues: moved_pocket(pocket, motion) },
+        MotifQuery { id: "decoy2", residues: decoy2 },
+    ]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let opts = SearchOptions.new()
+
+    let report = search(index, MotifQuery { id: "query", residues: pocket.clone() }, opts)?
+    assert report.hits.len() >= 1
+    assert report.seeds >= 1 && report.voted_structures >= 1 && report.candidates >= 1
+    let top = report.hits[0]
+    assert top.structure_id == "target"
+    assert top.rmsd < 1.0e-4
+    assert top.max_dist_dev < 1.0e-4
+    assert top.seq_identity == 1.0
+    assert top.votes >= 1
+    assert top.matches.len() == n
+    assert (top.transform.rot.det() - 1.0).abs() < 1.0e-9
+    // The exact identity mapping, and the motion itself, are recovered.
+    for i in 0..n {
+        let m = top.matches[i]
+        assert m.query_index == i
+        assert m.query_label == pocket[i].label()
+        assert m.hit_label == pocket[i].label()
+        assert m.query_ca.dist(m.hit_ca) < 1.0e-4
+        assert m.query_cb.dist(m.hit_cb) < 1.0e-4
+        assert top.transform.apply(pocket[i].n).dist(motion.apply(pocket[i].n)) < 1.0e-4
+        assert top.transform.apply(pocket[i].o).dist(motion.apply(pocket[i].o)) < 1.0e-4
+    }
+
+    // Order independence: the same residues handed over in another order, from another place.
+    let elsewhere = gen_rigid(mut t)
+    let reordered = shuffled_pocket(mut t, moved_pocket(pocket, elsewhere))
+    let again = search(index, MotifQuery { id: "query", residues: reordered }, opts)?
+    assert again.hits.len() >= 1
+    let best = again.hits[0]
+    assert best.structure_id == "target"
+    assert best.rmsd < 1.0e-4
+    assert maps_onto_itself(best)
+    assert best.matches.len() == n
+    assert again.seeds == report.seeds
+    assert again.voted_structures == report.voted_structures
+}
+
+test "test_chirality_rejection: search never reports a mirror image as a match of the original" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(3, 8)
+    let first = t.pick(20)
+    // No two residues share an amino acid, so the only possible mapping is residue i onto i.
+    let pocket = with_distinct_types(gen_pocket(mut t, n, 3), first)
+    if !has_triple_within(pocket, 3.2, 13.8) { return }
+    let points = frame_points(pocket, .CaCb)
+    let count = points.len().to_f64()
+    let c3 = smallest_scatter_eigenvalue(points)
+    // A pocket flat to within 0.1 Å is its own mirror image: nothing to reject.
+    if !(c3 / count > 0.01) { return }
+    let expected = 2.0 * (c3 / count).sqrt()
+    let mirror = mirrored_pocket(pocket)
+    let sites = sites_of(pocket)
+    let all: Vec<Triplet> = []
+    enumerate_triplets(sites, .Exact, 0.0, MAX_INDEXABLE_DIST, mut all)
+    for tr in all {
+        if handedness(sites[tr.a.to_u64()], sites[tr.b.to_u64()], sites[tr.c.to_u64()]) == 0.0 { return }
+    }
+    let query = MotifQuery { id: "query", residues: pocket.clone() }
+
+    // 1. A strict lookup: same amino acids, same six distances in every triplet, yet not one
+    //    key of the mirror image is met, because the handedness bit differs.
+    let strict_image = build_index([MotifQuery { id: "mirror", residues: mirror.clone() }], BuildOptions {})?
+    let strict_index = IndexView.open(strict_image.view_of())?
+    assert strict_index.n_postings >= 1
+    let strict = SearchOptions.new()
+    strict.tolerance = 0.0
+    let none = search(strict_index, query, strict)?
+    assert none.probes >= 1
+    assert none.seeds == 0
+    assert none.hits.len() == 0
+
+    // 2. The tolerant search, with the mirror image moved somewhere else. Whatever comes back
+    //    carries the true cost of a mirror image under a proper rotation: never 0.0 Å.
+    let motion = gen_rigid(mut t)
+    let moved_mirror = moved_pocket(mirror, motion)
+    let image = build_index([MotifQuery { id: "mirror", residues: moved_mirror.clone() }], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let tolerant = search(index, query, SearchOptions.new())?
+    for h in tolerant.hits {
+        assert (h.transform.rot.det() - 1.0).abs() < 1.0e-9
+        assert h.rmsd > 0.19
+        assert (h.rmsd - expected).abs() < 1.0e-5
+    }
+    // With the limit set below that cost there is no hit at all.
+    let tight = SearchOptions.new()
+    tight.max_rmsd = expected / 2.0
+    let rejected = search(index, query, tight)?
+    assert rejected.hits.len() == 0
+
+    // 3. Control: next to the mirror image, the true copy is found at 0 Å and ranked first.
+    let both = build_index([
+        MotifQuery { id: "mirror", residues: moved_mirror },
+        MotifQuery { id: "target", residues: moved_pocket(pocket, motion) },
+    ], BuildOptions {})?
+    let both_index = IndexView.open(both.view_of())?
+    let found = search(both_index, query, SearchOptions.new())?
+    assert found.hits.len() >= 1
+    assert found.hits[0].structure_id == "target"
+    assert found.hits[0].rmsd < 1.0e-4
+    assert maps_onto_itself(found.hits[0])
+    for h in found.hits {
+        if h.structure_id == "mirror" { assert (h.rmsd - expected).abs() < 1.0e-5 }
+    }
+}
+
+test "test_jitter_recall: search recalls a 0.30 Å-noisy copy whose distances straddle bin boundaries" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(3, 8)
+    let first = t.pick(20)
+    let pocket = with_distinct_types(gen_boundary_pocket(mut t, n), first)
+    let noisy = moved_pocket(jittered_pocket(mut t, pocket, 0.30), gen_rigid(mut t))
+    let decoy1 = gen_pocket(mut t, n + 2, 3)
+    let decoy2 = gen_pocket(mut t, n + 2, 3)
+    let image = build_index([
+        MotifQuery { id: "decoy1", residues: decoy1 },
+        MotifQuery { id: "noisy", residues: noisy },
+        MotifQuery { id: "decoy2", residues: decoy2 },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    // Default options: 1.25 Å distance tolerance, 1.5 Å RMSD limit.
+    let report = search(index, MotifQuery { id: "query", residues: pocket.clone() }, SearchOptions.new())?
+    let at = first_hit_in(report, "noisy")
+    assert at is .Some(_)
+    if at is .Some(i) {
+        let hit = report.hits[i]
+        assert maps_onto_itself(hit)
+        assert hit.matches.len() == n
+        // No atom moved more than 0.30 Å, so the best superposition cannot cost more.
+        assert hit.rmsd <= 0.30 + 1.0e-9
+        assert hit.seq_identity == 1.0
+    }
+}
+
+test "search: hits come back best first, z-scores in step, and max_hits cuts the list" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(4, 7)
+    let first = t.pick(20)
+    let pocket = with_distinct_types(gen_pocket(mut t, n, 3), first)
+    // Room for 0.6 Å of distance change on either side of the index window.
+    if !has_triple_within(pocket, 3.7, 13.3) { return }
+    let exact = moved_pocket(pocket, gen_rigid(mut t))
+    let near = moved_pocket(jittered_pocket(mut t, pocket, 0.15), gen_rigid(mut t))
+    let far = moved_pocket(jittered_pocket(mut t, pocket, 0.30), gen_rigid(mut t))
+    let image = build_index([
+        MotifQuery { id: "far", residues: far },
+        MotifQuery { id: "exact", residues: exact },
+        MotifQuery { id: "near", residues: near },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: pocket.clone() }
+    let report = search(index, query, SearchOptions.new())?
+    assert report.total_hits == 3
+    assert report.hits.len() == 3
+    assert report.voted_structures == 3
+    assert !report.truncated
+    assert report.hits[0].structure_id == "exact"
+    assert report.hits[0].rmsd < 1.0e-4
+    assert report.hits[0].zscore > 0.0
+    for i in 0..3 {
+        assert maps_onto_itself(report.hits[i])
+        if i > 0 {
+            assert report.hits[i - 1].rmsd <= report.hits[i].rmsd
+            assert report.hits[i - 1].zscore >= report.hits[i].zscore
+        }
+    }
+    let near_at = first_hit_in(report, "near")
+    if near_at is .Some(i) { assert report.hits[i].rmsd <= 0.15 + 1.0e-9 }
+    let far_at = first_hit_in(report, "far")
+    if far_at is .Some(i) { assert report.hits[i].rmsd <= 0.30 + 1.0e-9 }
+
+    let one = SearchOptions.new()
+    one.max_hits = 1
+    let cut = search(index, query, one)?
+    assert cut.hits.len() == 1
+    assert cut.total_hits == 3
+    assert cut.hits[0].structure_id == "exact"
+
+    let starved = SearchOptions.new()
+    starved.max_seeds = 1
+    let partial = search(index, query, starved)?
+    assert partial.truncated
+    assert partial.seeds == 1
+}
+
+test "search: a default triad query costs at most 256 hash probes per triangle" {
+    let site = fixed_site("SER")
+    let image = build_index([MotifQuery { id: "site", residues: moved_pocket(site, fixed_motion()) }], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let triad: Vec<ResidueFrame> = [site[0].clone(), site[1].clone(), site[2].clone()]
+
+    // His, Asp, Ser: one triangle, one vertex order. 2 bins on each of the 6 distance axes is
+    // 64 keys, doubled when the hand has to be probed both ways.
+    let opts = SearchOptions.new()
+    assert opts.tolerance == DEFAULT_TOLERANCE && DEFAULT_TOLERANCE == 1.25
+    let report = search(index, MotifQuery { id: "q", residues: triad.clone() }, opts)?
+    assert report.probes <= 256
+    assert report.probes == 64 || report.probes == 128
+    assert report.hits.len() == 1 && report.hits[0].rmsd < 1.0e-4
+
+    // The tolerance does not buy more probes: it is spent on exact distances afterwards.
+    let widest = SearchOptions.new()
+    widest.tolerance = 4.0
+    let wide = search(index, MotifQuery { id: "q", residues: triad.clone() }, widest)?
+    assert wide.probes <= 128
+    let exact = SearchOptions.new()
+    exact.tolerance = 0.0
+    // (Whether that one key meets the moved copy is another matter: the His-Asp side is 6.5 Å,
+    // right on a bin edge, which is what the neighbour probe is for.)
+    let strict = search(index, MotifQuery { id: "q", residues: triad.clone() }, exact)?
+    assert strict.probes == 1
+
+    // Four residues of four kinds: four triangles, each within the same budget.
+    let four = search(index, MotifQuery { id: "q", residues: site.clone() }, opts)?
+    assert four.probes <= 4 * 128
+    assert four.hits.len() == 1
+
+    // The dearest triangle there is: three residues of one kind have no canonical order, so all
+    // six are probed.
+    let alike: Vec<ResidueFrame> = [
+        placed_frame("HIS", 1, site[0].ca, Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("HIS", 2, site[1].ca, Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("HIS", 3, site[2].ca, Vec3.new(1.0, 0.0, 0.0)),
+    ]
+    let tied = search(index, MotifQuery { id: "q", residues: alike }, opts)?
+    assert tied.probes <= 6 * 128
+}
+
+test "search: equal RMSDs are ordered by structure id, then by the residues matched" {
+    let site = fixed_site("SER")
+    let triad: Vec<ResidueFrame> = [site[0].clone(), site[1].clone(), site[2].clone()]
+    // Every copy sits exactly where the query does, so every alignment costs the same. `twin`
+    // holds the triad twice, on chains A and B: 2 x 2 x 2 ways to pick one residue per position.
+    let twin: Vec<ResidueFrame> = triad.clone()
+    for r in on_chain(triad, "B") { twin.push(r.clone()) }
+    let image = build_index([
+        MotifQuery { id: "zeta", residues: triad.clone() },
+        MotifQuery { id: "twin", residues: twin },
+        MotifQuery { id: "alpha", residues: triad.clone() },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let report = search(index, MotifQuery { id: "q", residues: triad.clone() }, SearchOptions.new())?
+    assert report.total_hits == 10 && report.hits.len() == 10
+    let expected: Vec<str> = [
+        "alpha A:HIS1>A:HIS1 A:ASP2>A:ASP2 A:SER3>A:SER3",
+        "twin A:HIS1>A:HIS1 A:ASP2>A:ASP2 A:SER3>A:SER3",
+        "twin A:HIS1>A:HIS1 A:ASP2>A:ASP2 A:SER3>B:SER3",
+        "twin A:HIS1>A:HIS1 A:ASP2>B:ASP2 A:SER3>A:SER3",
+        "twin A:HIS1>A:HIS1 A:ASP2>B:ASP2 A:SER3>B:SER3",
+        "twin A:HIS1>B:HIS1 A:ASP2>A:ASP2 A:SER3>A:SER3",
+        "twin A:HIS1>B:HIS1 A:ASP2>A:ASP2 A:SER3>B:SER3",
+        "twin A:HIS1>B:HIS1 A:ASP2>B:ASP2 A:SER3>A:SER3",
+        "twin A:HIS1>B:HIS1 A:ASP2>B:ASP2 A:SER3>B:SER3",
+        "zeta A:HIS1>A:HIS1 A:ASP2>A:ASP2 A:SER3>A:SER3",
+    ]
+    for i in 0..10 {
+        let h = report.hits[i]
+        assert h.rmsd < 1.0e-6
+        assert "${h.structure_id} ${hit_mapping(h)}" == expected[i]
+    }
+
+    // The same residues in reverse: the same ten hits in the same order, to the last bit.
+    let reversed: Vec<ResidueFrame> = [triad[2].clone(), triad[1].clone(), triad[0].clone()]
+    let again = search(index, MotifQuery { id: "q", residues: reversed }, SearchOptions.new())?
+    assert again.hits.len() == 10 && again.probes == report.probes && again.seeds == report.seeds
+    for i in 0..10 {
+        assert same_hit(report.hits[i], again.hits[i], 0.0)
+        assert again.hits[i].matches[0].query_label == "A:SER3" && again.hits[i].matches[0].query_index == 0
+    }
+    // A shorter list is the head of the longer one.
+    let few = SearchOptions.new()
+    few.max_hits = 4
+    let cut = search(index, MotifQuery { id: "q", residues: triad.clone() }, few)?
+    assert cut.hits.len() == 4 && cut.total_hits == 10
+    for i in 0..4 { assert same_hit(report.hits[i], cut.hits[i], 0.0) }
+}
+
+test "search: the whole hit list, in order, is the same for any residue order" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(3, 7)
+    // Amino acids repeat freely here: tied vertex orders and alternative mappings are in play.
+    let pocket = gen_pocket(mut t, n, 3)
+    if !has_triple_within(pocket, 3.7, 13.3) { return }
+    // Two copies inside one structure, 300 Å apart, on chains A and B.
+    let pair: Vec<ResidueFrame> = moved_pocket(pocket, gen_rigid(mut t))
+    let apart = Rigid { rot: gen_rotation(mut t), shift: Vec3.new(300.0, 0.0, 0.0) }
+    for r in on_chain(moved_pocket(jittered_pocket(mut t, pocket, 0.10), apart), "B") { pair.push(r.clone()) }
+    let image = build_index([
+        MotifQuery { id: "pair", residues: pair },
+        MotifQuery { id: "far", residues: moved_pocket(jittered_pocket(mut t, pocket, 0.30), gen_rigid(mut t)) },
+        MotifQuery { id: "copy", residues: moved_pocket(pocket, gen_rigid(mut t)) },
+        MotifQuery { id: "near", residues: moved_pocket(jittered_pocket(mut t, pocket, 0.15), gen_rigid(mut t)) },
+        MotifQuery { id: "decoy", residues: gen_pocket(mut t, n + 2, 3) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let opts = SearchOptions.new()
+    let report = search(index, MotifQuery { id: "query", residues: pocket.clone() }, opts)?
+    // The five planted copies at least; repeated amino acids may add more.
+    assert report.hits.len() >= 5
+    for i in 1..report.hits.len() {
+        assert report.hits[i - 1].rmsd <= report.hits[i].rmsd + 1.0e-6
+    }
+
+    // Reordered in place: nothing may differ, not the order of the hits and not a bit of an RMSD.
+    let reordered = shuffled_pocket(mut t, pocket)
+    let again = search(index, MotifQuery { id: "query", residues: reordered.clone() }, opts)?
+    assert again.total_hits == report.total_hits && again.hits.len() == report.hits.len()
+    assert again.probes == report.probes && again.seeds == report.seeds && again.candidates == report.candidates
+    for i in 0..report.hits.len() {
+        assert same_hit(report.hits[i], again.hits[i], 0.0)
+        assert again.hits[i].zscore == report.hits[i].zscore
+        // Matches are listed in the order this query was given.
+        for j in 0..n {
+            assert again.hits[i].matches[j].query_index == j
+            assert again.hits[i].matches[j].query_label == reordered[j].label()
+        }
+    }
+
+    // Reordered and moved somewhere else: the same hits. Rounding in the moved coordinates may
+    // nudge an RMSD by far less than a millionth of an Å, so each hit is looked up by content.
+    let elsewhere = moved_pocket(reordered, gen_rigid(mut t))
+    let moved = search(index, MotifQuery { id: "query", residues: elsewhere }, opts)?
+    assert moved.total_hits == report.total_hits && moved.hits.len() == report.hits.len()
+    for h in report.hits {
+        let met = for o in moved.hits {
+            if same_hit(h, o, 1.0e-6) { break true }
+        } else { false }
+        assert met
+    }
+    for i in 1..moved.hits.len() {
+        assert moved.hits[i - 1].rmsd <= moved.hits[i].rmsd + 1.0e-6
+    }
+}
+
+test "search: group mode matches Ser against Thr, exact mode does not" {
+    let query = MotifQuery { id: "query", residues: fixed_site("SER") }
+    let target = moved_pocket(fixed_site("THR"), fixed_motion())
+    let image = build_index([MotifQuery { id: "thr", residues: target.clone() }], BuildOptions { groups: true })?
+    let index = IndexView.open(image.view_of())?
+    assert index.groups
+
+    // Exact: HIS, ASP and LEU are met, but nothing can stand in for the serine.
+    let exact = search(index, query, SearchOptions.new())?
+    assert exact.seeds >= 1
+    assert exact.hits.len() == 0
+
+    let by_group = SearchOptions.new()
+    by_group.mode = .Group
+    let report = search(index, query, by_group)?
+    assert report.hits.len() >= 1
+    let top = report.hits[0]
+    assert top.structure_id == "thr"
+    assert top.rmsd < 1.0e-4
+    assert top.seq_identity == 0.75
+    assert top.matches[2].query_label == "A:SER3"
+    assert top.matches[2].hit_label == "A:THR3"
+    assert top.matches[0].hit_label == "A:HIS1"
+
+    // An index built without group keys says so instead of quietly finding nothing.
+    let plain = build_index([MotifQuery { id: "thr", residues: target }], BuildOptions {})?
+    let plain_index = IndexView.open(plain.view_of())?
+    assert !plain_index.groups
+    assert search_outcome(plain_index, query, by_group) == "query error"
+    assert search_outcome(plain_index, query, SearchOptions.new()) == "hits 0"
+}
+
+test "search: unusable queries and options are typed errors" {
+    let site = fixed_site("SER")
+    let image = build_index([MotifQuery { id: "site", residues: site.clone() }], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let opts = SearchOptions.new()
+    assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, opts) == "hits 1"
+
+    let two: Vec<ResidueFrame> = [site[0].clone(), site[1].clone()]
+    assert search_outcome(index, MotifQuery { id: "q", residues: two }, opts) == "query error"
+
+    let negative = SearchOptions.new()
+    negative.tolerance = -0.5
+    assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, negative) == "query error"
+    let wide = SearchOptions.new()
+    wide.tolerance = 9.0
+    assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, wide) == "query error"
+    let no_limit = SearchOptions.new()
+    no_limit.max_rmsd = 0.0
+    assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, no_limit) == "query error"
+
+    // Three residues 30 Å apart: no triplet the index could hold.
+    let spread: Vec<ResidueFrame> = [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("ASP", 2, Vec3.new(30.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("SER", 3, Vec3.new(0.0, 30.0, 0.0), Vec3.new(1.0, 0.0, 0.0)),
+    ]
+    assert search_outcome(index, MotifQuery { id: "q", residues: spread }, opts) == "query error"
+
+    let broken: Vec<ResidueFrame> = [
+        placed_frame("HIS", 1, Vec3.new(0.0 / 0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        site[1].clone(),
+        site[2].clone(),
+    ]
+    assert search_outcome(index, MotifQuery { id: "q", residues: broken }, opts) == "query error"
+}
+
+// ---- index image ----------------------------------------------------------------------------
+
+test "index: bad windows and duplicate ids are refused, an empty index is fine" {
+    let site = fixed_site("SER")
+    let twice = try build_index([
+        MotifQuery { id: "same", residues: site.clone() },
+        MotifQuery { id: "same", residues: site.clone() },
+    ], BuildOptions {})
+    assert twice is .Err(_)
+    let too_far = try build_index([MotifQuery { id: "a", residues: site.clone() }], BuildOptions { max_dist: 20.0 })
+    assert too_far is .Err(_)
+    let inverted = try build_index([MotifQuery { id: "a", residues: site.clone() }], BuildOptions { min_dist: 9.0, max_dist: 4.0 })
+    assert inverted is .Err(_)
+
+    let nothing: Vec<MotifQuery> = []
+    let image = build_index(nothing, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    assert index.n_structures == 0 && index.n_residues == 0 && index.n_postings == 0
+    assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, SearchOptions.new()) == "hits 0"
+    let gone = try index.structure_id(0)
+    assert gone is .Err(_)
+
+    let short = try IndexView.open(b"3DGIDX02")
+    assert short is .Err(_)
+    // An image from before the bins changed is named as such, not as a foreign file.
+    let old: Vec<u8> = [image.view_of()[i] for i in 0..image.len()]
+    old[7] = '1'
+    let outdated = try IndexView.open(old)
+    assert outdated is .Err(e) && e.why.contains("rebuild")
+    let other: Vec<u8> = [0 for _ in 0..256]
+    let wrong = try IndexView.open(other)
+    assert wrong is .Err(_)
+}
+
+test "index: the image does not depend on input order and gives back what went in" (seed: u64, mut t: std.Tape) {
+    let k = t.uint_span(1, 4)
+    let structures: Vec<MotifQuery> = []
+    for i in 0..k {
+        let size = t.uint_span(3, 7)
+        structures.push(MotifQuery { id: "s$i", residues: gen_pocket(mut t, size, 3) })
+    }
+    let opts = BuildOptions { groups: t.bool() }
+    let reversed: Vec<MotifQuery> = []
+    for i in 0..k {
+        let s = structures[k - 1 - i]
+        reversed.push(MotifQuery { id: s.id.clone(), residues: s.residues.clone() })
+    }
+    let image = build_index(structures, opts)?
+    let again = build_index(reversed, opts)?
+    assert std.bytes.eq(image.view_of(), again.view_of())
+
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == k
+    assert view.groups == opts.groups
+    assert view.min_dist == 3.0 && view.max_dist == 14.0
+    let g: u64 = 0
+    let posted_total: u64 = 0
+    for s in 0..k {
+        // Ids s0..s3 are already in sorted order.
+        let id = view.structure_id(s)?
+        assert id == structures[s].id
+        let range = view.structure_residues(s)?
+        assert range.from == g
+        assert range.to - range.from == structures[s].residues.len()
+        for r in structures[s].residues {
+            let label = view.residue_label(g)?
+            assert label == r.label()
+            let site = view.site(g)?
+            assert site.aa == r.aa
+            assert site.ca.x == r.ca.x && site.ca.y == r.ca.y && site.ca.z == r.ca.z
+            assert site.cb.x == r.cb.x && site.cb.y == r.cb.y && site.cb.z == r.cb.z
+            let owner = view.structure_of(g)?
+            assert owner == s
+            g += 1
+        }
+        // Every triplet of the structure is posted under its key, with global residue numbers.
+        let sites = sites_of(structures[s].residues)
+        let triplets: Vec<Triplet> = []
+        // Postings cover the padded envelope around the query window, here 2.0 to 15.5 Å.
+        enumerate_triplets(sites, .Exact, envelope_min(opts.min_dist), envelope_max(opts.max_dist), mut triplets)
+        posted_total += triplets.len()
+        let base = range.from.to_u32()
+        for tr in triplets {
+            let posted = view.postings(tr.key)?
+            let found = false
+            for p in posted.from..posted.to {
+                let got = view.posting(tr.key, p)?
+                if got.a == tr.a + base && got.b == tr.b + base && got.c == tr.c + base { found = true }
+            }
+            assert found
+        }
+    }
+    assert g == view.n_residues
+    assert view.n_postings == if opts.groups { 2 * posted_total } else { posted_total }
+}
+
+// Native for the same reason as the search tests: the cases that survive the damage run a full
+// search. A trap in a native test ends the test process, which the runner reports as a failure.
+test "index fuzz: a truncated or corrupted image ends in a typed error or a sane answer, never a trap" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let n = t.uint_span(3, 6)
+    let pocket = gen_pocket(mut t, n, 3)
+    let copy = moved_pocket(pocket, gen_rigid(mut t))
+    let other = gen_pocket(mut t, n + 1, 3)
+    let image = build_index([
+        MotifQuery { id: "copy", residues: copy },
+        MotifQuery { id: "other", residues: other },
+    ], BuildOptions { groups: t.bool() })?
+    let data: Vec<u8> = std.bytes.Bytes.into_vec(move image)
+    let len = data.len()
+
+    let kind = t.pick(5)
+    if kind == 0 {
+        // Cut the file short.
+        let keep = t.pick(len)
+        data = [data[i] for i in 0..keep]
+    } else if kind == 1 {
+        // Cut it short and patch the recorded length, so the damage reaches the section checks.
+        let keep = 128 + t.pick(len - 128)
+        data = [data[i] for i in 0..keep]
+        store_u64_le(mut data, 120, keep)
+    } else if kind == 2 {
+        // Overwrite one header field with an awkward value.
+        let field = 1 + t.pick(15)
+        let choice = t.pick(6)
+        let value = if choice == 0 { 0 } else if choice == 1 { 0xffff_ffff_ffff_ffff } else if choice == 2 { len } else if choice == 3 { len + 1 } else if choice == 4 { 0x7ff8_0000_0000_0000 } else { t.pick(4096) }
+        store_u64_le(mut data, field * 8, value)
+    } else if kind == 3 {
+        // Scribble over a few bytes anywhere.
+        let times = 1 + t.pick(8)
+        for _ in 0..times {
+            data[t.pick(len)] = t.pick(256).to_u8()
+        }
+    } else {
+        // Overwrite a whole 8-byte word past the header with a huge or tiny number.
+        let word = 16 + t.pick((len - 128) / 8)
+        let choice = t.pick(4)
+        let value = if choice == 0 { 0xffff_ffff_ffff_ffff } else if choice == 1 { 0x7fe0_0000_0000_0000 } else if choice == 2 { 0x7ff0_0000_0000_0000 } else { t.pick(1_000_000) }
+        store_u64_le(mut data, word * 8, value)
+    }
+
+    let opened = try IndexView.open(data)
+    match opened {
+        .Err(e) => { assert e.why.len() > 0 },
+        .Ok(view) => {
+            let opts = SearchOptions.new()
+            if view.groups && t.bool() { opts.mode = .Group }
+            let outcome: Option<SearchReport> = try search(view, MotifQuery { id: "q", residues: pocket.clone() }, opts)
+            if outcome is .Some(report) {
+                assert report.hits.len() <= opts.max_hits
+                for h in report.hits {
+                    assert std.f64.is_finite(h.rmsd) && h.rmsd <= opts.max_rmsd
+                    assert h.matches.len() == n
+                    assert (h.transform.rot.det() - 1.0).abs() < 1.0e-9
+                }
+            }
+            // The accessors a caller would use to list the index hold up too.
+            let shown = std.num.min(view.n_structures, 4)
+            for s in 0..shown {
+                let _id: Option<str> = try view.structure_id(s)
+                let range: Option<RowRange> = try view.structure_residues(s)
+                if range is .Some(r) {
+                    let last = std.num.min(r.to, r.from + 4)
+                    for g in r.from..last {
+                        let _label: Option<str> = try view.residue_label(g)
+                        let site: Option<Site> = try view.site(g)
+                        if site is .Some(v) { assert v.ca.is_finite() && v.cb.is_finite() }
+                    }
+                }
+            }
+        },
+    }
+}

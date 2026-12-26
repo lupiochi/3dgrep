@@ -1,0 +1,128 @@
+/// Naming the residues of a motif by hand: `A:57`, `A:HIS57`, `B:102A`, `A:-3`.
+///
+/// A selector is `CHAIN:[NAME]NUMBER[INSERTION]`. Several are joined by commas or spaces. The
+/// residue name is optional; when given it must agree with the structure, which catches a
+/// numbering mix-up before a search runs. Pure: no `needs`.
+namespace grep3d
+
+/// One residue named by chain, number and insertion code. `res_name` is empty when the selector
+/// gave none.
+pub struct ResidueSelector {
+    pub chain: str,
+    pub res_name: str,
+    pub res_seq: i64,
+    /// Insertion code, or a space when there is none.
+    pub ins_code: u8,
+}
+
+/// The selector as it was written: `A:HIS57`.
+pub fn ResidueSelector.text(s: ResidueSelector) -> str {
+    let out: str = "${s.chain}:${s.res_name}${s.res_seq}"
+    if s.ins_code != ' ' { push_code(mut out, s.ins_code) }
+    out
+}
+
+priv fn selector_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn selector_letter(b: u8) -> bool { (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') }
+
+priv fn selector_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Parses one `CHAIN:[NAME]NUMBER[INSERTION]` item.
+priv fn parse_selector(item: str) -> ResidueSelector fails { QueryError } {
+    let n = item.len()
+    let colon: u64 = 0
+    while colon < n && item.byte(colon) != ':' { colon += 1 }
+    if colon == 0 || colon >= n {
+        fail QueryError { why: "residue '$item' must look like CHAIN:NUMBER, for example A:57 or A:HIS57" }
+    }
+    let chain = text_range(item, 0, colon)
+    let at = colon + 1
+    // An optional residue name: the letters before the number. A lone letter after the digits
+    // is the insertion code, so the name is only what precedes the first digit or sign.
+    let res_name: str = ""
+    while at < n && selector_letter(item.byte(at)) {
+        // A selector letter is ASCII, and so is its upper case.
+        res_name.push_byte(selector_upper(item.byte(at)) & 127)
+        at += 1
+    }
+    let negative = at < n && item.byte(at) == '-'
+    if negative { at += 1 }
+    let digits: u64 = 0
+    let value: i64 = 0
+    while at < n && selector_digit(item.byte(at)) {
+        if digits >= 9 {
+            fail QueryError { why: "residue number in '$item' is too long" }
+        }
+        value = value * 10 + (item.byte(at) - '0').to_i64()
+        digits += 1
+        at += 1
+    }
+    if digits == 0 {
+        fail QueryError { why: "residue '$item' has no residue number" }
+    }
+    let ins_code: u8 = ' '
+    if at < n && selector_letter(item.byte(at)) {
+        ins_code = selector_upper(item.byte(at))
+        at += 1
+    }
+    if at != n {
+        fail QueryError { why: "residue '$item' has text after its number that is not an insertion code" }
+    }
+    ResidueSelector { chain, res_name, res_seq: if negative { 0 - value } else { value }, ins_code }
+}
+
+/// Parses a list of selectors separated by commas, semicolons or blanks.
+pub fn parse_selectors(text: str) -> Vec<ResidueSelector> fails { QueryError } {
+    let out: Vec<ResidueSelector> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ',' || b == ';' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if i > start { out.push(parse_selector(text_range(text, start, i))?) }
+            start = i + 1
+        }
+    }
+    if text.len() > start { out.push(parse_selector(text_range(text, start, text.len()))?) }
+    if out.len() == 0 {
+        fail QueryError { why: "no residues were named" }
+    }
+    out
+}
+
+priv fn selector_matches(s: ResidueSelector, r: ResidueFrame) -> bool {
+    let r_ins: u8 = if r.ins_code == 0 { ' ' } else { r.ins_code }
+    r.res_seq == s.res_seq && r_ins == s.ins_code && r.chain == s.chain
+}
+
+/// The residue frames `selectors` name in `structure`, in the order given.
+///
+/// Fails when a residue is missing, is named with the wrong residue type, or is named twice.
+pub fn select_residues(structure: Structure, selectors: [ResidueSelector]) -> Vec<ResidueFrame> fails { QueryError } {
+    let out: Vec<ResidueFrame> = []
+    let taken: Vec<u64> = []
+    for s in selectors {
+        let found: Option<u64> = .None
+        for i in 0..structure.residues.len() {
+            if selector_matches(s, structure.residues[i]) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = found else {
+            fail QueryError { why: "residue ${s.text()} is not in ${structure.id} (only amino acids with N, CA and C atoms can be picked)" }
+        }
+        let r = structure.residues[at]
+        if s.res_name.len() > 0 && s.res_name != r.res_name {
+            fail QueryError { why: "residue ${s.text()} is ${r.res_name} in ${structure.id}, not ${s.res_name}" }
+        }
+        if taken.contains(at) {
+            fail QueryError { why: "residue ${s.text()} is named twice" }
+        }
+        taken.push(at)
+        out.push(r.clone())
+    }
+    out
+}

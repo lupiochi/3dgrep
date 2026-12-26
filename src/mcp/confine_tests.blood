@@ -1,0 +1,233 @@
+namespace grep3d
+
+// What `3dgrep mcp --root DIR` may read. The text of a path is checked first (`steps_inside`),
+// then the file system itself (`read_file_inside`): no symbolic link below the root is followed,
+// wherever it points, and only a regular file is opened.
+
+/// An error code no file system reports by itself, so a test can tell the tripwire from a
+/// refusal that came from the confinement checks.
+priv const TRIPWIRE_CODE: i32 = 4242
+
+/// True for the paths the tripwire guards: the link names used below and everything in `/q`,
+/// the folder outside the root.
+priv fn tripwire_guards(path: str) -> bool {
+    path.starts_with("/q/") || path.contains("escape") || path.contains("linked") || path.contains("alias") || path.contains("dangling")
+}
+
+/// A file system that passes everything on, except that opening or reading a guarded path
+/// fails with `TRIPWIRE_CODE`. Looking at a guarded path (`lstat`, `resolve`) is allowed: a
+/// refusal has to look at a link to know it is one. What it must never do is open it.
+priv layer TripwireFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if tripwire_guards(path) { fail std.sys.io_of(TRIPWIRE_CODE, path) }
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        if tripwire_guards(path) { fail std.sys.io_of(TRIPWIRE_CODE, path) }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if tripwire_guards(path) { fail std.sys.io_of(TRIPWIRE_CODE, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// The error of a guarded read that must fail.
+priv fn refusal(root: str, asked: str) -> str needs { std.sys.Fs } {
+    match try read_file_inside(root, asked) {
+        .Ok(_) => "(was read)",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+priv const FOUR_RESIDUES: str = "A:1,A:2,A:3,A:4"
+
+priv fn motif_call(structure: str) -> str {
+    "{\"structure\":\"$structure\",\"residues\":\"$FOUR_RESIDUES\"}"
+}
+
+test "confine: the text of a path must stay below the root" {
+    let plain = steps_inside("/data/pdb/", "/data/pdb", "1abc.cif")?
+    assert plain.len() == 1 && plain[0] == "1abc.cif"
+    let nested = steps_inside("/data/pdb", "/data/pdb", "sub//./1abc.cif")?
+    assert nested.len() == 2 && nested[0] == "sub" && nested[1] == "1abc.cif"
+    let absolute = steps_inside("/data/pdb/", "/data/pdb", "/data/pdb/sub/1abc.cif")?
+    assert absolute.len() == 2 && absolute[1] == "1abc.cif"
+    // The root may be spelled through a link of its own: both spellings are the same folder.
+    let by_real_name = steps_inside("/mnt/pdb", "/data/pdb", "/data/pdb/1abc.cif")?
+    assert by_real_name.len() == 1
+    let by_given_name = steps_inside("/mnt/pdb", "/data/pdb", "/mnt/pdb/1abc.cif")?
+    assert by_given_name.len() == 1
+    // A name that merely starts with two dots is an ordinary name.
+    let dotted = steps_inside("/data/pdb", "/data/pdb", "..hidden.cif")?
+    assert dotted.len() == 1 && dotted[0] == "..hidden.cif"
+    let at_top = steps_inside("/", "/", "/x.cif")?
+    assert at_top.len() == 1 && at_top[0] == "x.cif"
+
+    assert (try steps_inside("/data/pdb", "/data/pdb", "")) is .Err(e) && e.why.contains("empty")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "../secrets.cif")) is .Err(e) && e.why.contains("'..'")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "/data/pdb/sub/../../secrets.cif")) is .Err(e) && e.why.contains("'..'")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "sub/..")) is .Err(e) && e.why.contains("'..'")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "sub\\..\\x.cif")) is .Err(e) && e.why.contains("'..'")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "/etc/passwd")) is .Err(e) && e.why.contains("outside")
+    // A sibling folder that shares the prefix is still outside.
+    assert (try steps_inside("/data/pdb", "/data/pdb", "/data/pdb2/1abc.cif")) is .Err(e) && e.why.contains("outside")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "/data/pdb")) is .Err(e) && e.why.contains("outside")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "/data/pdb/")) is .Err(e) && e.why.contains("folder itself")
+    assert (try steps_inside("/data/pdb", "/data/pdb", ".")) is .Err(e) && e.why.contains("folder itself")
+    assert (try steps_inside("/data/pdb", "/data/pdb", "a\0b.cif")) is .Err(e) && e.why.contains("NUL")
+}
+
+// The regression test for the symlink escape. `/db` is the root; `/q/site.pdb` is a perfectly
+// good structure outside it. Every link below is placed inside the root. The whole test runs
+// under the tripwire, so a refusal that came after opening the link, or its target, would carry
+// the tripwire's code instead of the words asserted here.
+test "confine: a symbolic link inside the root is refused and what it points to is never opened" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        std.sys.Fs.make_dir_all("/db/sub")?
+        std.sys.Fs.write("/db/sub/deep.pdb", std.sys.Fs.read("/db/host.pdb")?)?
+        std.sys.Fs.symlink("/q/site.pdb", "/db/escape.pdb")?
+        std.sys.Fs.symlink("/q", "/db/linked")?
+        std.sys.Fs.symlink("host.pdb", "/db/alias.pdb")?
+        std.sys.Fs.symlink("/nowhere/at/all.pdb", "/db/dangling.pdb")?
+        // The links are real: an ordinary read goes straight through them to the outside file.
+        assert std.sys.Fs.lstat("/db/escape.pdb")?.kind is .Symlink
+        assert std.bytes.eq(std.sys.Fs.read("/db/escape.pdb")?, std.sys.Fs.read("/q/site.pdb")?)
+        assert std.bytes.eq(std.sys.Fs.read("/db/linked/site.pdb")?, std.sys.Fs.read("/q/site.pdb")?)
+
+        provide { TripwireFs } {
+            // The tripwire is armed: the old way of reading would hit it.
+            assert (try std.sys.Fs.read("/db/escape.pdb")) is .Err(_)
+            assert (try read_structure("/db/escape.pdb")) is .Err(e) && e.why.contains("$TRIPWIRE_CODE")
+            // So would a read that opens the link, with or without O_NOFOLLOW, and so would
+            // one that reaches the outside file through the linked folder.
+            assert (try read_regular_file("/db/escape.pdb")) is .Err(e) && e.why.contains("$TRIPWIRE_CODE")
+            assert (try read_regular_file("/db/linked/site.pdb")) is .Err(e) && e.why.contains("$TRIPWIRE_CODE")
+            assert (try std.sys.Fs.read_regular_bounded_nofollow("/db/escape.pdb", 4096)) is .Err(_)
+
+            // A link to a file outside the root.
+            let escape = refusal("/db", "escape.pdb")
+            assert escape.contains("/db/escape.pdb is a symbolic link") && !escape.contains("$TRIPWIRE_CODE")
+            assert refusal("/db", "/db/escape.pdb").contains("is a symbolic link")
+            // A link to a folder outside the root, used as a step on the way.
+            let through = refusal("/db", "linked/site.pdb")
+            assert through.contains("/db/linked is a symbolic link") && !through.contains("$TRIPWIRE_CODE")
+            // A link that stays inside the root is refused all the same: no link is followed.
+            assert refusal("/db", "alias.pdb").contains("is a symbolic link")
+            // A link to nothing is a link, not a missing file.
+            assert refusal("/db", "dangling.pdb").contains("is a symbolic link")
+            // Not regular files, and not there at all.
+            assert refusal("/db", "sub").contains("a folder, not a structure file")
+            assert refusal("/db", "host.pdb/x.pdb").contains("/db/host.pdb is not a folder")
+            assert refusal("/db", "absent.pdb") != "(was read)"
+            assert refusal("/absent-root", "host.pdb").contains("the folder this server may read")
+            assert refusal("/db/host.pdb", "x.pdb").contains("is not a folder")
+
+            // What is really inside the root is read, at any depth and by either spelling.
+            let direct = read_file_inside("/db", "host.pdb")?
+            assert std.bytes.eq(direct, std.sys.Fs.read("/db/host.pdb")?)
+            assert std.bytes.eq(read_file_inside("/db/", "/db/sub/deep.pdb")?, direct)
+            assert std.bytes.eq(read_file_inside("/db", "./sub//deep.pdb")?, direct)
+
+            // The same through the server: all three tools, a clean error result each time.
+            let config = McpConfig { index: MCP_INDEX.clone(), root: .Some("/db") }
+            let s = ready_mcp_session()?
+            let good = mcp_call(config, mut s, "search_3d_motif", motif_call("host.pdb"))?
+            assert good.get_view("isError") is .None
+            assert good.get("structuredContent")?.get("hits")?.len() == 1
+            for link in ["escape.pdb", "/db/escape.pdb", "linked/site.pdb", "alias.pdb", "dangling.pdb"] {
+                let refused = mcp_error_text(mcp_call(config, mut s, "search_3d_motif", motif_call(link))?)?
+                assert refused.contains("is a symbolic link") && !refused.contains("$TRIPWIRE_CODE")
+            }
+            let pocket = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"escape.pdb","ligand":"BEN"}"#)?
+            assert mcp_error_text(pocket)?.contains("is a symbolic link")
+            let fit = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"host.pdb","mobile_residues":"A:1,A:2,A:3","target_structure":"linked/site.pdb","target_residues":"A:1,A:2,A:3"}"#)?
+            assert mcp_error_text(fit)?.contains("/db/linked is a symbolic link")
+            let folder = mcp_call(config, mut s, "search_3d_motif", motif_call("sub"))?
+            assert mcp_error_text(folder)?.contains("a folder, not a structure file")
+            // The session is still alive and still answers.
+            let again = mcp_call(config, mut s, "search_3d_motif", motif_call("sub/deep.pdb"))?
+            assert again.get_view("isError") is .None
+        }
+    }
+}
+
+// The root is the operator's own choice, so a link in the root's own spelling is honoured: on
+// macOS `/tmp` is one. Only what lies below the root is held to "no links".
+test "confine: the root itself may be reached through a link, nothing below it may" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        std.sys.Fs.symlink("/db", "/mnt")?
+        let direct = std.sys.Fs.read("/db/host.pdb")?
+        assert std.bytes.eq(read_file_inside("/mnt", "host.pdb")?, direct)
+        assert std.bytes.eq(read_file_inside("/mnt", "/mnt/host.pdb")?, direct)
+        assert std.bytes.eq(read_file_inside("/mnt/", "/db/host.pdb")?, direct)
+        assert refusal("/mnt", "/q/site.pdb").contains("outside")
+
+        std.sys.Fs.symlink("/q/site.pdb", "/db/escape.pdb")?
+        assert refusal("/mnt", "escape.pdb").contains("/db/escape.pdb is a symbolic link")
+    }
+}
+
+// Without `--root` the server reads what the person running it can read, links included, but
+// still nothing that is not a regular file.
+test "confine: without a root a link is followed, a folder is still refused" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        std.sys.Fs.symlink("/q/site.pdb", "/db/escape.pdb")?
+        let through = read_structure_guarded(.None, "/db/escape.pdb")?
+        assert through.id == "escape"
+        assert (try read_structure_guarded(.None, "/db")) is .Err(_)
+        assert (try read_structure_guarded(.None, "")) is .Err(e) && e.why.contains("empty")
+        assert (try read_structure_guarded(.Some("/db"), "escape.pdb")) is .Err(e) && e.why.contains("is a symbolic link")
+    }
+}
+
+// The same refusal on the machine's own file system, with links made by `std.sys.Fs.symlink`
+// in a temporary folder: one to a file outside the root, one to `/etc/hosts`, one to a folder.
+test "confine: on the real file system links out of the root are refused" {
+    // The environment is asked once, for where temporary folders go; no code under test sees it.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("3dgrep-root")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = std.r#test.TempDir.path(tmp)
+        let root = "$top/root"
+        let outside = "$top/outside"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.make_dir_all(outside)?
+        let site = bytes_of(pdb_text(fixed_site("SER")))
+        std.sys.Fs.write("$root/inside.pdb", site)?
+        std.sys.Fs.write("$root/sub/deep.pdb", site)?
+        std.sys.Fs.write("$outside/secret.pdb", site)?
+        std.sys.Fs.symlink("$outside/secret.pdb", "$root/escape.pdb")?
+        std.sys.Fs.symlink("/etc/hosts", "$root/hosts.pdb")?
+        std.sys.Fs.symlink(outside, "$root/linked")?
+        std.sys.Fs.symlink("inside.pdb", "$root/alias.pdb")?
+        assert std.sys.Fs.lstat("$root/escape.pdb")?.kind is .Symlink
+        assert std.bytes.eq(std.sys.Fs.read("$root/escape.pdb")?, site)
+
+        assert std.bytes.eq(read_file_inside(root, "inside.pdb")?, site)
+        assert std.bytes.eq(read_file_inside(root, "sub/deep.pdb")?, site)
+        assert std.bytes.eq(read_file_inside(root, "$root/inside.pdb")?, site)
+        assert refusal(root, "escape.pdb").contains("is a symbolic link")
+        assert refusal(root, "hosts.pdb").contains("is a symbolic link")
+        assert refusal(root, "linked/secret.pdb").contains("is a symbolic link")
+        assert refusal(root, "alias.pdb").contains("is a symbolic link")
+        assert refusal(root, "sub").contains("a folder, not a structure file")
+        assert refusal(root, "$outside/secret.pdb").contains("outside")
+        assert refusal(root, "../outside/secret.pdb").contains("'..'")
+
+        // Through the server, which needs no index to superpose two motifs.
+        let config = McpConfig { index: "$top/none.3dg", root: .Some(root.clone()) }
+        let s = ready_mcp_session()?
+        let ok = mcp_call(config, mut s, "superimpose_motifs", "{\"mobile_structure\":\"inside.pdb\",\"mobile_residues\":\"A:1,A:2,A:3\",\"target_structure\":\"sub/deep.pdb\",\"target_residues\":\"A:1,A:2,A:3\"}")?
+        assert ok.get_view("isError") is .None
+        for link in ["escape.pdb", "hosts.pdb", "linked/secret.pdb", "alias.pdb"] {
+            let call = "{\"mobile_structure\":\"inside.pdb\",\"mobile_residues\":\"A:1,A:2,A:3\",\"target_structure\":\"$link\",\"target_residues\":\"A:1,A:2,A:3\"}"
+            let refused = mcp_error_text(mcp_call(config, mut s, "superimpose_motifs", call)?)?
+            assert refused.contains("is a symbolic link")
+        }
+    }
+}
