@@ -1,0 +1,373 @@
+// COPY of 3dgrep src/core/types.blood below this header, the same but for one character: the
+// multiplication dot in comment lines is written as an asterisk. Do not edit it here: change
+// the original and run web/sync_core.sh.
+/// Core value types: f64 vectors and rotations, atoms, residue frames, motif queries and hits.
+/// Everything here is pure: no `needs`, no I/O.
+namespace grep3d
+
+/// A point or direction in Å. f64 throughout: the SE(3) tests need 1e-4 Å at ±500 Å offsets,
+/// which f32 cannot hold.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.norm(a: Vec3) -> f64 { a.dot(a).sqrt() }
+
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f64 { a.sub(b).norm() }
+
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+/// A 3x3 matrix in row-major order: `xy` is row x, column y.
+@derive(Show)
+pub struct Mat3 {
+    pub xx: f64,
+    pub xy: f64,
+    pub xz: f64,
+    pub yx: f64,
+    pub yy: f64,
+    pub yz: f64,
+    pub zx: f64,
+    pub zy: f64,
+    pub zz: f64,
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 { xx: 1.0, xy: 0.0, xz: 0.0, yx: 0.0, yy: 1.0, yz: 0.0, zx: 0.0, zy: 0.0, zz: 1.0 }
+}
+
+pub fn Mat3.apply(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.xx * v.x + m.xy * v.y + m.xz * v.z,
+        y: m.yx * v.x + m.yy * v.y + m.yz * v.z,
+        z: m.zx * v.x + m.zy * v.y + m.zz * v.z,
+    }
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        xx: a.xx * b.xx + a.xy * b.yx + a.xz * b.zx,
+        xy: a.xx * b.xy + a.xy * b.yy + a.xz * b.zy,
+        xz: a.xx * b.xz + a.xy * b.yz + a.xz * b.zz,
+        yx: a.yx * b.xx + a.yy * b.yx + a.yz * b.zx,
+        yy: a.yx * b.xy + a.yy * b.yy + a.yz * b.zy,
+        yz: a.yx * b.xz + a.yy * b.yz + a.yz * b.zz,
+        zx: a.zx * b.xx + a.zy * b.yx + a.zz * b.zx,
+        zy: a.zx * b.xy + a.zy * b.yy + a.zz * b.zy,
+        zz: a.zx * b.xz + a.zy * b.yz + a.zz * b.zz,
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.xx * (m.yy * m.zz - m.yz * m.zy) - m.xy * (m.yx * m.zz - m.yz * m.zx) + m.xz * (m.yx * m.zy - m.yy * m.zx)
+}
+
+/// The rotation of the unit quaternion `(w, x, y, z)`. The caller normalizes; a zero quaternion
+/// gives the identity.
+pub fn Mat3.from_quat(w: f64, x: f64, y: f64, z: f64) -> Mat3 {
+    let n = (w * w + x * x + y * y + z * z).sqrt()
+    if !(n > 0.0) { return Mat3.identity() }
+    let a = w / n
+    let b = x / n
+    let c = y / n
+    let d = z / n
+    Mat3 {
+        xx: a * a + b * b - c * c - d * d,
+        xy: 2.0 * (b * c - a * d),
+        xz: 2.0 * (b * d + a * c),
+        yx: 2.0 * (b * c + a * d),
+        yy: a * a - b * b + c * c - d * d,
+        yz: 2.0 * (c * d - a * b),
+        zx: 2.0 * (b * d - a * c),
+        zy: 2.0 * (c * d + a * b),
+        zz: a * a - b * b - c * c + d * d,
+    }
+}
+
+/// A rigid motion `p -> rot * p + shift`.
+@derive(Show)
+pub struct Rigid {
+    pub rot: Mat3,
+    pub shift: Vec3,
+}
+
+pub fn Rigid.apply(t: Rigid, p: Vec3) -> Vec3 { t.rot.apply(p).add(t.shift) }
+
+/// The 20 standard amino acids in a fixed order; index 20 (`AA_UNKNOWN`) is anything else.
+pub const AA_UNKNOWN: u8 = 20
+
+/// One-letter codes by amino-acid index, `X` last.
+pub const AA_LETTERS: str = "ACDEFGHIKLMNPQRSTVWYX"
+
+/// The amino-acid index of a three-letter residue name. Selenomethionine and selenocysteine
+/// count as their parents; everything unrecognized is `AA_UNKNOWN`.
+pub fn aa_index(name: str) -> u8 {
+    if name == "ALA" { return 0 }
+    if name == "CYS" || name == "SEC" { return 1 }
+    if name == "ASP" { return 2 }
+    if name == "GLU" { return 3 }
+    if name == "PHE" { return 4 }
+    if name == "GLY" { return 5 }
+    if name == "HIS" { return 6 }
+    if name == "ILE" { return 7 }
+    if name == "LYS" { return 8 }
+    if name == "LEU" { return 9 }
+    if name == "MET" || name == "MSE" { return 10 }
+    if name == "ASN" { return 11 }
+    if name == "PRO" { return 12 }
+    if name == "GLN" { return 13 }
+    if name == "ARG" { return 14 }
+    if name == "SER" { return 15 }
+    if name == "THR" { return 16 }
+    if name == "VAL" { return 17 }
+    if name == "TRP" { return 18 }
+    if name == "TYR" { return 19 }
+    AA_UNKNOWN
+}
+
+/// The one-letter code of amino-acid index `aa` (`X` when out of range).
+pub fn aa_letter(aa: u8) -> u8 {
+    if aa < 20 { AA_LETTERS.byte(aa.to_u64()) } else { 'X' }
+}
+
+priv const AA_NAMES: str = "ALACYSASPGLUPHEGLYHISILELYSLEUMETASNPROGLNARGSERTHRVALTRPTYR"
+
+/// The three-letter name of amino-acid index `aa`: `ALA` for 0. `UNK` for anything past the
+/// twenty. A residue indexed under another name (`MSE` counted as methionine) keeps that name
+/// elsewhere; this is the name the index does not need to store.
+pub fn aa_name(aa: u8) -> str {
+    if aa >= 20 { return "UNK" }
+    text_range(AA_NAMES, aa.to_u64() * 3, aa.to_u64() * 3 + 3)
+}
+
+/// Physicochemical groups: a partition of the 20 amino acids used by group-level keys.
+pub const GROUP_HYDROPHOBIC: u8 = 0
+pub const GROUP_AROMATIC: u8 = 1
+pub const GROUP_POLAR: u8 = 2
+pub const GROUP_POSITIVE: u8 = 3
+pub const GROUP_NEGATIVE: u8 = 4
+/// Cys, Ser, Thr and His: the residues that act as catalytic nucleophiles and general bases.
+pub const GROUP_CATALYTIC: u8 = 5
+pub const GROUP_OTHER: u8 = 6
+
+/// The physicochemical group of amino-acid index `aa`.
+pub fn aa_group(aa: u8) -> u8 {
+    match aa {
+        0 | 5 | 7 | 9 | 10 | 12 | 17 => GROUP_HYDROPHOBIC,
+        4 | 18 | 19 => GROUP_AROMATIC,
+        11 | 13 => GROUP_POLAR,
+        8 | 14 => GROUP_POSITIVE,
+        2 | 3 => GROUP_NEGATIVE,
+        1 | 6 | 15 | 16 => GROUP_CATALYTIC,
+        _ => GROUP_OTHER,
+    }
+}
+
+/// What element an atom is, as far as telling a ligand from a salt needs to know.
+@derive(Copy, Eq, Show)
+pub enum AtomKind {
+    /// The file gives no element for the atom.
+    Unknown,
+    /// Hydrogen or deuterium.
+    Hydrogen,
+    Carbon,
+    /// Any other element.
+    Other,
+}
+
+/// One `ATOM` / `HETATM` record after altloc filtering.
+pub struct AtomRecord {
+    pub hetatm: bool,
+    /// Atom name without padding, e.g. `CA`.
+    pub name: str,
+    /// Residue or ligand name, e.g. `HIS`, `BEN`.
+    pub res_name: str,
+    pub chain: str,
+    pub res_seq: i64,
+    /// Insertion code, or a space when there is none.
+    pub ins_code: u8,
+    pub pos: Vec3,
+    /// The temperature factor column (`B_iso_or_equiv`): the per-residue pLDDT in a predicted
+    /// model. None when the file has no such column or the field is not a number.
+    pub b_iso: Option<f64> = .None,
+    /// From the element column (`type_symbol`, or columns 77-78 of a PDB record).
+    pub element: AtomKind = .Unknown,
+}
+
+/// One amino-acid residue reduced to its backbone frame, CB and functional tip. A glycine (or a
+/// residue whose CB is missing) carries a virtual CB built from ideal tetrahedral geometry.
+pub struct ResidueFrame {
+    pub chain: str,
+    pub res_seq: i64,
+    pub ins_code: u8,
+    pub res_name: str,
+    /// Amino-acid index, `AA_UNKNOWN` for non-standard residues.
+    pub aa: u8,
+    pub n: Vec3,
+    pub ca: Vec3,
+    pub c: Vec3,
+    pub o: Vec3,
+    pub cb: Vec3,
+    pub virtual_cb: bool,
+    /// The functional tip `F`: one point for the chemistry at the end of the side chain
+    /// (`functional_tip` in `cif.blood`). Equal to `cb` when `has_tip` is false.
+    pub tip: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    /// False for glycine, for a residue of unknown type and for one deposited without the atoms
+    /// its tip is built from: such a residue is aligned on CA and CB alone.
+    pub has_tip: bool = false,
+    /// The CA atom's temperature factor held to 0..100: the pLDDT of a predicted model. 100 when
+    /// the file gives none.
+    pub plddt: f64 = 100.0,
+}
+
+/// The functional tip of one residue as alignment sees it, kept beside its `Site`.
+@derive(Copy, Show)
+pub struct Tip {
+    /// The tip, or the CB when `present` is false.
+    pub at: Vec3,
+    pub present: bool,
+    /// pLDDT in 0..100 (see `ResidueFrame.plddt`).
+    pub plddt: f64,
+}
+
+pub fn Tip.of(r: ResidueFrame) -> Tip {
+    Tip { at: if r.has_tip { r.tip } else { r.cb }, present: r.has_tip, plddt: r.plddt }
+}
+
+/// The bytes `from..to` of `s` as text. Text taken from files, paths and the command line may
+/// hold any UTF-8, and `str.push_byte` traps on a byte past 127: every substring in this project
+/// is cut with this instead. A cut through the middle of a multi-byte character comes back with
+/// U+FFFD in its place rather than as a trap.
+pub fn text_range(s: str, from: u64, to: u64) -> str {
+    let end = if to > s.len() { s.len() } else { to }
+    if from >= end { return "" }
+    let b = std.bytes.Bytes.new()
+    b.push_str_range(s, from, end - from)
+    b.into_str_lossy()
+}
+
+/// Appends a one-byte code read from a file (an insertion code), or `?` when it is not ASCII.
+pub fn push_code(mut out: str, code: u8) {
+    if code < 128 { out.push_byte(code) } else { out.push_byte('?') }
+}
+
+/// `A:HIS57` (with the insertion code appended when present).
+pub fn ResidueFrame.label(r: ResidueFrame) -> str {
+    let out: str = "${r.chain}:${r.res_name}${r.res_seq}"
+    if r.ins_code != ' ' && r.ins_code != 0 {
+        push_code(mut out, r.ins_code)
+    }
+    out
+}
+
+/// The CB position ideal tetrahedral geometry puts on a backbone `(N, CA, C)`. Used for glycine
+/// and for residues deposited without a CB.
+pub fn virtual_cb(n: Vec3, ca: Vec3, c: Vec3) -> Vec3 {
+    let b = ca.sub(n)
+    let cc = c.sub(ca)
+    let a = b.cross(cc)
+    ca.add(a.scale(-0.58273431)).add(b.scale(0.56802827)).add(cc.scale(-0.54067466))
+}
+
+/// A parsed structure: every kept atom and the residue frames built from them.
+pub struct Structure {
+    pub id: str,
+    pub atoms: Vec<AtomRecord>,
+    pub residues: Vec<ResidueFrame>,
+}
+
+/// A motif to look for: an unordered set of residue frames.
+pub struct MotifQuery {
+    pub id: str,
+    pub residues: Vec<ResidueFrame>,
+}
+
+/// The key of one residue triplet: 40 bits in a `u64`. See `geom_hash.blood` for the layout.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TripletKey {
+    pub bits: u64,
+}
+
+/// One query residue matched to one residue of the hit structure.
+pub struct MatchedResidue {
+    /// Position in the query's residue list.
+    pub query_index: u64,
+    pub query_label: str,
+    pub hit_label: str,
+    pub query_aa: u8,
+    pub hit_aa: u8,
+    /// Query CA and CB after superposition onto the hit.
+    pub query_ca: Vec3,
+    pub query_cb: Vec3,
+    pub hit_ca: Vec3,
+    pub hit_cb: Vec3,
+    /// How far apart the two functional tips are after superposition, in Å; none when either
+    /// residue has no tip.
+    pub tip_dev: Option<f64> = .None,
+}
+
+/// One structure that contains the query motif.
+pub struct MotifHit {
+    pub structure_id: str,
+    /// The file the structure was indexed from, as the indexer was given it; empty when unknown.
+    pub source: str = "",
+    /// RMSD in Å after optimal proper-rotation superposition, over the atoms the search aligned:
+    /// CA, CB and functional tip with their weights (`AlignAtoms.Func`), or CA and CB alone.
+    pub rmsd: f64,
+    /// CA+CB RMSD in Å of the same residue pairs under their own best CA+CB superposition.
+    pub cacb_rmsd: f64 = 0.0,
+    /// What hits are ranked by when partial matches are calibrated (`Partial.Auto`): `rmsd` plus
+    /// a penalty for every query residue left unmatched. Equal to `rmsd` for a full match.
+    pub eff_rmsd: f64 = 0.0,
+    /// How many residues the query has.
+    pub query_residues: u64 = 0,
+    /// Largest single-atom deviation in Å after superposition.
+    pub max_dist_dev: f64,
+    /// Share of the query's residues matched with the same amino acid.
+    pub seq_identity: f64,
+    /// Triplet votes the structure collected.
+    pub votes: u64,
+    /// How many standard deviations this RMSD sits below the mean of all candidate alignments;
+    /// none when too few alignments were scored for that to mean anything (`MIN_Z_SAMPLE`).
+    pub zscore: Option<f64>,
+    /// How specific what was matched is: the sum of `specificity` over the query's triplets
+    /// whose three residues all found a partner. A triplet met in few structures counts for
+    /// much, one met in most of them for almost nothing.
+    pub idf: f64 = 0.0,
+    /// How many residues the hit's structure holds in the index.
+    pub target_residues: u64 = 0,
+    /// `idf` held against the structure's size and the fit: `hit_score`. Higher is better.
+    pub score: f64 = 0.0,
+    /// Maps query coordinates onto the hit's frame.
+    pub transform: Rigid,
+    /// The query residues that found a partner, in query order: all of them unless the search
+    /// ran with a coverage below 1.
+    pub matches: Vec<MatchedResidue>,
+}
+
+/// A search radius in Å around a ligand. The useful range for pockets is 4.5–6.0 Å.
+pub type PocketRadius = f64 where self > 0.0 && self <= 30.0

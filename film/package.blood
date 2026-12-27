@@ -1,0 +1,8 @@
+// The launch trailer. This folder is its own Blood package so that nothing under it is read as
+// part of `grep3d` (the root package takes every `.blood` file below it except a folder that
+// holds a `package.blood` of its own). The film is compiled inside a Bloodshot checkout under
+// `film/target/` (see `film/README.md`), not by `blood build` here.
+Package {
+    name: "grep3d_film"
+    caps: []
+}

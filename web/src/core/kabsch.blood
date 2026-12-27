@@ -1,0 +1,302 @@
+// COPY of 3dgrep src/core/kabsch.blood below this header, the same but for one character: the
+// multiplication dot in comment lines is written as an asterisk. Do not edit it here: change
+// the original and run web/sync_core.sh.
+/// Rigid superposition of matched point sets (Kabsch's problem), solved with Horn's unit
+/// quaternion method, with or without a weight per point pair. Pure: no `needs`, no I/O.
+///
+/// Proper rotations only. The search runs over unit quaternions, and every unit quaternion is a
+/// rotation with `det(R) = +1`, so a mirror image can never be fitted by a reflection: this is the
+/// reflection correction of the SVD formulation (flip the sign of the smallest singular vector
+/// when `det(V Uᵀ) < 0`) built into the parametrization. `superpose` still checks the determinant
+/// of what it returns and refuses anything else.
+namespace grep3d
+
+/// Why two point sets could not be superposed.
+@derive(Show)
+pub struct KabschError {
+    pub why: str,
+}
+
+/// The best proper rigid motion of one point set onto another, and how well it fits.
+@derive(Show)
+pub struct Superposition {
+    /// Maps the mobile set onto the target set.
+    pub transform: Rigid,
+    /// Root mean square deviation over all point pairs, in Å.
+    pub rmsd: f64,
+    /// The largest single point-pair distance after superposition, in Å.
+    pub max_dist_dev: f64,
+}
+
+/// Which atoms of a residue frame take part in a superposition.
+@derive(Copy, Eq, Show)
+pub enum AtomSet {
+    /// One point per residue: CA.
+    CaOnly,
+    /// Two points per residue: CA and CB (real or virtual). This is what tells a pocket from
+    /// its mirror image even for three residues.
+    CaCb,
+}
+
+/// The mean of `points`; the origin for an empty slice.
+pub fn centroid(points: [Vec3]) -> Vec3 {
+    if points.len == 0 { return Vec3.zero() }
+    let sum = Vec3.zero()
+    for p in points { sum = sum.add(p) }
+    sum.scale(1.0 / points.len.to_f64())
+}
+
+@derive(Copy)
+priv struct Quat {
+    w: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// The eigenvector of the largest eigenvalue of the symmetric 4x4 matrix `m` (row-major), by
+/// cyclic Jacobi rotations. 4x4 Jacobi converges in a handful of sweeps; the cap is a backstop.
+priv fn dominant_eigenvector(m: [f64; 16]) -> Quat {
+    let a: [f64; 16] = m
+    let v: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for sweep in 0..64 {
+        let off = 0.0
+        let total = 0.0
+        for i in 0..4 {
+            for j in 0..4 {
+                let e = a[i * 4 + j]
+                total += e * e
+                if i != j { off += e * e }
+            }
+        }
+        if off <= total * 1.0e-34 { break }
+        for p in 0..3 {
+            for q in (p + 1)..4 {
+                let apq = a[p * 4 + q]
+                if apq == 0.0 { continue }
+                let theta = (a[q * 4 + q] - a[p * 4 + p]) / (2.0 * apq)
+                let root = theta.abs() + (theta * theta + 1.0).sqrt()
+                let t = if theta < 0.0 { -1.0 / root } else { 1.0 / root }
+                let c = 1.0 / (t * t + 1.0).sqrt()
+                let s = t * c
+                for k in 0..4 {
+                    let akp = a[k * 4 + p]
+                    let akq = a[k * 4 + q]
+                    a[k * 4 + p] = c * akp - s * akq
+                    a[k * 4 + q] = s * akp + c * akq
+                }
+                for k in 0..4 {
+                    let apk = a[p * 4 + k]
+                    let aqk = a[q * 4 + k]
+                    a[p * 4 + k] = c * apk - s * aqk
+                    a[q * 4 + k] = s * apk + c * aqk
+                }
+                for k in 0..4 {
+                    let vkp = v[k * 4 + p]
+                    let vkq = v[k * 4 + q]
+                    v[k * 4 + p] = c * vkp - s * vkq
+                    v[k * 4 + q] = s * vkp + c * vkq
+                }
+            }
+        }
+    }
+    let best: u64 = 0
+    for j in 1..4 {
+        if a[j * 4 + j] > a[best * 4 + best] { best = j }
+    }
+    Quat { w: v[best], x: v[4 + best], y: v[8 + best], z: v[12 + best] }
+}
+
+/// The proper rotation and shift that best map `mobile[i]` onto `target[i]` in the least-squares
+/// sense, with the RMSD and the largest single deviation of that fit.
+///
+/// Fails when the sets differ in length, are empty, or hold a coordinate that is not finite.
+pub fn superpose(mobile: [Vec3], target: [Vec3]) -> Superposition fails { KabschError } {
+    if mobile.len != target.len {
+        fail KabschError { why: "point sets differ in length: ${mobile.len} and ${target.len}" }
+    }
+    if mobile.len == 0 {
+        fail KabschError { why: "nothing to superpose: the point sets are empty" }
+    }
+    for i in 0..mobile.len {
+        if !mobile[i].is_finite() || !target[i].is_finite() {
+            fail KabschError { why: "point $i has a coordinate that is not finite" }
+        }
+    }
+    let cm = centroid(mobile)
+    let ct = centroid(target)
+    // Cross-covariance of the centered sets: s_xy = sum of mobile.x * target.y.
+    let sxx = 0.0
+    let sxy = 0.0
+    let sxz = 0.0
+    let syx = 0.0
+    let syy = 0.0
+    let syz = 0.0
+    let szx = 0.0
+    let szy = 0.0
+    let szz = 0.0
+    for i in 0..mobile.len {
+        let a = mobile[i].sub(cm)
+        let b = target[i].sub(ct)
+        sxx += a.x * b.x
+        sxy += a.x * b.y
+        sxz += a.x * b.z
+        syx += a.y * b.x
+        syy += a.y * b.y
+        syz += a.y * b.z
+        szx += a.z * b.x
+        szy += a.z * b.y
+        szz += a.z * b.z
+    }
+    // Horn's symmetric matrix: its top eigenvector is the quaternion of the best rotation.
+    let horn: [f64; 16] = [
+        sxx + syy + szz, syz - szy, szx - sxz, sxy - syx,
+        syz - szy, sxx - syy - szz, sxy + syx, szx + sxz,
+        szx - sxz, sxy + syx, syy - sxx - szz, syz + szy,
+        sxy - syx, szx + sxz, syz + szy, szz - sxx - syy,
+    ]
+    let q = dominant_eigenvector(horn)
+    let rot = Mat3.from_quat(q.w, q.x, q.y, q.z)
+    // Written so that a NaN (from coordinates too large to square) is refused as well.
+    if !((rot.det() - 1.0).abs() <= 1.0e-9) {
+        fail KabschError { why: "the fitted transform is not a proper rotation" }
+    }
+    let transform = Rigid { rot, shift: ct.sub(rot.apply(cm)) }
+    let sum = 0.0
+    let worst = 0.0
+    for i in 0..mobile.len {
+        let d = transform.apply(mobile[i]).sub(target[i])
+        let d2 = d.dot(d)
+        sum += d2
+        if d2 > worst { worst = d2 }
+    }
+    let rmsd = (sum / mobile.len.to_f64()).sqrt()
+    if !std.f64.is_finite(rmsd) {
+        fail KabschError { why: "coordinates are too large to superpose" }
+    }
+    Superposition { transform, rmsd, max_dist_dev: worst.sqrt() }
+}
+
+/// As `superpose`, with point pair `i` counting `weights[i]` times: the proper rotation and
+/// shift that minimise the weighted sum of squared distances. The RMSD is the weighted one,
+/// `sqrt(sum of w d² / sum of w)`; the largest deviation is taken over pairs of non-zero weight.
+/// With equal weights it is `superpose`.
+///
+/// Fails when the lists differ in length, are empty, hold a coordinate that is not finite or a
+/// weight that is negative or not finite, or when every weight is zero.
+pub fn superpose_weighted(mobile: [Vec3], target: [Vec3], weights: [f64]) -> Superposition fails { KabschError } {
+    if mobile.len != target.len || mobile.len != weights.len {
+        fail KabschError { why: "point sets and weights differ in length: ${mobile.len}, ${target.len} and ${weights.len}" }
+    }
+    if mobile.len == 0 {
+        fail KabschError { why: "nothing to superpose: the point sets are empty" }
+    }
+    let total = 0.0
+    for i in 0..mobile.len {
+        if !mobile[i].is_finite() || !target[i].is_finite() {
+            fail KabschError { why: "point $i has a coordinate that is not finite" }
+        }
+        if !(weights[i] >= 0.0) || !std.f64.is_finite(weights[i]) {
+            fail KabschError { why: "point $i has a weight that is negative or not finite" }
+        }
+        total += weights[i]
+    }
+    if !(total > 0.0) {
+        fail KabschError { why: "nothing to superpose: every weight is zero" }
+    }
+    let cm = Vec3.zero()
+    let ct = Vec3.zero()
+    for i in 0..mobile.len {
+        cm = cm.add(mobile[i].scale(weights[i]))
+        ct = ct.add(target[i].scale(weights[i]))
+    }
+    cm = cm.scale(1.0 / total)
+    ct = ct.scale(1.0 / total)
+    let sxx = 0.0
+    let sxy = 0.0
+    let sxz = 0.0
+    let syx = 0.0
+    let syy = 0.0
+    let syz = 0.0
+    let szx = 0.0
+    let szy = 0.0
+    let szz = 0.0
+    for i in 0..mobile.len {
+        let w = weights[i]
+        let a = mobile[i].sub(cm)
+        let b = target[i].sub(ct)
+        sxx += w * a.x * b.x
+        sxy += w * a.x * b.y
+        sxz += w * a.x * b.z
+        syx += w * a.y * b.x
+        syy += w * a.y * b.y
+        syz += w * a.y * b.z
+        szx += w * a.z * b.x
+        szy += w * a.z * b.y
+        szz += w * a.z * b.z
+    }
+    let horn: [f64; 16] = [
+        sxx + syy + szz, syz - szy, szx - sxz, sxy - syx,
+        syz - szy, sxx - syy - szz, sxy + syx, szx + sxz,
+        szx - sxz, sxy + syx, syy - sxx - szz, syz + szy,
+        sxy - syx, szx + sxz, syz + szy, szz - sxx - syy,
+    ]
+    let q = dominant_eigenvector(horn)
+    let rot = Mat3.from_quat(q.w, q.x, q.y, q.z)
+    if !((rot.det() - 1.0).abs() <= 1.0e-9) {
+        fail KabschError { why: "the fitted transform is not a proper rotation" }
+    }
+    let transform = Rigid { rot, shift: ct.sub(rot.apply(cm)) }
+    let sum = 0.0
+    let worst = 0.0
+    for i in 0..mobile.len {
+        let d = transform.apply(mobile[i]).sub(target[i])
+        let d2 = d.dot(d)
+        sum += weights[i] * d2
+        if weights[i] > 0.0 && d2 > worst { worst = d2 }
+    }
+    let rmsd = (sum / total).sqrt()
+    if !std.f64.is_finite(rmsd) {
+        fail KabschError { why: "coordinates are too large to superpose" }
+    }
+    Superposition { transform, rmsd, max_dist_dev: worst.sqrt() }
+}
+
+/// The superposition points of `residues` in order: CA, or CA then CB, per residue.
+pub fn frame_points(residues: [ResidueFrame], atoms: AtomSet) -> Vec<Vec3> {
+    let out: Vec<Vec3> = []
+    for r in residues {
+        out.push(r.ca)
+        if atoms == .CaCb { out.push(r.cb) }
+    }
+    out
+}
+
+/// Superposes `query[i]` onto `hit[i]` using the chosen atoms of each residue frame.
+pub fn superpose_residues(query: [ResidueFrame], hit: [ResidueFrame], atoms: AtomSet) -> Superposition fails { KabschError } {
+    if query.len != hit.len {
+        fail KabschError { why: "residue lists differ in length: ${query.len} and ${hit.len}" }
+    }
+    let a = frame_points(query, atoms)
+    let b = frame_points(hit, atoms)
+    superpose(a, b)?
+}
+
+/// The fraction of matched positions `query[i]` / `hit[i]` that hold the same amino acid.
+/// Non-standard residues count as identical only when their names agree. 0 for empty lists.
+pub fn sequence_identity(query: [ResidueFrame], hit: [ResidueFrame]) -> f64 {
+    let n = if query.len < hit.len { query.len } else { hit.len }
+    if n == 0 { return 0.0 }
+    let same: u64 = 0
+    for i in 0..n {
+        let q = query[i]
+        let h = hit[i]
+        if q.aa == h.aa && (q.aa != AA_UNKNOWN || q.res_name == h.res_name) { same += 1 }
+    }
+    same.to_f64() / n.to_f64()
+}

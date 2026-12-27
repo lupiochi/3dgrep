@@ -1,0 +1,485 @@
+/// What the page calls: 3dgrep's motif search, superposition and drawing geometry for two
+/// structures held in memory, and the camera projection of the viewport.
+///
+/// Everything under `core/` is a copy of the command-line program's pure core
+/// (`web/sync_core.sh`), so a search here runs the code `3dgrep query` runs: the structures are
+/// parsed by `cif.blood`, the target is hashed into an index image in memory (`index.blood`),
+/// and `search.blood` finds, superposes (`kabsch.blood`) and scores the motif in it. Three
+/// pieces below are adapted from files that are not copied whole, because the rest of each
+/// needs a file system or a terminal:
+///
+/// - `build_index` is the helper of `src/core/search_tests.blood` (the indexer in
+///   `src/io/indexer.blood` does the same from files and across threads).
+/// - `default_coverage` and `motif_of` follow `src/io/engine.blood`.
+/// - `rotation_about_x`, `rotation_about_y`, `hit_atoms` and the framing in `scene_of` follow
+///   `src/ui/tui_viewer.blood` (`hit_atoms_of`, `frame_scene`, `scene_dot`).
+///
+/// Pure: no function here has a `needs`, and the package's `caps` is empty.
+namespace grep3d
+
+// ── from src/core/search_tests.blood ─────────────────────────────────────────────────────────
+
+/// The index image of `structures`, built in memory.
+priv fn build_index(structures: [MotifQuery], opts: BuildOptions) -> std.bytes.Bytes fails { IndexError } {
+    opts.validate()?
+    let parts: Vec<HashedStructure> = []
+    for s in structures {
+        parts.push(hash_structure(s.id, s.residues, opts)?)
+    }
+    sort_parts(mut parts)?
+    let shards: Vec<ShardImage> = [encode_shard(parts, s) for s in 0..KEY_SHARDS]
+    assemble_index(parts, shards, opts)?
+}
+
+// ── from src/io/engine.blood ─────────────────────────────────────────────────────────────────
+
+/// The pocket radius used when none is given, in Å.
+pub const DEFAULT_POCKET_RADIUS: f64 = 5.0
+
+/// The share of a ligand pocket's residues a hit must match when none is given.
+pub const POCKET_COVERAGE: f64 = 0.3
+
+/// Every residue of a hand-picked motif, and `POCKET_COVERAGE` of a ligand pocket.
+pub fn default_coverage(pocket: bool) -> f64 {
+    if pocket { POCKET_COVERAGE } else { 1.0 }
+}
+
+/// The motif of `structure`: the residues `selectors` names, or with a `ligand` the pocket
+/// within `radius` Å of its first copy.
+priv fn motif_of(structure: Structure, selectors: str, ligand: str, radius: f64) -> MotifQuery fails { QueryError } {
+    let residues = if ligand.len() > 0 {
+        try { extract_pocket_around_ligand(structure, ligand, radius)? } catch {
+            PocketError { why } => fail QueryError { why },
+        }
+    } else {
+        let picked = parse_selectors(selectors)?
+        select_residues(structure, picked)?
+    }
+    MotifQuery { id: structure.id.clone(), residues }
+}
+
+// ── from src/ui/tui_viewer.blood ─────────────────────────────────────────────────────────────
+
+/// Rotation by `angle` radians about the screen's horizontal axis.
+pub fn rotation_about_x(angle: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    Mat3 { xx: 1.0, xy: 0.0, xz: 0.0, yx: 0.0, yy: c, yz: 0.0 - s, zx: 0.0, zy: s, zz: c }
+}
+
+/// Rotation by `angle` radians about the screen's vertical axis.
+pub fn rotation_about_y(angle: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(angle)
+    Mat3 { xx: c, xy: 0.0, xz: s, yx: 0.0, yy: 1.0, yz: 0.0, zx: 0.0 - s, zy: 0.0, zz: c }
+}
+
+/// How far past the motif's own atoms the picture reaches, in Å, to show the backbone context.
+pub const CONTEXT_MARGIN: f64 = 4.0
+
+/// The heavy atoms of one hit and of the query laid over it, both in the hit's frame.
+priv struct HitAtoms {
+    query: Vec<HeavyResidue>,
+    hit: Vec<HeavyResidue>,
+}
+
+/// The heavy atoms to draw for `hit`: its matched residues and their neighbours from `target`,
+/// and the query's from `query`, moved onto the hit by the hit's Kabsch transform.
+priv fn hit_atoms(query: Structure, target: Structure, hit: MotifHit) -> HitAtoms {
+    let q = heavy_atoms_around(query, [m.query_label.clone() for m in hit.matches], FLANK_RESIDUES)
+    let h = heavy_atoms_around(target, [m.hit_label.clone() for m in hit.matches], FLANK_RESIDUES)
+    for i in 0..q.len() {
+        for j in 0..q[i].atoms.len() {
+            q[i].atoms[j].pos = hit.transform.apply(q[i].atoms[j].pos)
+        }
+    }
+    HitAtoms { query: q, hit: h }
+}
+
+/// The farthest atom of `residues` from `centre`, over the motif residues or over all of them.
+priv fn atoms_reach(residues: [HeavyResidue], centre: Vec3, motif_only: bool) -> f64 {
+    let far: f64 = 0.0
+    for res in residues {
+        if motif_only && !res.motif { continue }
+        for a in res.atoms {
+            let d = a.pos.dist(centre)
+            if d > far { far = d }
+        }
+    }
+    far
+}
+
+// ── what the page gets back ──────────────────────────────────────────────────────────────────
+
+/// What to search for and in what. Sent by the page as JSON.
+@derive(std.Json)
+pub struct SearchSpec {
+    /// Names for the two structures, as the hit table shows them.
+    pub query_id: str,
+    pub target_id: str,
+    /// The motif's residues, `A:57,A:102,A:195`. Not read when `ligand` is set.
+    pub residues: str,
+    /// A ligand's HET id: the motif is then the pocket around its first copy.
+    pub ligand: str,
+    /// Pocket radius in Å; 0 for the default.
+    pub radius: f64,
+    /// `func` (CA, CB and functional tip) or `cacb`.
+    pub atoms: str,
+    /// Largest RMSD of a hit, in Å; 0 for the default of 1.5.
+    pub max_rmsd: f64,
+    /// How many of the best hits come back with their heavy atoms for drawing.
+    pub scenes: u64,
+}
+
+/// One residue to draw: its heavy atoms as `names[i]` at `xyz[3i..3i+3]`.
+@derive(std.Json)
+pub struct ResidueJson {
+    pub label: str,
+    pub aa: str,
+    /// True for a residue of the motif, false for one of the residues either side of it.
+    pub motif: bool,
+    pub names: Vec<str>,
+    pub xyz: Vec<f64>,
+}
+
+/// One structure's side of a superposition. `bonds` are the covalent bonds inside the motif
+/// residues and `trace` the backbone path through every residue kept, peptide bonds included;
+/// both are six numbers a bond, the two ends.
+@derive(std.Json)
+pub struct SideJson {
+    pub residues: Vec<ResidueJson>,
+    pub bonds: Vec<f64>,
+    pub trace: Vec<f64>,
+}
+
+/// One matched residue pair: CA, CB and functional tip of both residues after superposition,
+/// and how far apart each of the three is. A tip is empty when the residue has none.
+@derive(std.Json)
+pub struct PairGeometry {
+    pub query: str,
+    pub hit: str,
+    pub query_ca: Vec<f64>,
+    pub query_cb: Vec<f64>,
+    pub query_tip: Vec<f64>,
+    pub hit_ca: Vec<f64>,
+    pub hit_cb: Vec<f64>,
+    pub hit_tip: Vec<f64>,
+    pub ca_dev: f64,
+    pub cb_dev: f64,
+    pub tip_dev: Option<f64>,
+}
+
+/// What is drawn for one hit, in the hit's frame.
+@derive(std.Json)
+pub struct SceneJson {
+    /// Centroid of the motif's CA and CB atoms, both structures.
+    pub centre: Vec<f64>,
+    /// The farthest CA or CB from `centre`: the frame of the CA-CB stub view.
+    pub stub_radius: f64,
+    /// The frame of the heavy-atom views: the farthest atom, no more than `CONTEXT_MARGIN` past
+    /// the motif's own.
+    pub atom_radius: f64,
+    pub query: SideJson,
+    pub hit: SideJson,
+    pub pairs: Vec<PairGeometry>,
+}
+
+/// A search and the drawings of its best hits (`scenes[i]` belongs to `report.hits[i]`).
+@derive(std.Json)
+pub struct ResultJson {
+    pub ok: bool,
+    pub report: ReportJson,
+    pub scenes: Vec<SceneJson>,
+    pub target_residues: u64,
+    pub index_bytes: u64,
+}
+
+/// A refusal: the input could not be read or searched.
+@derive(std.Json)
+pub struct ErrorJson {
+    pub ok: bool,
+    pub error: str,
+}
+
+/// One ligand of a structure file.
+@derive(std.Json)
+pub struct LigandJson {
+    pub id: str,
+    pub chain: str,
+    pub number: i64,
+    pub atoms: u64,
+}
+
+/// What a structure file holds: enough for the page to offer a motif to pick.
+@derive(std.Json)
+pub struct StructureJson {
+    pub ok: bool,
+    pub mmcif: bool,
+    pub atoms: u64,
+    pub residues: u64,
+    pub chains: Vec<str>,
+    pub ligands: Vec<LigandJson>,
+}
+
+priv fn xyz(p: Vec3) -> Vec<f64> { [p.x, p.y, p.z] }
+
+priv fn push_bond(mut out: Vec<f64>, b: Bond) {
+    out.push(b.a.x)
+    out.push(b.a.y)
+    out.push(b.a.z)
+    out.push(b.b.x)
+    out.push(b.b.y)
+    out.push(b.b.z)
+}
+
+priv fn side_json(residues: [HeavyResidue]) -> SideJson {
+    let out = SideJson { residues: [], bonds: [], trace: [] }
+    for i in 0..residues.len {
+        let res = residues[i]
+        let names: Vec<str> = []
+        let at: Vec<f64> = []
+        for a in res.atoms {
+            names.push(a.name.clone())
+            at.push(a.pos.x)
+            at.push(a.pos.y)
+            at.push(a.pos.z)
+        }
+        out.residues.push(ResidueJson { label: res.label.clone(), aa: aa_name(res.aa), motif: res.motif, names, xyz: at })
+        if res.motif {
+            for b in residue_bonds(res) { push_bond(mut out.bonds, b) }
+        }
+        for b in backbone_trace(res) { push_bond(mut out.trace, b) }
+        if i + 1 < residues.len {
+            if peptide_bond(res, residues[i + 1]) is .Some(b) { push_bond(mut out.trace, b) }
+        }
+    }
+    out
+}
+
+/// The residue of `structure` labelled `label`, when it has one.
+priv fn residue_labelled(structure: Structure, label: str) -> Option<u64> {
+    for i in 0..structure.residues.len() {
+        if structure.residues[i].label() == label { return .Some(i) }
+    }
+    .None
+}
+
+/// The drawing of `hit`: stubs from the hit itself, heavy atoms from the two structures.
+priv fn scene_of(query: Structure, target: Structure, hit: MotifHit) -> SceneJson {
+    let atoms = hit_atoms(query, target, hit)
+    let sum = Vec3.zero()
+    for m in hit.matches {
+        sum = sum.add(m.query_ca).add(m.query_cb).add(m.hit_ca).add(m.hit_cb)
+    }
+    let n = hit.matches.len()
+    let centre = if n > 0 { sum.scale(1.0 / (4 * n).to_f64()) } else { sum }
+    let radius: f64 = 1.0
+    let pairs: Vec<PairGeometry> = []
+    for m in hit.matches {
+        let points: [Vec3; 4] = [m.query_ca, m.query_cb, m.hit_ca, m.hit_cb]
+        for p in points {
+            let d = p.dist(centre)
+            if d > radius { radius = d }
+        }
+        let query_tip: Vec<f64> = []
+        if residue_labelled(query, m.query_label) is .Some(i) {
+            let r = query.residues[i]
+            if r.has_tip { query_tip = xyz(hit.transform.apply(r.tip)) }
+        }
+        let hit_tip: Vec<f64> = []
+        if residue_labelled(target, m.hit_label) is .Some(i) {
+            let r = target.residues[i]
+            if r.has_tip { hit_tip = xyz(r.tip) }
+        }
+        pairs.push(PairGeometry {
+            query: m.query_label.clone(),
+            hit: m.hit_label.clone(),
+            query_ca: xyz(m.query_ca),
+            query_cb: xyz(m.query_cb),
+            query_tip,
+            hit_ca: xyz(m.hit_ca),
+            hit_cb: xyz(m.hit_cb),
+            hit_tip,
+            ca_dev: m.query_ca.dist(m.hit_ca),
+            cb_dev: m.query_cb.dist(m.hit_cb),
+            tip_dev: m.tip_dev,
+        })
+    }
+    let motif = radius
+    let query_motif = atoms_reach(atoms.query, centre, true)
+    let hit_motif = atoms_reach(atoms.hit, centre, true)
+    if query_motif > motif { motif = query_motif }
+    if hit_motif > motif { motif = hit_motif }
+    let all = motif
+    let query_all = atoms_reach(atoms.query, centre, false)
+    let hit_all = atoms_reach(atoms.hit, centre, false)
+    if query_all > all { all = query_all }
+    if hit_all > all { all = hit_all }
+    SceneJson {
+        centre: xyz(centre),
+        stub_radius: radius,
+        atom_radius: if all < motif + CONTEXT_MARGIN { all } else { motif + CONTEXT_MARGIN },
+        query: side_json(atoms.query),
+        hit: side_json(atoms.hit),
+        pairs,
+    }
+}
+
+/// Why a call was refused, as one line of text.
+priv struct Refusal {
+    why: str,
+}
+
+priv fn text_of(d: [u8], what: str) -> str fails { Refusal } {
+    try { std.text.from_utf8_slice(d)? } catch {
+        _ => fail Refusal { why: "$what is not valid UTF-8" },
+    }
+}
+
+priv fn structure_of(id: str, data: [u8], what: str) -> Structure fails { Refusal } {
+    try { parse_structure(id, data)? } catch {
+        ParseError { line, why } => fail Refusal { why: "$what: line $line: $why" },
+    }
+}
+
+/// Parses both files, takes the motif from the query, indexes the target in memory and searches
+/// it: what `3dgrep index` and `3dgrep query` do between them, for one target structure.
+priv fn run_search(query_data: [u8], target_data: [u8], spec_data: [u8]) -> str fails { Refusal } {
+    let spec_text = text_of(spec_data, "the request")?
+    let spec: SearchSpec = try { std.json.decode(spec_text)? } catch {
+        _ => fail Refusal { why: "the request is not the JSON this module reads" },
+    }
+    let query = structure_of(spec.query_id, query_data, "query structure")?
+    let target = structure_of(spec.target_id, target_data, "target structure")?
+    let pocket = spec.ligand.len() > 0
+    let radius = if spec.radius > 0.0 { spec.radius } else { DEFAULT_POCKET_RADIUS }
+    let motif = try { motif_of(query, spec.residues, spec.ligand, radius)? } catch {
+        QueryError { why } => fail Refusal { why },
+    }
+    let whole: Vec<MotifQuery> = [MotifQuery { id: target.id.clone(), residues: target.residues.clone() }]
+    let image = try { build_index(whole, BuildOptions {})? } catch {
+        IndexError { why } => fail Refusal { why },
+    }
+    let opts = SearchOptions.new()
+    if spec.atoms == "cacb" { opts.atoms = .CaCb }
+    if spec.max_rmsd > 0.0 { opts.max_rmsd = spec.max_rmsd }
+    opts.adaptive = false
+    opts.coverage = default_coverage(pocket)
+    let view = try { IndexView.open(image.view_of())? } catch {
+        IndexError { why } => fail Refusal { why },
+    }
+    let report = try { search(view, motif, opts)? } catch {
+        IndexError { why } => fail Refusal { why },
+        QueryError { why } => fail Refusal { why },
+    }
+    let scenes: Vec<SceneJson> = []
+    for i in 0..report.hits.len() {
+        if i >= spec.scenes { break }
+        scenes.push(scene_of(query, target, report.hits[i]))
+    }
+    std.json.encode(ResultJson {
+        ok: true,
+        report: report_json(motif, report, 0),
+        scenes,
+        target_residues: target.residues.len(),
+        index_bytes: image.len(),
+    })
+}
+
+/// What `data` holds: its chains and its ligands (every `HETATM` group that is not water).
+priv fn run_inspect(data: [u8]) -> str fails { Refusal } {
+    let structure = structure_of("", data, "structure")?
+    let chains: Vec<str> = []
+    for r in structure.residues {
+        let known = for c in chains {
+            if c == r.chain { break true }
+        } else { false }
+        if !known { chains.push(r.chain.clone()) }
+    }
+    let ligands: Vec<LigandJson> = []
+    for a in structure.atoms {
+        if !a.hetatm || a.res_name == "HOH" || a.res_name == "DOD" { continue }
+        let at: Option<u64> = for i in 0..ligands.len() {
+            if ligands[i].id == a.res_name && ligands[i].chain == a.chain && ligands[i].number == a.res_seq { break .Some(i) }
+        } else { .None }
+        match at {
+            .Some(i) => ligands[i].atoms += 1,
+            .None => ligands.push(LigandJson { id: a.res_name.clone(), chain: a.chain.clone(), number: a.res_seq, atoms: 1 }),
+        }
+    }
+    std.json.encode(StructureJson {
+        ok: true,
+        mmcif: looks_like_mmcif(data),
+        atoms: structure.atoms.len(),
+        residues: structure.residues.len(),
+        chains,
+        ligands,
+    })
+}
+
+/// Writes `text` into `out` and gives its length in bytes, or minus the length when `out` is
+/// too small for it (nothing is written then, and the page calls again with a larger buffer).
+priv fn deliver(text: str, mut out: [u8]) -> i32 {
+    let n = text.len()
+    if n > out.len { return 0 - n.to_i32() }
+    for i in 0..n { out[i] = text.byte(i) }
+    n.to_i32()
+}
+
+priv fn refuse(why: str, mut out: [u8]) -> i32 {
+    deliver(std.json.encode(ErrorJson { ok: false, error: why.clone() }), mut out)
+}
+
+// ── exports ──────────────────────────────────────────────────────────────────────────────────
+
+/// Searches the structure file `target` for the motif `spec` (a `SearchSpec` as JSON) names in
+/// the structure file `query`. Writes a `ResultJson`, or an `ErrorJson` when either file or the
+/// request is refused, into `out` as UTF-8 JSON. Returns the bytes written, or minus the bytes
+/// needed when `out` is too small.
+@export("g3d_search")
+pub fn g3d_search(query: [u8], target: [u8], spec: [u8], mut out: [u8]) -> i32 {
+    let answer = try { run_search(query, target, spec)? } catch {
+        Refusal { why } => return refuse(why, mut out),
+    }
+    deliver(answer, mut out)
+}
+
+/// Describes the structure file `data` as a `StructureJson` in `out`. Returns as `g3d_search`.
+@export("g3d_inspect")
+pub fn g3d_inspect(data: [u8], mut out: [u8]) -> i32 {
+    let answer = try { run_inspect(data)? } catch {
+        Refusal { why } => return refuse(why, mut out),
+    }
+    deliver(answer, mut out)
+}
+
+/// Projects `points` (x, y, z triples in Å) onto the canvas, three numbers out for three in:
+/// `x` and `y` in canvas pixels and `z` the depth in Å towards the viewer.
+///
+/// `camera` holds ten numbers: yaw and pitch in radians, zoom, canvas width and height in
+/// pixels, the scene centre (x, y, z), the scene radius in Å, and the eye distance in scene
+/// radii (0 for the terminal viewer's orthographic view; above 0 points nearer the eye are
+/// drawn larger). The scene is turned by `rotation_about_x(pitch) * rotation_about_y(yaw)`
+/// about its centre and its radius is scaled to 85 % of the way to the canvas's nearer edge,
+/// the framing `3dgrep query --tui` uses.
+///
+/// Returns the number of points projected, or -1 when the three buffers do not fit together.
+@export("g3d_project")
+pub fn g3d_project(camera: [f64], points: [f64], mut out: [f64]) -> i32 {
+    if camera.len < 10 || points.len % 3 != 0 || out.len < points.len { return -1 }
+    let view = rotation_about_x(camera[1]).mul(rotation_about_y(camera[0]))
+    let width = camera[3]
+    let height = camera[4]
+    let centre = Vec3.new(camera[5], camera[6], camera[7])
+    let radius = if camera[8] > 0.0 { camera[8] } else { 1.0 }
+    let half = if width < height { width / 2.0 } else { height / 2.0 }
+    let scale = camera[2] * 0.85 * half / radius
+    let eye = camera[9] * radius
+    let n = points.len / 3
+    for i in 0..n {
+        let v = view.apply(Vec3.new(points[3 * i], points[3 * i + 1], points[3 * i + 2]).sub(centre))
+        let near = if eye > 0.0 && eye - v.z > 0.1 * eye { eye / (eye - v.z) } else { 1.0 }
+        out[3 * i] = width / 2.0 + v.x * scale * near
+        out[3 * i + 1] = height / 2.0 - v.y * scale * near
+        out[3 * i + 2] = v.z
+    }
+    n.to_i32()
+}

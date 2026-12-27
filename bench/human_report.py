@@ -201,7 +201,9 @@ def kinase_section(data):
         lines += ["", "\\* " + " and ".join(cut) + ": the search stopped at its limit of 4,000,000 seeds before it had "
                   "looked at every structure, and says so on standard error. With residues matched by "
                   "physicochemical group, a pocket of this size produces more seeds than the limit across 20,550 "
-                  "proteins, so what these rows show is an incomplete search, not a finding about kinases."]
+                  "proteins, so what these rows show is an incomplete search, not a finding about kinases. This "
+                  "was fixed after these tables were measured: see the Milestone 10B addendum at the end of the "
+                  "summary."]
     lines += ["", "Rank of each kinase imatinib is known to bind (RMSD of its best match, residues matched, lowest "
               "pLDDT among them):", ""]
     shown = [key for key in arms if "error" not in arms[key]]

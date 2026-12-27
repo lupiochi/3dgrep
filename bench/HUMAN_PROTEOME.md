@@ -20,7 +20,7 @@ All 20,550 first models of the human AlphaFold proteome (10.9 million residues),
 
 - 3dgrep returns 280 proteins in 15.3 s; all 280 are protein kinases, and ABL1, ABL2, DDR1, PDGFRB and PDGFRA are ranks 1 to 5 (DDR2 7, KIT 11, CSF1R 27, LCK 49, SRC 82).
 - Folddisco returns 19,326 proteins in 17.4 s, which is nearly the whole proteome; its ranking is good at the top (246 kinases before the first non-kinase, all ten targets in the first 92) and it reaches all 491 human kinases, which 3dgrep does not: 211 kinases are not in 3dgrep's list at all. Folddisco ranks LCK (4) and CSF1R (16) higher than 3dgrep; 3dgrep ranks KIT, PDGFRA, PDGFRB and DDR1 higher. Run time is a tie.
-- A real limitation: with `--group` (residues matched by physicochemical class) this 28-residue pocket produces more seeds than the search's limit of 4,000,000 across 20,550 proteins, so the search stops early and returns nothing. It says so on standard error, but the answer is not usable at this scale.
+- A limitation of the Milestone 10 binary that produced the tables below, fixed in Milestone 10B: with `--group` (residues matched by physicochemical class) this 28-residue pocket produces more seeds than the search's limit of 4,000,000 across 20,550 proteins, so that binary stopped early and returned nothing. It said so on standard error, but the answer was not usable at this scale. The `--group` rows of section 4 still show that run (0 hits). The current binary returns 384 proteins, 375 of them kinases, with all ten known targets, in 64.8 s; see the Milestone 10B addendum at the end of this summary.
 
 **Confidence on predicted structures: `--plddt-weight` does not help; a hard floor does, a little.**
 
@@ -38,6 +38,30 @@ All 20,550 first models of the human AlphaFold proteome (10.9 million residues),
 - Development and held-out families are reported separately in section 5. The constants frozen in Milestone 9 (tip weight 0.2, miss penalty 0.35, strict matching by default) were not touched.
 
 **Limits of this benchmark.** The 215 proteins too long for one AlphaFold model are represented by their first 1,400 residues only. Judging relies on UniProt's Pfam and active-site annotations, so an unannotated true site counts as a false positive. Two of the 12 families (thermolysin, class A beta-lactamase) have no human member, so every hit for them is a false positive by construction.
+
+### Milestone 10B addendum: `1IEP --ligand STI --group` after rarity-ordered seeding
+
+Added after the tables of this report were measured. Nothing else in this file was re-run; every table below is the Milestone 10 run as it was.
+
+**What changed.** Up to Milestone 10 the search grew seeds query triplet by query triplet, in the order of the query, until it reached its limit of 4,000,000 seeds, and stopped there. A large `--group` pocket spent the whole limit on its first, most common triplets and returned nothing. Since Milestone 10B, when the seeds of all query triplets exceed the limit, the triplets are ordered by how many index entries they match and the rarest that fit under the limit are searched across every structure. The result is still marked as truncated, and the report says how many triplets were left out. A query under the limit runs exactly as before.
+
+**What was measured.** The same query, the same grouped index (`human_groups.3dg`), the same 20,550 proteins and the same judging as section 4, by `python3 -I bench/check_group_seeding.py`, which runs the Milestone 10 binary (`bench/bin/3dgrep_m10`) and the current one side by side:
+
+| `1IEP --ligand STI --group` | Milestone 10 binary (section 4) | Milestone 10B binary |
+| --- | --- | --- |
+| proteins returned | 0 | 384 |
+| protein kinases among them | 0 | 375 (97.7 %) |
+| known imatinib targets found | 0 / 10 | 10 / 10 |
+| kinases before the first non-kinase | 0 | 343 |
+| search complete | no, stopped at the seed limit | no, 243 query triplets left out |
+| run time | 7.2 s | 64.8 s |
+| peak memory | 491 MiB | 594 MiB |
+
+- Ranks of the ten targets with `--group`: DDR1 1, ABL1 2, ABL2 3, PDGFRB 4, PDGFRA 5, DDR2 9, KIT 13, CSF1R 26, LCK 97, SRC 106.
+- The first non-kinase is NPR2 at rank 344 (a guanylyl cyclase with a kinase-homology domain). Nine of the 384 proteins are not annotated as protein kinases.
+- Against the exact search of this report (280 proteins, all kinases, 15.3 s), `--group` returns 375 of the 491 modelled kinases instead of 280, at the cost of nine non-kinases and about four times the run time. Folddisco still reaches all 491.
+- The exact search is unchanged: the two binaries return the same 280 proteins, hit for hit.
+- Still a limit: the answer is truncated. The 243 most common query triplets are not searched, so a protein that could only be reached through one of them is missed, and the search says so on standard error and in `--json`.
 
 <!-- hand:summary:end -->
 
@@ -111,7 +135,7 @@ Per query: process ms (matches printed).
 | 3dgrep `--ligand STI --group --plddt-weight` * | 0 | 0 | - | 0 | - | - | 0 / 10 | 7432 | 7424 |
 | Folddisco, default, the same residues | 19326 | 491 | 2.5 % | 246 | 50 | 100 | 10 / 10 | 17443 | - |
 
-\* 3dgrep `--ligand STI --group` and 3dgrep `--ligand STI --group --plddt-weight`: the search stopped at its limit of 4,000,000 seeds before it had looked at every structure, and says so on standard error. With residues matched by physicochemical group, a pocket of this size produces more seeds than the limit across 20,550 proteins, so what these rows show is an incomplete search, not a finding about kinases.
+\* 3dgrep `--ligand STI --group` and 3dgrep `--ligand STI --group --plddt-weight`: the search stopped at its limit of 4,000,000 seeds before it had looked at every structure, and says so on standard error. With residues matched by physicochemical group, a pocket of this size produces more seeds than the limit across 20,550 proteins, so what these rows show is an incomplete search, not a finding about kinases. This was fixed after these tables were measured: see the Milestone 10B addendum at the end of the summary.
 
 Rank of each kinase imatinib is known to bind (RMSD of its best match, residues matched, lowest pLDDT among them):
 

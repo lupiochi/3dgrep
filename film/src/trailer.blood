@@ -1,0 +1,751 @@
+/// 3dgrep trailer. Twenty-six seconds, five scenes: what it is, why it exists, what it finds, how
+/// it works, end card. Stage coordinates: 960 x 540 points. Scenes 1 to 3 are ray traced; scene 2
+/// uses the real coordinates of 1SGT and 1CSE (see trailer_data.blood, which film/build.sh appends
+/// to this file). Every figure on screen is from the 3dgrep benchmark reports; film/README.md
+/// lists where each one comes from.
+namespace bloodshot.grep3d_trailer
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+// Palette of the brief.
+priv const OBSIDIAN: ui.Color = ui.Color.srgb(5u8, 7u8, 13u8, 1.0)
+priv const CYAN: ui.Color = ui.Color.srgb(34u8, 211u8, 238u8, 1.0)
+priv const AMBER: ui.Color = ui.Color.srgb(245u8, 158u8, 11u8, 1.0)
+priv const ROSE: ui.Color = ui.Color.srgb(251u8, 113u8, 133u8, 1.0)
+priv const TYPE: ui.Color = ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+priv const SILVER: ui.Color = ui.Color.srgb(203u8, 213u8, 225u8, 1.0)
+priv const PANEL: ui.Color = ui.Color.srgb(9u8, 12u8, 21u8, 0.93)
+priv const EDGE: ui.Color = ui.Color.srgb(51u8, 65u8, 85u8, 1.0)
+
+// Editorial cuts, in seconds.
+priv const CUT_1: f32 = 3.8
+priv const CUT_2: f32 = 10.8
+priv const CUT_3: f32 = 16.8
+priv const CUT_4: f32 = 21.8
+priv const END: f32 = 26.0
+
+// Scene 2: the two proteins stay apart until PART, then close and meet at SNAP.
+priv const PART: f32 = 6.4
+priv const SNAP: f32 = 7.0
+
+// Scene 3: 20,550 proteins, 280 of them hits.
+priv const NODES: u64 = 20550
+priv const HITS: u64 = 280
+priv const DISC: f32 = 3.3
+priv const SCAN_FROM: f32 = 12.0
+priv const SCAN_TO: f32 = 13.4
+// The three best pockets are named one after another, after the answer has landed.
+priv const TOP_AT: f32 = 13.75
+priv const TOP_STEP: f32 = 0.2
+
+priv fn clock() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+
+priv fn span(t: f32, from: f32, to: f32) -> f32 { ui.clamp01((t - from) / (to - from)) }
+priv fn settle(t: f32, from: f32, dur: f32) -> f32 { bloodshot.ease_at(bloodshot.Ease.glide(), span(t, from, from + dur)) }
+priv fn pulse(t: f32, at: f32, decay: f32) -> f32 {
+    if t < at { 0.0 } else { let w = 1.0 - span(t, at, at + decay); w * w * w }
+}
+
+pub struct TuiRun { pub col: f32, pub row: f32, pub r: u8, pub g: u8, pub b: u8, pub bold: bool, pub text: str }
+
+priv struct Rig {
+    sgt_ribbon: bloodshot.MeshId
+    cse_ribbon: bloodshot.MeshId
+    sgt_sticks: bloodshot.MeshId
+    cse_sticks: bloodshot.MeshId
+    ball: bloodshot.MeshId
+    card: bloodshot.MeshId
+    ring: bloodshot.MeshId
+    sgt_atoms: Vec<f32>
+    cse_atoms: Vec<f32>
+    crowd: Vec<f32>
+    found: Vec<f32>
+    dots: Vec<f32>
+    runs: Vec<TuiRun>
+    mono_em: f32
+}
+
+// ── Drawing helpers ───────────────────────────────────────────────────────────────────────────
+
+priv fn label(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, s: str,
+              x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    bloodshot.draw_text_spec(mut view, mut stage, key, s, bloodshot.TextSpec { x, y, size_pt: size, face, ink })
+}
+
+priv fn label_mid(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, s: str,
+                  x: f32, y: f32, size: f32, face: u8, ink: ui.Color) {
+    label(mut view, mut stage, key, s, x - 0.5 * bloodshot.text_w(s, size, face), y, size, face, ink)
+}
+
+/// One centred line in two colours: `a` then `b`, set as one line of type.
+priv fn label_two(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, a: str, b: str,
+                  cx: f32, y: f32, size: f32, face: u8, ink_a: ui.Color, ink_b: ui.Color) {
+    let w = bloodshot.text_w("${a}${b}", size, face)
+    let x = cx - 0.5 * w
+    label(mut view, mut stage, "$key.a", a, x, y, size, face, ink_a)
+    label(mut view, mut stage, "$key.b", b, x + w - bloodshot.text_w(b, size, face), y, size, face, ink_b)
+}
+
+priv fn box(mut view: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color) {
+    let _ = bloodshot.draw_panel_spec(mut view, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius, fill })
+}
+
+priv fn frame(mut view: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: ui.Color, edge: ui.Color) {
+    let _ = bloodshot.draw_panel_spec(mut view, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec {
+        radius, fill, border: edge, border_w: 1.0
+    })
+}
+
+priv fn disc(mut view: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, r: f32, ink: ui.Color) {
+    box(mut view, key, x - r, y - r, 2.0 * r, 2.0 * r, r, ink)
+}
+
+/// The picture falls away to the background colour towards the bottom edge, so a headline set
+/// there reads over the ray-traced plate.
+priv fn floor_shade(mut view: ui.View<bloodshot.PreviewMsg>, key: str, top: f32, a: f32) {
+    for k in 0..12 {
+        let y = top + 10.0 * k.to_f32()
+        box(mut view, "$key.$k", 0.0, y, 960.0, 540.0 - y, 0.0, OBSIDIAN.with_alpha(0.2 * a))
+    }
+}
+
+/// A rounded badge with one short line of type, centred on `cx`.
+priv fn pill(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, s: str,
+             cx: f32, y: f32, size: f32, edge: ui.Color, a: f32) {
+    let w = bloodshot.text_w(s, size, ui.FACE_SEMIBOLD) + 40.0
+    let h = size + 20.0
+    frame(mut view, key, cx - 0.5 * w, y, w, h, 0.5 * h, lit(PANEL, a), lit(edge, a))
+    label_mid(mut view, mut stage, "$key.t", s, cx, y + 8.0, size, ui.FACE_SEMIBOLD, lit(TYPE, a))
+}
+
+priv fn grouped(n: u64) -> str {
+    if n < 1000 { return "${n}" }
+    let low = n % 1000
+    let pad = if low < 10 { "00" } else if low < 100 { "0" } else { "" }
+    "${n / 1000},${pad}${low}"
+}
+
+priv fn lit(c: ui.Color, a: f32) -> ui.Color { c.scale_alpha(a) }
+
+priv fn glow(c: bloodshot.V3, k: f32) -> bloodshot.V3 { c.mul(k) }
+
+// ── Scene 1: what it is ───────────────────────────────────────────────────────────────────────
+
+priv fn intro_camera(t: f32) -> bloodshot.Camera3D {
+    // Focused far in front of the protein, wide open: the fold is a soft shape, not a subject.
+    let eye = v(0.02 * t, 0.2, 5.8 - 0.07 * t)
+    bloodshot.Camera3D.photograph(eye, v(0.0, 0.0, 0.0), 2.6, 0.24, 0.49, 1.3)
+}
+
+priv fn expose_intro(r: Rig, t: f32, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 40u32, bounces: 3u32, sample_key: .Some(11u64)
+        denoise_passes: 3u32, coverage_filter: 0.62
+        environment: v(0.0022, 0.0028, 0.0052), exposure: 1.0
+    })
+    let at = bloodshot.Transform3D { origin: v(0.5, -0.05, 0.0) }.rotated_about(v(0.2, 1.0, 0.1), 0.5 + 0.06 * t)
+    s.instance(r.sgt_ribbon, at, bloodshot.Material3D {
+        albedo: bloodshot.V3.srgb(150u8, 16u8, 48u8), roughness: 0.42, clearcoat: 0.4, coat_roughness: 0.2
+        subsurface: 0.5, subsurface_radius: v(0.36, 0.04, 0.07)
+    })
+    let target = v(0.0, 0.0, 0.0)
+    s.area_light(r.card, v(-3.2, 4.4, 5.2), target, v(0.0, 1.0, 0.0), 3.4, 3.4, v(330.0, 322.0, 345.0).mul(0.16))
+    s.area_light(r.card, v(0.6, -3.8, 2.4), target, v(0.0, 0.0, 1.0), 3.0, 3.0, v(260.0, 30.0, 70.0).mul(0.45))
+}
+
+priv fn act_intro(r: Rig, t: f32, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+    let open = intro_camera(t)
+    expose_intro(r, t, mut stage.scene3d, open, intro_camera(t + stage.shutter_s))
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.04, bloom_threshold: 1.0, bloom_intensity: 0.1, bloom_radius_px: 26.0, vignette: 0.34
+    })
+    // Two beats: the tool everyone knows, then this one. Both lines hold to the cut, so each can
+    // be read once at an easy pace.
+    let a1 = settle(t, 0.2, 0.35)
+    label_mid(mut view, mut stage, "one", "grep searches text.", 480.0, 190.0, 26.0, ui.FACE_MEDIUM, lit(SILVER, a1))
+    let a2 = settle(t, 1.0, 0.3)
+    label_two(mut view, mut stage, "two", "3dgrep", " searches protein shapes.", 480.0, 244.0, 38.0, ui.FACE_BOLD,
+              lit(CYAN, a2), lit(TYPE, a2))
+}
+
+// ── Scene 2: same chemistry, different disguise ───────────────────────────────────────────────
+
+/// How far the two proteins have come together: 0 apart, 1 superposed. They hold apart, then
+/// close with rising speed so that contact lands on SNAP.
+priv fn approach(t: f32) -> f32 {
+    if t < PART {
+        0.06 * bloodshot.ease_at(bloodshot.Ease.glide(), span(t, CUT_1, PART))
+    } else {
+        let u = span(t, PART, SNAP)
+        0.06 + 0.94 * u * u * u
+    }
+}
+
+priv fn apart(side: f32, p: f32) -> bloodshot.V3 {
+    let off = if side < 0.0 { v(-3.0, 0.1, 0.2) } else { v(3.0, -0.1, 0.3) }
+    off.mul(1.0 - p)
+}
+
+priv fn pose(side: f32, p: f32) -> bloodshot.Transform3D {
+    let axis = if side < 0.0 { v(0.25, 1.0, 0.15) } else { v(-0.2, 1.0, 0.3) }
+    bloodshot.Transform3D { origin: apart(side, p) }.rotated_about(axis, side * 1.2 * (1.0 - p))
+}
+
+priv fn lock_camera(t: f32) -> bloodshot.Camera3D {
+    let drift = span(t, CUT_1, CUT_2)
+    // Wide while the two folds are apart; it moves in on the active site once they meet.
+    let near = settle(t, SNAP - 0.3, 2.6)
+    let turn = -0.3 + 0.5 * drift
+    let far = 12.5 - 7.4 * near
+    let eye = v(far * std.f32.sin(turn), 0.45 - 0.15 * near, far * std.f32.cos(turn))
+    let aim = v(0.0, -1.35 + 1.05 * near, -0.1)
+    let focus = v(0.0, 0.1, 0.0).sub(eye).dot(aim.sub(eye).unit())
+    bloodshot.Camera3D.photograph(eye, aim, focus, 0.24, 0.49, 3.2 + 4.0 * (1.0 - near))
+}
+
+priv fn side_chain(mut s: bloodshot.Scene3D, r: Rig, atoms: Vec<f32>, sticks: bloodshot.MeshId,
+                   at: bloodshot.Transform3D, tint: bloodshot.V3, fire: f32) {
+    // An opaque surface with any emission is a pure emitter in MetalRT, so the bonds carry the
+    // light and the atoms stay lit, glossy spheres that take the same colour.
+    let cold = bloodshot.V3.srgb(76u8, 5u8, 25u8)
+    let skin = bloodshot.Material3D {
+        albedo: cold.add(tint.sub(cold).mul(ui.clamp01(fire))), roughness: 0.28
+        clearcoat: 0.6, coat_roughness: 0.08
+    }
+    s.instance(sticks, at, bloodshot.Material3D { albedo: skin.albedo, roughness: 0.3, emission: glow(tint, 1.5 * fire) })
+    for i in 0..(atoms.len() / 4) {
+        let o = i * 4
+        // Nitrogen and oxygen read a little larger than carbon.
+        let size: f32 = if atoms[o + 3] > 0.5 { 0.046 } else { 0.038 }
+        let here = bloodshot.Transform3D.at(v(atoms[o], atoms[o + 1], atoms[o + 2])).scaled(size, size, size)
+        s.instance(r.ball, at.compose(here), skin)
+    }
+}
+
+priv fn expose_lock(r: Rig, t: f32, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 40u32, bounces: 5u32, sample_key: .Some(57u64)
+        denoise_passes: 3u32, coverage_filter: 0.62
+        environment: v(0.0022, 0.0028, 0.0052), exposure: 1.0
+    })
+    let p = approach(t)
+    let left = pose(-1.0, p)
+    let right = pose(1.0, p)
+    let hit = pulse(t, SNAP, 0.7)
+    // Once the sites meet, the backbones step back and the side chains carry the picture.
+    let back = 1.0 - 0.5 * settle(t, SNAP, 0.9)
+    let scaffold = bloodshot.Material3D {
+        albedo: bloodshot.V3.srgb(225u8, 29u8, 72u8).mul(back), roughness: 0.34, clearcoat: 0.55, coat_roughness: 0.14
+        subsurface: 0.5, subsurface_radius: v(0.42, 0.06, 0.09)
+    }
+    let deep = bloodshot.Material3D {
+        albedo: bloodshot.V3.srgb(150u8, 16u8, 48u8).mul(back), roughness: 0.38, clearcoat: 0.55, coat_roughness: 0.16
+        subsurface: 0.5, subsurface_radius: v(0.36, 0.04, 0.07)
+    }
+    s.instance(r.sgt_ribbon, left, scaffold)
+    s.instance(r.cse_ribbon, right, deep)
+    // The catalytic side chains glow from the start and flare on contact.
+    let cyan = bloodshot.V3.srgb(34u8, 211u8, 238u8)
+    let amber = bloodshot.V3.srgb(245u8, 158u8, 11u8)
+    let fire = 0.7 * settle(t, CUT_1 + 0.3, 0.6) + 0.5 * settle(t, SNAP, 0.15) + 1.6 * hit
+    side_chain(mut s, r, r.sgt_atoms, r.sgt_sticks, left, cyan, fire)
+    side_chain(mut s, r, r.cse_atoms, r.cse_sticks, right, amber, fire)
+    let up = v(0.0, 1.0, 0.0)
+    let target = v(0.0, 0.0, 0.0)
+    // The scaffolds answer the contact with a swell of light, not with emission of their own.
+    let swell = 1.0 + 1.5 * hit
+    s.area_light(r.card, v(-3.2, 4.4, 5.2), target, up, 3.4, 3.4, v(330.0, 322.0, 345.0).mul(swell))
+    s.area_light(r.card, v(4.4, 1.8, -3.6), target, up, 2.2, 3.2, v(70.0, 250.0, 300.0).mul(swell))
+    s.area_light(r.card, v(0.6, -3.8, 2.4), target, v(0.0, 0.0, 1.0), 3.0, 3.0, v(260.0, 30.0, 70.0))
+}
+
+priv fn act_lock(r: Rig, t: f32, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+    let open = lock_camera(t)
+    expose_lock(r, t, mut stage.scene3d, open, lock_camera(t + stage.shutter_s))
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.16, bloom_radius_px: 26.0, vignette: 0.26
+    })
+    floor_shade(mut view, "shade", 340.0, 1.0)
+    floor_shade(mut view, "shade_low", 392.0, 3.0)
+
+    // One plain line while the two are apart; it leaves just before they meet.
+    let a_a = settle(t, CUT_1 + 0.1, 0.35) * (1.0 - span(t, SNAP - 0.25, SNAP - 0.05))
+    label_mid(mut view, mut stage, "why.a", "Two very different proteins.", 480.0, 432.0, 30.0, ui.FACE_SEMIBOLD, lit(TYPE, a_a))
+
+    let a_b = settle(t, SNAP, 0.25)
+    label_mid(mut view, mut stage, "why.b", "Identical 3D active site.", 480.0, 418.0, 34.0, ui.FACE_BOLD, lit(TYPE, a_b))
+    let a_pill = settle(t, SNAP + 0.35, 0.3)
+    let warm = bloodshot.mix_color(CYAN, TYPE, pulse(t, SNAP + 0.35, 0.8))
+    pill(mut view, mut stage, "fit", "0.85 Å MATCH", 480.0, 474.0, 15.0, warm, a_pill)
+}
+
+// ── Scene 3: the human proteome ───────────────────────────────────────────────────────────────
+
+priv fn scatter(i: u64) -> f32 { ((i * 2654435761) >> 9 & 1023).to_f32() / 1023.0 }
+
+/// Index of hit `k` among the 20,550 nodes: one per stride, jittered inside it, so the indices
+/// are distinct and ascending.
+priv fn hit_node(k: u64) -> u64 { k * NODES / HITS + ((k + 11) * 2654435761 >> 11 & 4095) % 73 }
+
+/// A sunflower disc: equal area per node. The layout is schematic; the counts are exact.
+priv fn node_at(i: u64) -> bloodshot.V3 {
+    let rim = DISC * std.f32.sqrt((i.to_f32() + 0.5) / NODES.to_f32())
+    let turn = i.to_f32() * 2.3999632
+    v(rim * std.f32.cos(turn), (scatter(i) - 0.5) * 0.12, rim * std.f32.sin(turn))
+}
+
+priv fn scan_reach(t: f32) -> f32 { (DISC + 0.06) * span(t, SCAN_FROM, SCAN_TO) }
+
+priv fn scan_camera(t: f32) -> bloodshot.Camera3D {
+    let u = span(t, CUT_2, CUT_3)
+    let w = 0.5 * bloodshot.ease_at(bloodshot.Ease.glide(), u) + 0.5 * u
+    let eye = v(-0.5 + 0.5 * w, 3.5 - 0.5 * w, 6.3 - 1.0 * w)
+    let aim = v(0.0, -0.75, 0.2)
+    let focus = v(0.0, 0.0, 0.3).sub(eye).dot(aim.sub(eye).unit())
+    bloodshot.Camera3D.photograph(eye, aim, focus, 0.24, 0.49, 4.0)
+}
+
+priv fn expose_scan(r: Rig, t: f32, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 32u32, bounces: 3u32, sample_key: .Some(1u64)
+        denoise_passes: 3u32, coverage_filter: 0.62
+        environment: v(0.0022, 0.0028, 0.0052), exposure: 1.0
+    })
+    // The field streams in on a long turn and keeps drifting.
+    let turn = -1.5 * (1.0 - settle(t, CUT_2, 1.6)) + 0.035 * (t - CUT_2)
+    let spin = bloodshot.Transform3D {}.yaw(turn)
+    let reach = scan_reach(t)
+    let done = settle(t, SCAN_TO, 0.8)
+    let cyan = bloodshot.V3.srgb(34u8, 211u8, 238u8)
+    let amber = bloodshot.V3.srgb(245u8, 158u8, 11u8)
+    // Everything that is not a hit falls back once the scan has passed.
+    let crowd = bloodshot.Material3D {
+        albedo: bloodshot.V3.srgb(225u8, 29u8, 72u8).mul(1.0 - 0.72 * done), roughness: 0.45
+        clearcoat: 0.3, coat_roughness: 0.2
+    }
+    s.sphere_cloud(bloodshot.SphereCloud3D.from_packed(r.crowd), spin, crowd)
+    let waiting = bloodshot.SphereCloud3D {}
+    for k in 0..HITS {
+        let o = k * 4
+        let at = v(r.found[o], r.found[o + 1], r.found[o + 2])
+        let rim = r.found[o + 3]
+        if t >= SCAN_FROM && rim <= reach {
+            // Time since the ring crossed this node.
+            let since = (reach - rim) / (DISC + 0.06) * (SCAN_TO - SCAN_FROM)
+            let pop: f32 = if t < SCAN_TO { 1.0 - ui.clamp01(since / 0.35) } else { 0.0 }
+            let size = 0.024 + 0.02 * pop * pop
+            s.instance(r.ball, spin.compose(bloodshot.Transform3D.at(at).scaled(size, size, size)), bloodshot.Material3D {
+                albedo: amber, roughness: 0.3, emission: glow(amber, 2.4 + 5.0 * pop * pop)
+            })
+        } else {
+            waiting.push(at, 0.011)
+        }
+    }
+    s.sphere_cloud(waiting, spin, crowd)
+    // The query pocket sits at the centre; the scanner ring leaves from it.
+    let core = 0.07 + 0.02 * pulse(t, SCAN_FROM, 0.5)
+    s.instance(r.ball, bloodshot.Transform3D.at(v(0.0, 0.1, 0.0)).scaled(core, core, core), bloodshot.Material3D {
+        albedo: cyan, roughness: 0.2, emission: glow(cyan, 4.0 + 6.0 * pulse(t, SCAN_FROM, 0.5))
+    })
+    if t >= SCAN_FROM && t < SCAN_TO + 0.5 {
+        let wide = std.num.max<f32>(reach, 0.02)
+        let fade = 1.0 - span(t, SCAN_TO, SCAN_TO + 0.5)
+        s.instance(r.ring, bloodshot.Transform3D.at(v(0.0, 0.07, 0.0)).scaled(wide, 1.0, wide), bloodshot.Material3D {
+            albedo: cyan, roughness: 0.3, emission: glow(cyan, 9.0 * fade)
+        })
+    }
+    let up = v(0.0, 0.0, -1.0)
+    s.area_light(r.card, v(-1.0, 6.5, 2.5), v(0.0, 0.0, 0.0), up, 6.0, 6.0, v(520.0, 500.0, 520.0))
+    s.area_light(r.card, v(5.5, 2.2, -4.0), v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 3.0, 3.0, v(40.0, 130.0, 160.0))
+}
+
+priv fn act_scan(r: Rig, t: f32, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+    let open = scan_camera(t)
+    expose_scan(r, t, mut stage.scene3d, open, scan_camera(t + stage.shutter_s))
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+        log_contrast: 1.06, bloom_threshold: 1.0, bloom_intensity: 0.15, bloom_radius_px: 22.0, vignette: 0.3
+    })
+    floor_shade(mut view, "shade", 372.0, 1.5)
+
+    // Before the wave: the question, in two lines.
+    let gone = 1.0 - span(t, SCAN_TO - 0.25, SCAN_TO - 0.05)
+    let a1 = settle(t, CUT_2 + 0.05, 0.3) * gone
+    label_mid(mut view, mut stage, "ask.1", "Take one leukemia drug pocket.", 480.0, 410.0, 28.0, ui.FACE_MEDIUM, lit(SILVER, a1))
+    let a2 = settle(t, CUT_2 + 0.45, 0.3) * gone
+    label_mid(mut view, mut stage, "ask.2", "Scan all ${grouped(NODES)} human proteins.", 480.0, 452.0, 28.0, ui.FACE_BOLD, lit(TYPE, a2))
+
+    // As the hits lock in: the answer, and the three best pockets.
+    let a3 = settle(t, SCAN_TO, 0.3)
+    let warm = bloodshot.mix_color(AMBER, TYPE, pulse(t, SCAN_TO, 0.6))
+    label_two(mut view, mut stage, "got", "${HITS}", " human kinases found in 15s.", 480.0, 428.0, 34.0, ui.FACE_BOLD,
+              lit(warm, a3), lit(TYPE, a3))
+    let names = ["ABL1", "ABL2", "DDR1"]
+    let a4 = settle(t, TOP_AT - 0.05, 0.25)
+    frame(mut view, "top", 724.0, 96.0, 192.0, 176.0, 8.0, lit(PANEL, a4), lit(EDGE, a4))
+    for k in 0..3 {
+        let at = TOP_AT + TOP_STEP * k.to_f32()
+        let a = settle(t, at, 0.2)
+        let y = 112.0 + 50.0 * k.to_f32()
+        let ink = bloodshot.mix_color(TYPE, AMBER, pulse(t, at, 0.7))
+        box(mut view, "top.bar$k", 740.0, y + 5.0, 3.0, 32.0, 1.5, lit(AMBER, a))
+        label(mut view, mut stage, "top.n$k", "#${k + 1}", 756.0, y + 7.0, 20.0, ui.FACE_MONO, lit(SILVER, a))
+        label(mut view, mut stage, "top.g$k", names[k], 804.0, y, 30.0, ui.FACE_BOLD, lit(ink, a))
+    }
+}
+
+// ── Scene 4: built for agents ─────────────────────────────────────────────────────────────────
+
+priv const PANE_X: f32 = 48.0
+priv const PANE_Y: f32 = 72.0
+priv const CELL_W: f32 = 8.3
+priv const CELL_H: f32 = 14.1
+priv const PANE_COL: f32 = 59.0
+priv const PANE_ROW: f32 = 1.0
+
+priv const CARD_X: f32 = 572.0
+priv const CARD_W: f32 = 340.0
+// The three cards enter one after another; each is fully in with time to be read once.
+priv const CARD_AT: f32 = 17.2
+priv const CARD_STEP: f32 = 0.45
+
+/// A card: a title, and one plain sentence set on two lines.
+priv fn feature(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, title: str, one: str, two: str,
+                y: f32, ink: ui.Color, a: f32) {
+    let x = CARD_X
+    frame(mut view, key, x, y, CARD_W, 118.0, 8.0, lit(PANEL, a), lit(EDGE, a))
+    box(mut view, "$key.bar", x + 18.0, y + 19.0, 4.0, 80.0, 2.0, lit(ink, a))
+    label(mut view, mut stage, "$key.t", title, x + 38.0, y + 17.0, 21.0, ui.FACE_BOLD, lit(TYPE, a))
+    label(mut view, mut stage, "$key.s1", one, x + 38.0, y + 53.0, 16.0, ui.FACE_MEDIUM, lit(ink, a))
+    label(mut view, mut stage, "$key.s2", two, x + 38.0, y + 76.0, 16.0, ui.FACE_MEDIUM, lit(ink, a))
+}
+
+priv fn act_console(r: Rig, t: f32, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+    box(mut view, "backdrop", 0.0, 0.0, stage.canvas.w, stage.canvas.h, 0.0, OBSIDIAN)
+    let size = 100.0 * CELL_W / r.mono_em
+    let a0 = settle(t, CUT_3 + 0.05, 0.3)
+    label(mut view, mut stage, "cmd", "$ 3dgrep query -s 1SGT.cif -r A:57,A:102,A:195 --tui triad.3dg",
+          PANE_X, 38.0, 12.0, ui.FACE_MONO, lit(TYPE, a0))
+    frame(mut view, "pane", PANE_X, PANE_Y, 59.0 * CELL_W, 32.0 * CELL_H, 6.0, lit(ui.Color.srgb(15u8, 18u8, 22u8, 1.0), a0), lit(EDGE, a0))
+
+    // The frame is the real viewer, captured once; it is revealed column by column.
+    let sweep = PANE_COL + 68.0 * settle(t, CUT_3 + 0.1, 1.0)
+    let dot = 2.3 * CELL_W / 7.75
+    for i in 0..(r.dots.len() / 5) {
+        let o = i * 5
+        let col = r.dots[o]
+        if col >= PANE_COL && col <= sweep {
+            let ink = ui.Color.srgb(r.dots[o + 2].to_u8(), r.dots[o + 3].to_u8(), r.dots[o + 4].to_u8(),
+                                    ui.clamp01((sweep - col) / 8.0))
+            let x = PANE_X + (col - PANE_COL) * CELL_W
+            let y = PANE_Y + (r.dots[o + 1] - PANE_ROW) * CELL_H
+            stage.light(ui.engine.quad(ui.Rect.new(x - 0.5 * dot, y - 0.5 * dot, dot, dot), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+                                       0.5 * dot, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+        }
+    }
+    for i in 0..r.runs.len() {
+        let run = r.runs[i]
+        if run.col >= PANE_COL && run.col <= sweep && run.row >= PANE_ROW && run.row < 32.0 {
+            // The viewer's darkest depth shade is lifted a little so its type stays readable.
+            let raw = ui.Color.srgb(run.r, run.g, run.b, 1.0)
+            let dark = run.r.to_u64() + run.g.to_u64() + run.b.to_u64() < 330
+            let ink = if dark { bloodshot.mix_color(raw, TYPE, 0.2) } else { raw }
+            label(mut view, mut stage, "r$i", run.text, PANE_X + (run.col - PANE_COL) * CELL_W,
+                  PANE_Y + (run.row - PANE_ROW) * CELL_H - 1.0, size, ui.FACE_MONO,
+                  lit(ink, ui.clamp01((sweep - run.col) / 8.0)))
+        }
+    }
+
+    // Right: who it is for, then why an agent wants it, a title and one line each.
+    label(mut view, mut stage, "for", "Built for AI Agents & Bio-ML.", CARD_X, 26.0, 24.0, ui.FACE_BOLD,
+          lit(TYPE, settle(t, CUT_3 + 0.05, 0.3)))
+    feature(mut view, mut stage, "f1", "Clean answers", "Hundreds of real hits,", "not 19,000 rows of noise",
+            72.0, CYAN, settle(t, CARD_AT, 0.25))
+    feature(mut view, mut stage, "f2", "155 ms motif search", "One index file.", "Nothing else to open.",
+            239.0, AMBER, settle(t, CARD_AT + CARD_STEP, 0.25))
+    feature(mut view, mut stage, "f3", "Safe to hand to an agent", "The compiler proves", "it has no network access",
+            406.0, ROSE, settle(t, CARD_AT + 2.0 * CARD_STEP, 0.25))
+}
+
+// ── Scene 5: end card ─────────────────────────────────────────────────────────────────────────
+
+// The end card: the line under the name, then the three badges a quarter second apart.
+priv const LINE_AT: f32 = 22.2
+priv const BADGE_AT: f32 = 22.7
+
+priv fn edge_line(mut view: ui.View<bloodshot.PreviewMsg>, key: str, ax: f32, ay: f32, bx: f32, by: f32, ink: ui.Color) {
+    for k in 0..41 {
+        let f = k.to_f32() / 40.0
+        disc(mut view, "$key.$k", ax + (bx - ax) * f, ay + (by - ay) * f, 0.8, ink)
+    }
+}
+
+/// The mark: a motif of three residues, the query (cyan) with its hit (amber) sitting on it.
+priv fn triad_mark(mut view: ui.View<bloodshot.PreviewMsg>, cx: f32, cy: f32, a: f32) {
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for k in 0..3 {
+        let turn = k.to_f32() * 2.0943951 - 1.5707963
+        xs.push(cx + 34.0 * std.f32.cos(turn))
+        ys.push(cy + 34.0 * std.f32.sin(turn))
+    }
+    for k in 0..3 {
+        let n = (k + 1) % 3
+        edge_line(mut view, "mark.e$k", xs[k], ys[k], xs[n], ys[n], lit(SILVER, 0.8 * a))
+    }
+    for k in 0..3 {
+        disc(mut view, "mark.q$k", xs[k], ys[k], 7.5, lit(CYAN, a))
+        disc(mut view, "mark.h$k", xs[k], ys[k], 3.4, lit(AMBER, a))
+    }
+}
+
+priv fn act_card(t: f32, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.apple_dark())
+    box(mut view, "backdrop", 0.0, 0.0, stage.canvas.w, stage.canvas.h, 0.0, OBSIDIAN)
+    let out = 1.0 - span(t, END - 0.3, END - 0.04)
+    // The mark and the name lock on the cut.
+    let a0 = settle(t, CUT_4, 0.25) * out
+    triad_mark(mut view, 480.0, 122.0, a0)
+    label_mid(mut view, mut stage, "name", "3dgrep", 480.0, 172.0, 76.0, ui.FACE_BOLD, lit(TYPE, a0))
+    let a1 = settle(t, LINE_AT, 0.3) * out
+    label_mid(mut view, mut stage, "what", "Instant local 3D protein motif & pocket search.", 480.0, 284.0, 22.0, ui.FACE_MEDIUM, lit(SILVER, a1))
+
+    // Three badges, one after another, centred as a row.
+    let one = "155 ms Motif Search"
+    let two = "2.4 MiB Binary"
+    let three = "Written in Blood"
+    let size: f32 = 15.0
+    let w1 = bloodshot.text_w(one, size, ui.FACE_SEMIBOLD) + 40.0
+    let w2 = bloodshot.text_w(two, size, ui.FACE_SEMIBOLD) + 40.0
+    let w3 = bloodshot.text_w(three, size, ui.FACE_SEMIBOLD) + 40.0
+    let gap: f32 = 20.0
+    let x0 = 480.0 - 0.5 * (w1 + w2 + w3 + 2.0 * gap)
+    let y: f32 = 364.0
+    pill(mut view, mut stage, "b1", one, x0 + 0.5 * w1, y, size, CYAN, settle(t, BADGE_AT, 0.25) * out)
+    pill(mut view, mut stage, "b2", two, x0 + w1 + gap + 0.5 * w2, y, size, AMBER, settle(t, BADGE_AT + 0.25, 0.25) * out)
+    pill(mut view, mut stage, "b3", three, x0 + w1 + w2 + 2.0 * gap + 0.5 * w3, y, size, ROSE, settle(t, BADGE_AT + 0.5, 0.25) * out)
+}
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        // No backdrop on the root: the ray-traced plate of scenes 1 to 3 shows through it.
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if t < CUT_1 {
+                act_intro(r, t, mut stage, mut v)
+            } else if t < CUT_2 {
+                act_lock(r, t, mut stage, mut v)
+            } else if t < CUT_3 {
+                act_scan(r, t, mut stage, mut v)
+            } else if t < CUT_4 {
+                act_console(r, t, mut stage, mut v)
+            } else {
+                act_card(t, mut stage, mut v)
+            }
+        }
+    }
+}
+
+// ── Geometry ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn add_trace(mut m: bloodshot.Mesh3D, pts: Vec<f32>) {
+    let knots: Vec<bloodshot.Sweep3D> = []
+    for i in 0..(pts.len() / 3) {
+        knots.push(bloodshot.section3d(v(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]), 0.062, 0.024))
+    }
+    m.sweep(knots, v(0.0, 1.0, 0.0), 14, 8)
+}
+
+priv fn ribbon(a: Vec<f32>, b: Vec<f32>, c: Vec<f32>) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    add_trace(mut m, a)
+    add_trace(mut m, b)
+    add_trace(mut m, c)
+    m
+}
+
+priv fn sticks(bonds: Vec<f32>) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..(bonds.len() / 6) {
+        let o = i * 6
+        m.sweep([
+            bloodshot.section3d(v(bonds[o], bonds[o + 1], bonds[o + 2]), 0.017, 0.017)
+            bloodshot.section3d(v(bonds[o + 3], bonds[o + 4], bonds[o + 5]), 0.017, 0.017)
+        ], v(0.0, 0.0, 1.0), 10, 1)
+    }
+    m
+}
+
+// ── Sound ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn ns(s: f32) -> u64 { (s.to_f64() * 1_000_000_000.0).to_u64() }
+
+/// A cut, on the exact time of its frame at 60 frames a second.
+priv fn cut_ns(s: f32) -> u64 { (s * 60.0 + 0.5).to_u64() * 1_000_000_000 / 60 }
+
+/// One held pad chord: a low-passed pair of detuned voices on `midi` with a second pair `third`
+/// semitones above it. The filter stays shut below 600 Hz for the whole note.
+priv fn pad(mut score: audio.Score, from: f32, to: f32, midi: f32, third: f32) {
+    score.reese_note(audio.ReeseSpec {
+        rack: audio.Rack.warm_analog_sub().tight(0.05).punch(0.0).room(0.45)
+        at_ns: ns(from), dur_ns: ns(to - from), midi, vel: 0.42
+        tone: audio.ReeseTone {
+            cutoff_hz: 440.0, resonance: 0.1, grit: 0.12, warm: 0.85, detune_cents: 9.0
+            interval_st: third, pair_b_mix: 0.7, reese_mix: 0.9, sub_mix: 0.3, env_amt: 0.0
+        }
+    })
+}
+
+/// A heartbeat: two sub-bass thumps, the second softer and an octave down.
+priv fn heart(mut score: audio.Score, sub: audio.Rack, at: f32, vel: f32) {
+    score.bass_note_ns(sub, ns(at), ns(0.16), 38.0, vel, 0.0)
+    score.bass_note_ns(sub, ns(at + 0.36), ns(0.2), 26.0, 0.8 * vel, 0.0)
+}
+
+/// 120 BPM, D minor, and nothing bright: a sub-bass heartbeat on D2 and D1, a low-passed minor
+/// pad, and low mechanical lock sounds where the picture locks. Mixed and mastered once, by the
+/// MixGraph, to its BS.1770-4 target, then faded out over the last 1.2 seconds.
+priv fn soundtrack(path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = clock()
+    let len = ns(END)
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), len)
+    score.space(2.6, 20.0, 0.9, 1.0)
+    let sub = audio.Rack.warm_analog_sub().bright(0.2).warm(0.9)
+
+    // Pad: D minor, B flat, D minor (the sites meet), G minor, D minor (the scan), B flat, C, D minor.
+    pad(mut score, 0.06, 3.7, 50.0, 3.0)
+    pad(mut score, 3.8, 6.9, 46.0, 4.0)
+    pad(mut score, SNAP, 10.7, 50.0, 3.0)
+    pad(mut score, CUT_2, 11.9, 43.0, 3.0)
+    pad(mut score, SCAN_FROM, 16.7, 50.0, 3.0)
+    pad(mut score, CUT_3, 19.2, 46.0, 4.0)
+    pad(mut score, 19.3, 21.7, 48.0, 4.0)
+    pad(mut score, CUT_4, 25.9, 50.0, 3.0)
+
+    // Heartbeat. Scene 1 beats with its two lines of type; from 4.0 s it sits on the grid, one
+    // beat a second, and it stops for the end card's held note.
+    heart(mut score, sub, 0.2, 0.62)
+    heart(mut score, sub, 1.0, 0.7)
+    heart(mut score, sub, 2.0, 0.6)
+    heart(mut score, sub, 3.0, 0.6)
+    for n in 0..18 {
+        // Beats 8, 10, 12, ... of the 120 BPM grid: 4.0 s, 5.0 s, ...
+        let at = bloodshot.secs(g.beat_ns(8 + 2 * n))
+        // The beat that would fall on the snap and the one on the scan are left to the lock sounds.
+        if at != SNAP && at != SCAN_FROM { heart(mut score, sub, at, 0.72) }
+    }
+    score.bass_note_ns(sub, ns(CUT_4), ns(3.2), 26.0, 0.8, 0.0)
+    let music = score.bounce_raw(audio.KitBank.empty())
+
+    let mix = bloodshot.MixGraph.new(len, 48000u32)
+    mix.add_music(music, 0, 0, len, -3.0)
+    // Scene 1: each line of type lands with a soft felt tap; the second one sets.
+    mix.foley.tap(ns(0.2), 150.0, 0.5, 70.0, 0.1, 0.0, 0.45)
+    mix.foley.stamp_thunk(ns(1.0), 0.0, 0.5)
+    // Scene 2: the two sites meet.
+    mix.foley.sub_lock(ns(CUT_1), 82.0, 36.7, 420.0, 0.45)
+    mix.foley.stamp_thunk(ns(SNAP), 0.0, 0.95)
+    mix.foley.sub_lock(ns(SNAP), 110.0, 36.7, 560.0, 0.85)
+    mix.foley.tap(ns(SNAP + 0.35), 130.0, 0.5, 60.0, 0.08, 0.0, 0.35)
+    // Scene 3: the scan leaves the pocket as a sub drop and a low sweep, and locks at the rim.
+    mix.foley.sub_lock(ns(CUT_2), 82.0, 36.7, 420.0, 0.45)
+    mix.foley.sub_lock(ns(SCAN_FROM), 98.0, 36.7, 760.0, 0.8)
+    mix.foley.glide_tone(ns(SCAN_FROM), 1000.0 * (SCAN_TO - SCAN_FROM).to_f64(), 55.0, 110.0, -0.3, 0.3, 0.22)
+    mix.foley.stamp_thunk(ns(SCAN_TO), 0.0, 0.7)
+    for k in 0..3 {
+        mix.foley.tap(ns(TOP_AT + TOP_STEP * k.to_f32()), 140.0, 0.5, 60.0, 0.08, 0.3, 0.38)
+    }
+    // Scene 4: the terminal opens; each card sets with a tap.
+    mix.foley.sub_lock(ns(CUT_3), 82.0, 36.7, 420.0, 0.45)
+    for k in 0..3 {
+        mix.foley.tap(ns(CARD_AT + CARD_STEP * k.to_f32()), 140.0, 0.5, 60.0, 0.08, 0.3, 0.4)
+    }
+    // Scene 5: the title locks; the line and the three badges follow quietly.
+    mix.foley.stamp_thunk(ns(CUT_4), 0.0, 0.95)
+    mix.foley.sub_lock(ns(CUT_4), 110.0, 36.7, 680.0, 0.85)
+    mix.foley.tap(ns(LINE_AT), 130.0, 0.5, 60.0, 0.06, 0.0, 0.3)
+    for k in 0..3 {
+        mix.foley.tap(ns(BADGE_AT + 0.25 * k.to_f32()), 140.0, 0.5, 60.0, 0.06, -0.3 + 0.3 * k.to_f32(), 0.3)
+    }
+    let done = mix.bounce_report()
+    // The one fade-out: a smooth 1.2 s, 24.8 s to 26.0 s, on the mastered mix, ending in silence.
+    let frames = done.buffer.frames()
+    let tail = (1.2 * done.buffer.sample_rate.to_f64()).to_u64()
+    if frames > tail {
+        let per = done.buffer.samples.len() / frames
+        let from = frames - tail
+        for f in from..frames {
+            let u = 1.0 - (f - from).to_f32() / (frames - from).to_f32()
+            let k = u * u * (3.0 - 2.0 * u)
+            for c in 0..per {
+                let i = f * per + c
+                done.buffer.samples[i] = done.buffer.samples[i] * k
+            }
+        }
+    }
+    bloodshot.write_wav_i16(path, done.buffer)?
+}
+
+// ── Scene ─────────────────────────────────────────────────────────────────────────────────────
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    soundtrack(path)?
+    let g = bloodshot.Geometry3D {}
+    let crowd: Vec<f32> = []
+    let found: Vec<f32> = []
+    let next: u64 = 0
+    for i in 0..NODES {
+        let at = node_at(i)
+        if next < HITS && hit_node(next) == i {
+            found.push(at.x); found.push(at.y); found.push(at.z)
+            found.push(std.f32.sqrt(at.x * at.x + at.z * at.z))
+            next += 1
+        } else {
+            crowd.push(at.x); crowd.push(at.y); crowd.push(at.z)
+            crowd.push(0.008 + 0.005 * scatter(i + 77))
+        }
+    }
+    if next != HITS { fail bloodshot.err(bloodshot.ErrorKind.Verify, "the node field must hold exactly 280 hits") }
+    let rig = Rig {
+        sgt_ribbon: g.add(ribbon(sgt_trace_0(), sgt_trace_1(), sgt_trace_2()))
+        cse_ribbon: g.add(ribbon(cse_trace_0(), cse_trace_1(), cse_trace_2()))
+        sgt_sticks: g.add(sticks(sgt_bonds()))
+        cse_sticks: g.add(sticks(cse_bonds()))
+        ball: g.add(bloodshot.Mesh3D.sphere(1.0, 2))
+        card: g.add(bloodshot.Mesh3D.panel())
+        ring: g.add(bloodshot.Mesh3D.ring(0.988, 1.0, 0.012, 0.002, 192))
+        sgt_atoms: sgt_atoms(), cse_atoms: cse_atoms()
+        crowd: move crowd, found: move found
+        dots: tui_dots(), runs: tui_runs()
+        mono_em: bloodshot.exact_advance("0000000000", 10.0, ui.FACE_MONO)
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("What it is")
+    seq.seek(cut_ns(CUT_1))
+    let _ = seq.beat("Same active site")
+    seq.seek(cut_ns(CUT_2))
+    let _ = seq.beat("Human proteome")
+    seq.seek(cut_ns(CUT_3))
+    let _ = seq.beat("Built for agents")
+    seq.seek(cut_ns(CUT_4))
+    let _ = seq.beat("End card")
+    seq.seek(ns(END))
+    bloodshot.Scene<Rig> {
+        title: "3dgrep", duration_ns: ns(END), rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(path)]
+        cuts: [cut_ns(CUT_1), cut_ns(CUT_2), cut_ns(CUT_3), cut_ns(CUT_4)]
+    }
+}
+
+pub fn grep3d_trailer_scene() -> bloodshot.Scene<Rig> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    build_scene("target/grep3d_trailer.wav")?
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(grep3d_trailer_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("3dgrep trailer: ${e.detail}"); 1u8 }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+// The browser module of 3dgrep: its pure motif math compiled to WebAssembly for site/.
+//
+// This folder is a Blood package of its own, so nothing under it is read as part of `grep3d`
+// (the root package takes every `.blood` file below it except a folder that holds a
+// `package.blood`), and it builds into web/build/ with its own cache in web/.blood/.
+//
+// `caps: []`: no file system, network, process, clock, environment or terminal. The module
+// only ever sees the bytes the page hands it and only ever writes into the buffer the page
+// hands it. `ffi` lists the functions the page may call and nothing else.
+Package {
+    name: "grep3d_web"
+    caps: []
+    ffi: Ffi { symbols: ["g3d_*"] }
+}

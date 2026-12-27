@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>3dgrep agent loop</title>
+<!--
+  The 15 second agent-workflow loop. Every pixel is a function of the time t alone: there are no
+  CSS transitions, timers or random numbers, so frame i is always renderAt(i / 60).
+
+  Open the file in a browser to watch it play. Add ?t=7.5 to hold one moment. capture.mjs steps
+  it frame by frame in headless Chrome. The stage is 1200 by 680 CSS pixels; the capture runs at
+  a device scale of 2. Colours and fonts are the ones in site/style.css. The coordinates come
+  from ../data/agent_loop.js, written by ../extract_agent_loop.py from 3dgrep's own output.
+-->
+<style>
+:root {
+  --bg: #07080b;
+  --surface: #0b0d12;
+  --line: #1c2230;
+  --line-strong: #2d364a;
+  --fg: #eef2f7;
+  --muted: #949eb2;
+  --dim: #5e677a;
+  --crimson: #e11d48;
+  --cyan: #22d3ee;
+  --amber: #f59e0b;
+  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1200px; height: 680px; overflow: hidden; background: var(--bg); }
+body { color: var(--fg); font-family: var(--mono); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+#stage { position: relative; width: 1200px; height: 680px; overflow: hidden; background: var(--bg); }
+#stage > div { position: absolute; left: 24px; }
+.sep { color: var(--dim); }
+
+/* The prompt bar: tall and centred while it is typed, then docked at the top. */
+#bar { width: 1152px; border: 1px solid var(--line-strong); background: var(--surface); overflow: hidden; }
+#big { position: absolute; left: 28px; top: 34px; font-size: 28px; line-height: 40px; white-space: pre; }
+#big .gt, #small .gt { color: var(--crimson); }
+#cursor { display: inline-block; width: 14px; height: 30px; vertical-align: -6px; background: var(--fg); }
+#small { position: absolute; left: 14px; top: 0; height: 40px; line-height: 40px; font-size: 15px; white-space: pre; color: var(--muted); }
+
+/* The capability strip. */
+#pill { top: 70px; height: 32px; line-height: 30px; padding: 0 12px; font-size: 14px; white-space: pre;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--muted); }
+#pill b { color: var(--fg); font-weight: 600; }
+#pill .cap { color: var(--crimson); }
+
+/* The two panes. */
+#split { top: 114px; width: 1152px; border: 1px solid var(--line); background: var(--surface); overflow: hidden; }
+.pane-head { position: absolute; top: 0; height: 36px; line-height: 36px; padding: 0 24px; font-size: 11px;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); background: var(--bg); }
+#head-l { left: 0; width: 640px; }
+#head-r { left: 640px; width: 510px; border-left: 1px solid var(--line); }
+#view { position: absolute; left: 640px; top: 36px; width: 510px; height: 512px; border-left: 1px solid var(--line);
+  background:
+    linear-gradient(to right, rgba(255,255,255,0.025) 1px, transparent 1px) 0 0 / 32px 32px,
+    linear-gradient(to bottom, rgba(255,255,255,0.025) 1px, transparent 1px) 0 0 / 32px 32px,
+    radial-gradient(circle at 40% 40%, #101624 0%, #07080b 75%); }
+#view canvas { position: absolute; left: 0; top: 0; width: 509px; height: 512px; display: block; }
+.tagbox { position: absolute; padding: 0 9px; height: 28px; line-height: 26px; font-size: 14px; white-space: pre;
+  background: rgba(7,8,11,0.88); border: 1px solid var(--line-strong); color: var(--muted); }
+.sq { display: inline-block; width: 9px; height: 9px; margin-right: 9px; }
+#legend { left: 14px; top: 12px; color: var(--fg); }
+#legend .sq { background: var(--cyan); }
+.row { right: 14px; width: 178px; }
+.row .sq { background: var(--amber); }
+.row .r { float: right; }
+
+.call { position: absolute; left: 24px; width: 592px; height: 92px; }
+.call .a { position: absolute; left: 0; top: 0; font-size: 17px; line-height: 26px; white-space: pre; color: var(--muted); }
+.call .a b { color: var(--fg); font-weight: 600; }
+.call .idx { position: absolute; right: 0; top: 0; height: 26px; line-height: 24px; padding: 0 8px; font-size: 12px;
+  white-space: pre; color: var(--muted); border: 1px solid var(--line-strong); background: var(--bg); }
+.call .b { position: absolute; left: 30px; top: 33px; font-size: 14px; line-height: 22px; white-space: pre; color: var(--muted); }
+.call .track { position: absolute; left: 250px; top: 40px; width: 220px; height: 8px; border: 1px solid var(--line-strong); background: var(--bg); }
+.call .fill { height: 6px; background: var(--cyan); }
+.call .c { position: absolute; left: 30px; top: 62px; font-size: 19px; line-height: 28px; white-space: pre; font-weight: 600; color: var(--fg); }
+.call .c .sq { width: 10px; height: 10px; margin-right: 12px; }
+.call .c .t { color: var(--muted); font-weight: 400; }
+#call1 .c .sq { background: var(--amber); }
+#call1 .c .k { color: var(--amber); }
+#call2 .c .sq { background: var(--crimson); }
+#call2 .c .k { color: var(--crimson); }
+#rule { position: absolute; left: 24px; width: 592px; height: 1px; background: var(--line); }
+
+/* The summary strip and the answer. */
+#summary { height: 34px; line-height: 32px; padding: 0 12px; font-size: 14px; white-space: pre;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--muted); }
+#answer { top: 478px; width: 1152px; height: 186px; padding: 0 30px; display: flex; align-items: center;
+  border: 1px solid var(--line-strong); background: var(--surface); font: 26px/38px var(--sans); letter-spacing: -0.005em; }
+#answer .k { color: var(--amber); font-weight: 600; }
+#answer .nb { white-space: nowrap; }
+#answer .f { color: var(--crimson); font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="bar">
+    <div id="big"><span class="gt">&gt; </span><span id="big1"></span><span id="cursor"></span>
+<span id="big2"></span></div>
+    <div id="small"><span class="gt">&gt; </span><span id="small-text"></span></div>
+  </div>
+  <div id="pill"><b>3dgrep mcp</b><span class="sep">  |  </span><span class="cap">needs { std.sys.Fs }</span><span class="sep">  |  </span><span class="cap">0 network</span><span class="sep">  |  </span>mmap</div>
+  <div id="split">
+    <div class="pane-head" id="head-l">Tool call trace</div>
+    <div class="pane-head" id="head-r">3D pocket superposition</div>
+    <div class="call" id="call1">
+      <div class="a">1. <b>search_ligand_pocket</b>("1IEP.cif", "STI")</div>
+      <div class="idx">index: human.3dg</div>
+      <div class="b">20,550 human proteins</div>
+      <div class="track"><div class="fill"></div></div>
+      <div class="c"><span class="sq"></span><span class="k">280 human kinases</span>, 0 non-kinases <span class="t">(15.3 s)</span></div>
+    </div>
+    <div id="rule"></div>
+    <div class="call" id="call2">
+      <div class="a">2. <b>audit_dataset_split</b>(test_dir: "test/")</div>
+      <div class="idx">index: train.3dg</div>
+      <div class="b">309 test pockets</div>
+      <div class="track"><div class="fill"></div></div>
+      <div class="c"><span class="sq"></span><span class="k">7 leaked &lt;1.0 Å pockets</span> hiding below 30% seq-id</div>
+    </div>
+    <div id="view">
+      <canvas id="mol" width="1018" height="1024"></canvas>
+      <div class="tagbox" id="legend"><span class="sq"></span>1IEP imatinib pocket</div>
+      <div class="tagbox row" id="row0"></div>
+      <div class="tagbox row" id="row1"></div>
+      <div class="tagbox row" id="row2"></div>
+    </div>
+  </div>
+  <div id="summary">2 tool calls<span class="sep">  |  </span>compact JSON<span class="sep">  |  </span>zero context flood</div>
+  <div id="answer"><div>Found <span class="k">280 human kinases</span> matching the 3D imatinib pocket (<span class="nb">#1 ABL1 0.66 Å,</span> <span class="nb">#2 ABL2 0.69 Å,</span> <span class="nb">#3 DDR1 0.75 Å</span> — <span class="nb">0 non-kinases)</span> and <span class="f">flagged 7 leaked 3D pockets</span> in test/ before training.</div></div>
+</div>
+<script src="../data/agent_loop.js"></script>
+<script>
+(function () {
+  "use strict";
+  var DATA = window.AGENT_LOOP_DATA;
+  var LOOP = 15.0, FPS = 60;
+  // The script, in seconds.
+  var TYPE_FROM = 0.25, TYPE_TO = 2.55;        // beat 1: the prompt is typed
+  var DOCK = 3.5;                               // beat 2 starts: the bar docks, the panes open
+  var CALL = [3.8, 7.2], LOCK = [5.7, 8.6];     // the two tool calls and their results
+  var SNAP = [6.4, 8.0, 9.4], SNAP_LEN = 0.5;   // each hit lands on the pocket
+  var ANSWER = 10.5;                            // beat 3 starts: the panes shrink, the answer locks in
+  var OUT = 14.5;                               // everything returns to frame 0, reached by 14.86
+  var LINE1 = "\"Which human proteins share the 3D binding pocket of imatinib";
+  var LINE2 = "(1IEP), and do any leak into our <30% seq-id test set?\"";
+  var SPLIT_TALL = 550, SPLIT_SHORT = 306;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var clamp = function (x) { return x < 0 ? 0 : x > 1 ? 1 : x; };
+  var span = function (t, a, b) { return clamp((t - a) / (b - a)); };
+  var smooth = function (x) { return x * x * (3 - 2 * x); };
+  var outCubic = function (x) { var y = 1 - x; return 1 - y * y * y; };
+  var lerp = function (a, b, x) { return a + (b - a) * x; };
+  var px = function (v) { return Math.round(v) + "px"; };
+
+  var bar = $("bar"), big = $("big"), small = $("small"), pill = $("pill"), split = $("split");
+  var call = [$("call1"), $("call2")], rule = $("rule"), view = $("view"), legend = $("legend");
+  var rows = [$("row0"), $("row1"), $("row2")], summary = $("summary"), answer = $("answer");
+  var canvas = $("mol"), g = canvas.getContext("2d");
+  $("small-text").textContent = LINE1 + " " + LINE2;
+  DATA.hits.forEach(function (h, i) {
+    rows[i].innerHTML = '<span class="sq"></span>#' + (i + 1) + " " + h.name + '<span class="r">' + h.rmsd.toFixed(2) + " Å</span>";
+    rows[i].style.top = (12 + 34 * i) + "px";
+  });
+
+  // One rotation about a unit axis, as a matrix.
+  function axisRot(ax, ang) {
+    var c = Math.cos(ang), s = Math.sin(ang), k = 1 - c, x = ax[0], y = ax[1], z = ax[2];
+    return [c + x * x * k, x * y * k - z * s, x * z * k + y * s,
+            y * x * k + z * s, c + y * y * k, y * z * k - x * s,
+            z * x * k - y * s, z * y * k + x * s, c + z * z * k];
+  }
+  function mul(m, p) { return [m[0] * p[0] + m[1] * p[1] + m[2] * p[2], m[3] * p[0] + m[4] * p[1] + m[5] * p[2], m[6] * p[0] + m[7] * p[1] + m[8] * p[2]]; }
+  var TILT = axisRot([1, 0, 0], -0.24);
+  var AWAY = (function () { var a = [0.35, 0.9, 0.26], n = Math.hypot(a[0], a[1], a[2]); return [a[0] / n, a[1] / n, a[2] / n]; })();
+
+  // Collect the sticks of one molecule into `segs`, in screen space. `pose` moves it first.
+  function gather(segs, mol, spin, pose, shift, rgb, alpha, width, dots) {
+    var pts = mol.atoms.map(function (p) {
+      var q = pose ? mul(pose, p) : p;
+      q = mul(TILT, mul(spin, q));
+      return [q[0] + shift[0], q[1] + shift[1], q[2]];
+    });
+    mol.bonds.forEach(function (b) {
+      var a = pts[b[0]], c = pts[b[1]];
+      segs.push({ z: (a[2] + c[2]) / 2, a: a, b: c, rgb: rgb, alpha: alpha, width: width });
+    });
+    if (dots) mol.ca.forEach(function (i) { segs.push({ z: pts[i][2] + 0.01, a: pts[i], b: null, rgb: rgb, alpha: alpha, width: width }); });
+  }
+
+  function drawMolecules(t, paneH) {
+    g.setTransform(2, 0, 0, 2, 0, 0);
+    g.clearRect(0, 0, 509, 512);
+    var qa = smooth(span(t, CALL[0] + 0.1, CALL[0] + 0.5));
+    if (qa <= 0) return;
+    var shrink = (SPLIT_TALL - 36 - paneH) / (SPLIT_TALL - SPLIT_SHORT);          // 0 tall, 1 short
+    var scale = lerp(11.2, 7.4, shrink), cx = lerp(222, 168, shrink), cy = lerp(278, 136, shrink);
+    var spin = axisRot([0, 1, 0], -0.5 + 0.36 * (t - DOCK));
+    var segs = [];
+    gather(segs, DATA.ligand, spin, null, [0, 0], "148,158,178", 0.75 * qa, 1.2, false);
+    gather(segs, DATA.query, spin, null, [0, 0], "34,211,238", qa, 1.7, true);
+    DATA.hits.forEach(function (h, i) {
+      var from = SNAP[i] - SNAP_LEN;
+      var a = smooth(span(t, from, from + 0.2));
+      if (i + 1 < SNAP.length) a *= 1 - smooth(span(t, SNAP[i + 1] - SNAP_LEN, SNAP[i + 1] - SNAP_LEN + 0.25));
+      if (a <= 0) return;
+      var e = outCubic(span(t, from, SNAP[i]));
+      var flash = 1 - span(t, SNAP[i], SNAP[i] + 0.35);
+      var lit = t >= SNAP[i] ? flash : 0;
+      gather(segs, h, spin, axisRot(AWAY, 0.9 * (1 - e)), [9.5 * (1 - e), -6.5 * (1 - e)], "245,158,11", a, 1.7 + 1.3 * lit, true);
+    });
+    segs.sort(function (p, q) { return p.z - q.z; });
+    var R = DATA.radius;
+    g.lineCap = "round";
+    segs.forEach(function (s) {
+      var depth = 0.38 + 0.62 * clamp((s.z + R) / (2 * R));
+      var ink = "rgba(" + s.rgb + "," + (s.alpha * depth).toFixed(3) + ")";
+      if (s.b) {
+        g.strokeStyle = ink; g.lineWidth = s.width;
+        g.beginPath(); g.moveTo(cx + s.a[0] * scale, cy - s.a[1] * scale); g.lineTo(cx + s.b[0] * scale, cy - s.b[1] * scale); g.stroke();
+      } else {
+        g.fillStyle = ink;
+        g.beginPath(); g.arc(cx + s.a[0] * scale, cy - s.a[1] * scale, s.width + 0.9, 0, 6.2832); g.fill();
+      }
+    });
+  }
+
+  function renderAt(t) {
+    var out = 1 - smooth(span(t, OUT, OUT + 0.3));                      // everything of beats 2 and 3
+    var docked = smooth(span(t, DOCK, DOCK + 0.35)) * (1 - smooth(span(t, OUT + 0.05, OUT + 0.34)));
+
+    // The prompt bar.
+    bar.style.top = px(lerp(258, 16, docked));
+    bar.style.height = px(lerp(150, 42, docked));
+    var bigA = t < 8 ? 1 - span(t, DOCK, DOCK + 0.15) : span(t, OUT + 0.22, OUT + 0.36);
+    var full = LINE1.length + 1 + LINE2.length;
+    var n = t < 8 ? Math.floor(span(t, TYPE_FROM, TYPE_TO) * full + 1e-6) : 0;
+    $("big1").textContent = LINE1.slice(0, Math.min(n, LINE1.length));
+    $("big2").textContent = n > LINE1.length + 1 ? "  " + LINE2.slice(0, n - LINE1.length - 1) : "";
+    // The cursor sits after the last typed character: on line 1 until that line is full.
+    var cur = $("cursor");
+    if (n > LINE1.length) { $("big").appendChild(cur); } else { $("big").insertBefore(cur, $("big1").nextSibling); }
+    big.style.opacity = bigA;
+    small.style.opacity = smooth(span(t, DOCK + 0.2, DOCK + 0.4)) * (1 - smooth(span(t, OUT, OUT + 0.2)));
+
+    pill.style.opacity = smooth(span(t, DOCK + 0.1, DOCK + 0.35)) * out;
+
+    // The panes: open at the dock, shrink for the answer.
+    var open = outCubic(span(t, DOCK + 0.05, DOCK + 0.45));
+    var shrink = smooth(span(t, ANSWER, ANSWER + 0.45));
+    var h = Math.round(t < ANSWER ? lerp(60, SPLIT_TALL, open) : lerp(SPLIT_TALL, SPLIT_SHORT, shrink));
+    split.style.height = h + "px";
+    split.style.opacity = smooth(span(t, DOCK + 0.05, DOCK + 0.3)) * out;
+    var tops = [58, Math.round(lerp(300, 184, shrink))];
+    for (var i = 0; i < 2; i++) {
+      var c = call[i], t0 = CALL[i], lock = LOCK[i];
+      c.style.top = tops[i] + "px";
+      c.querySelector(".a").style.opacity = smooth(span(t, t0, t0 + 0.2));
+      c.querySelector(".idx").style.opacity = smooth(span(t, t0 + 0.1, t0 + 0.3));
+      c.querySelector(".b").style.opacity = smooth(span(t, t0 + 0.25, t0 + 0.45));
+      var sweep = span(t, t0 + 0.4, lock - 0.1);
+      c.querySelector(".track").style.opacity = smooth(span(t, t0 + 0.25, t0 + 0.45)) * (1 - 0.55 * smooth(span(t, lock, lock + 0.3)));
+      c.querySelector(".fill").style.width = Math.round(218 * sweep) + "px";
+      var ca = smooth(span(t, lock, lock + 0.18));
+      var cEl = c.querySelector(".c");
+      cEl.style.opacity = ca;
+      cEl.style.transform = "translateX(" + Math.round(8 * (1 - ca)) + "px)";
+    }
+    rule.style.top = (tops[1] - 22) + "px";
+    rule.style.opacity = smooth(span(t, CALL[1], CALL[1] + 0.2));
+
+    // The viewer.
+    legend.style.opacity = smooth(span(t, CALL[0] + 0.1, CALL[0] + 0.5));
+    for (var k = 0; k < 3; k++) {
+      var on = smooth(span(t, SNAP[k], SNAP[k] + 0.15));
+      var current = k === 2 || t < SNAP[k + 1];
+      rows[k].style.opacity = on;
+      rows[k].style.borderColor = current ? "#f59e0b" : "#2d364a";
+      rows[k].style.color = current ? "#eef2f7" : "#949eb2";
+    }
+    drawMolecules(t, h - 36);
+
+    // The summary strip and the answer.
+    summary.style.top = (114 + SPLIT_SHORT + 12) + "px";
+    summary.style.opacity = smooth(span(t, ANSWER + 0.45, ANSWER + 0.7)) * out;
+    var aa = smooth(span(t, ANSWER + 0.85, ANSWER + 1.1));
+    answer.style.opacity = aa * out;
+    answer.style.transform = "translateY(" + Math.round(10 * (1 - aa)) + "px)";
+    var glow = 1 - span(t, ANSWER + 1.1, ANSWER + 1.6);
+    answer.style.borderColor = t >= ANSWER + 0.85 && glow > 0
+      ? "rgb(" + Math.round(lerp(45, 238, glow)) + "," + Math.round(lerp(54, 242, glow)) + "," + Math.round(lerp(74, 247, glow)) + ")"
+      : "#2d364a";
+  }
+
+  window.renderAt = renderAt;
+  window.AGENT_LOOP = { seconds: LOOP, fps: FPS, frames: LOOP * FPS };
+  var q = new URLSearchParams(location.search);
+  if (q.has("capture")) {
+    renderAt(0);
+  } else if (q.has("t")) {
+    renderAt(parseFloat(q.get("t")));
+  } else {
+    var tick = function (now) { renderAt((now / 1000) % LOOP); requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  }
+})();
+</script>
+</body>
+</html>
