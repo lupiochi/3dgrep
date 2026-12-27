@@ -14,7 +14,7 @@ search, an interactive 3D viewer for the terminal, a train/test split auditor, a
 for AI agents that the compiler guarantees cannot open a network connection.
 
 - Trailer (26 s): [`film/out/3dgrep_trailer.mp4`](film/out/3dgrep_trailer.mp4)
-- Browser demo (the search engine compiled to WebAssembly): [`site/index.html`](site/index.html)
+- Browser demo (the search engine compiled to WebAssembly): <https://luizpiochi.com/3dgrep/> (source in [`site/`](site/index.html))
 - Repository: <https://github.com/lupiochi/3dgrep>
 
 ## Built for AI Scientists & Coding Agents
@@ -104,7 +104,7 @@ whole. The split is one of the five sequence-disjoint splits of
 | `3dgrep query --tui` | Opens the hits in an interactive 3D viewer in the terminal: side chains and bonds of the query and the hit, superposed, drawn in Braille cells. Works over SSH. |
 | `3dgrep audit-split` | Checks a machine-learning train/test split for binding pockets of the test set that recur in 3D in the training set. |
 | `3dgrep mcp` | Serves the index to AI agents over MCP on stdio. No network access, file reads confined to one folder. |
-| Browser demo | The same search core as a WebAssembly module, running locally in the page: [`site/index.html`](site/index.html). |
+| Browser demo | The same search core as a WebAssembly module, running locally in the page: <https://luizpiochi.com/3dgrep/>. |
 
 ![Frame from the trailer. Left: the terminal viewer of 3dgrep query --tui showing trypsin against subtilisin](film/out/hero_hud.png)
 
