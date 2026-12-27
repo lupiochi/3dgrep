@@ -76,3 +76,21 @@
 !/bench/HUMAN_PROTEOME.md
 !/bench/SPLIT_LEAKAGE.md
 !/bench/holo_manifest.json
+
+# Launch media. film/ (the trailer) and web/ (the browser viewer's WebAssembly module) are Blood
+# packages of their own with their own build folders; site/ is the static site and is tracked
+# whole, the shipped site/*.wasm included, as are the finished trailer and stills in film/out/.
+# Render caches, the Bloodshot checkout the film is built in, and build scratch are not tracked.
+/film/target/
+/film/.blood/
+/film/out/frames/
+/film/out/*.tmp.*
+/web/build/
+/web/.blood/
+/web/node_modules/
+*.exr
+/film/**/*.wav
+/web/**/*.wasm
+/web/**/*.wat
+!/film/out/*.mp4
+!/film/out/*.png
