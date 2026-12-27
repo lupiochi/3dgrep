@@ -269,3 +269,131 @@ test "test_cif_fuzz: truncated and corrupted input ends in ParseError, never a t
         .Err(e) => assert e.why.len > 0,
     }
 }
+
+/// Part of a real AlphaFold model, AF-A0A024R1R8-F1-model_v6.cif of the human proteome
+/// (UP000005640), with every line as the file has it: the model's global and per-residue
+/// confidence loops and the atoms of residues 1, 2, 6, 33 and 64. AlphaFold writes a residue's
+/// pLDDT twice: in `_ma_qa_metric_local.metric_value`, and in `_atom_site.B_iso_or_equiv` of
+/// each of the residue's atoms, which is the one the parser reads.
+priv fn alphafold_cif() -> str {
+    let s: str = ""
+    s.push("data_AF-A0A024R1R8-F1\n")
+    s.push("#\n")
+    s.push("_entry.id AF-A0A024R1R8-F1\n")
+    s.push("#\n")
+    s.push("_ma_qa_metric_global.metric_id    1\n")
+    s.push("_ma_qa_metric_global.metric_value 72.84\n")
+    s.push("_ma_qa_metric_global.model_id     1\n")
+    s.push("_ma_qa_metric_global.ordinal_id   1\n")
+    s.push("#\n")
+    s.push("loop_\n")
+    s.push("_ma_qa_metric_local.label_asym_id\n")
+    s.push("_ma_qa_metric_local.label_comp_id\n")
+    s.push("_ma_qa_metric_local.label_seq_id\n")
+    s.push("_ma_qa_metric_local.metric_id\n")
+    s.push("_ma_qa_metric_local.metric_value\n")
+    s.push("_ma_qa_metric_local.model_id\n")
+    s.push("_ma_qa_metric_local.ordinal_id\n")
+    s.push("A MET 1  2 57.69 1 1\n")
+    s.push("A SER 2  2 55.72 1 2\n")
+    s.push("A GLY 6  2 58.84 1 6\n")
+    s.push("A GLN 33 2 94.38 1 33\n")
+    s.push("A LYS 64 2 54.00 1 64\n")
+    s.push("#\n")
+    s.push("loop_\n")
+    s.push("_atom_site.group_PDB\n")
+    s.push("_atom_site.id\n")
+    s.push("_atom_site.type_symbol\n")
+    s.push("_atom_site.label_atom_id\n")
+    s.push("_atom_site.label_alt_id\n")
+    s.push("_atom_site.label_comp_id\n")
+    s.push("_atom_site.label_asym_id\n")
+    s.push("_atom_site.label_entity_id\n")
+    s.push("_atom_site.label_seq_id\n")
+    s.push("_atom_site.pdbx_PDB_ins_code\n")
+    s.push("_atom_site.Cartn_x\n")
+    s.push("_atom_site.Cartn_y\n")
+    s.push("_atom_site.Cartn_z\n")
+    s.push("_atom_site.occupancy\n")
+    s.push("_atom_site.B_iso_or_equiv\n")
+    s.push("_atom_site.pdbx_formal_charge\n")
+    s.push("_atom_site.auth_seq_id\n")
+    s.push("_atom_site.auth_comp_id\n")
+    s.push("_atom_site.auth_asym_id\n")
+    s.push("_atom_site.auth_atom_id\n")
+    s.push("_atom_site.pdbx_PDB_model_num\n")
+    s.push("_atom_site.pdbx_sifts_xref_db_acc\n")
+    s.push("_atom_site.pdbx_sifts_xref_db_name\n")
+    s.push("_atom_site.pdbx_sifts_xref_db_num\n")
+    s.push("_atom_site.pdbx_sifts_xref_db_res\n")
+    s.push("ATOM 1   N N   . MET A 1 1  ? -51.818 -2.232  34.331  1.00 57.69 ? 1  MET A N   1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 2   C CA  . MET A 1 1  ? -51.802 -1.915  32.888  1.00 57.69 ? 1  MET A CA  1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 3   C C   . MET A 1 1  ? -50.441 -1.369  32.522  1.00 57.69 ? 1  MET A C   1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 4   C CB  . MET A 1 1  ? -52.836 -0.835  32.529  1.00 57.69 ? 1  MET A CB  1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 5   O O   . MET A 1 1  ? -49.974 -0.510  33.254  1.00 57.69 ? 1  MET A O   1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 6   C CG  . MET A 1 1  ? -54.268 -1.359  32.460  1.00 57.69 ? 1  MET A CG  1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 7   S SD  . MET A 1 1  ? -55.438 -0.031  32.099  1.00 57.69 ? 1  MET A SD  1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 8   C CE  . MET A 1 1  ? -56.971 -0.982  31.938  1.00 57.69 ? 1  MET A CE  1 A0A024R1R8 UNP 1  M\n")
+    s.push("ATOM 9   N N   . SER A 1 2  ? -49.917 -1.792  31.367  1.00 55.72 ? 2  SER A N   1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 10  C CA  . SER A 1 2  ? -48.876 -1.096  30.594  1.00 55.72 ? 2  SER A CA  1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 11  C C   . SER A 1 2  ? -47.464 -1.111  31.218  1.00 55.72 ? 2  SER A C   1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 12  C CB  . SER A 1 2  ? -49.377 0.340   30.341  1.00 55.72 ? 2  SER A CB  1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 13  O O   . SER A 1 2  ? -47.295 -0.777  32.376  1.00 55.72 ? 2  SER A O   1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 14  O OG  . SER A 1 2  ? -48.815 0.933   29.196  1.00 55.72 ? 2  SER A OG  1 A0A024R1R8 UNP 2  S\n")
+    s.push("ATOM 40  N N   . GLY A 1 6  ? -38.583 -5.052  26.608  1.00 58.84 ? 6  GLY A N   1 A0A024R1R8 UNP 6  G\n")
+    s.push("ATOM 41  C CA  . GLY A 1 6  ? -37.804 -5.098  25.360  1.00 58.84 ? 6  GLY A CA  1 A0A024R1R8 UNP 6  G\n")
+    s.push("ATOM 42  C C   . GLY A 1 6  ? -36.650 -4.106  25.186  1.00 58.84 ? 6  GLY A C   1 A0A024R1R8 UNP 6  G\n")
+    s.push("ATOM 43  O O   . GLY A 1 6  ? -35.782 -4.344  24.351  1.00 58.84 ? 6  GLY A O   1 A0A024R1R8 UNP 6  G\n")
+    s.push("ATOM 258 N N   . GLN A 1 33 ? -3.417  -1.108  0.452   1.00 94.38 ? 33 GLN A N   1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 259 C CA  . GLN A 1 33 ? -3.330  0.036   -0.454  1.00 94.38 ? 33 GLN A CA  1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 260 C C   . GLN A 1 33 ? -1.915  0.635   -0.488  1.00 94.38 ? 33 GLN A C   1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 261 C CB  . GLN A 1 33 ? -4.369  1.080   -0.024  1.00 94.38 ? 33 GLN A CB  1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 262 O O   . GLN A 1 33 ? -1.392  0.919   -1.565  1.00 94.38 ? 33 GLN A O   1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 263 C CG  . GLN A 1 33 ? -4.576  2.162   -1.092  1.00 94.38 ? 33 GLN A CG  1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 264 C CD  . GLN A 1 33 ? -5.550  3.241   -0.630  1.00 94.38 ? 33 GLN A CD  1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 265 N NE2 . GLN A 1 33 ? -6.389  3.749   -1.506  1.00 94.38 ? 33 GLN A NE2 1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 266 O OE1 . GLN A 1 33 ? -5.560  3.664   0.516   1.00 94.38 ? 33 GLN A OE1 1 A0A024R1R8 UNP 33 Q\n")
+    s.push("ATOM 487 N N   . LYS A 1 64 ? 29.458  13.995  -42.196 1.00 54.00 ? 64 LYS A N   1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 488 C CA  . LYS A 1 64 ? 30.454  14.743  -42.995 1.00 54.00 ? 64 LYS A CA  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 489 C C   . LYS A 1 64 ? 31.674  15.051  -42.141 1.00 54.00 ? 64 LYS A C   1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 490 C CB  . LYS A 1 64 ? 29.939  16.048  -43.622 1.00 54.00 ? 64 LYS A CB  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 491 O O   . LYS A 1 64 ? 31.485  15.651  -41.064 1.00 54.00 ? 64 LYS A O   1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 492 C CG  . LYS A 1 64 ? 29.371  15.771  -45.022 1.00 54.00 ? 64 LYS A CG  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 493 C CD  . LYS A 1 64 ? 28.813  17.058  -45.623 1.00 54.00 ? 64 LYS A CD  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 494 C CE  . LYS A 1 64 ? 28.186  16.767  -46.988 1.00 54.00 ? 64 LYS A CE  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 495 N NZ  . LYS A 1 64 ? 27.613  18.001  -47.576 1.00 54.00 ? 64 LYS A NZ  1 A0A024R1R8 UNP 64 K\n")
+    s.push("ATOM 496 O OXT . LYS A 1 64 ? 32.747  14.652  -42.626 1.00 54.00 ? 64 LYS A OXT 1 A0A024R1R8 UNP 64 K\n")
+    s.push("#\n")
+    s
+}
+
+test "mmcif: a real AlphaFold model's pLDDT is read from B_iso_or_equiv, and reaches the index" {
+    let model = parse_structure("AF-A0A024R1R8-F1", bytes_of(alphafold_cif()))?
+    assert model.atoms.len() == 37
+    assert model.residues.len() == 5
+    let want: Vec<f64> = [57.69, 55.72, 58.84, 94.38, 54.0]
+    let names = ["MET", "SER", "GLY", "GLN", "LYS"]
+    let numbers: Vec<i64> = [1, 2, 6, 33, 64]
+    for i in 0..5 {
+        let r = model.residues[i]
+        assert r.chain == "A" && r.res_name == names[i] && r.res_seq == numbers[i]
+        // What `_ma_qa_metric_local.metric_value` says of the same residue, to the digit.
+        assert r.plddt == want[i]
+        assert r.plddt > 0.0 && r.plddt <= 100.0
+    }
+    // Every atom of a residue carries its residue's value, not a default.
+    for atom in model.atoms { assert atom.b_iso is .Some(b) && b >= 54.0 && b <= 94.38 }
+    assert model.residues[2].virtual_cb && !model.residues[3].virtual_cb && model.residues[3].has_tip
+
+    // In an index the value is a whole number in the residue's confidence byte.
+    let image = build_index([MotifQuery { id: model.id.clone(), residues: model.residues.clone() }], BuildOptions {})?
+    let view = IndexView.open(image.view_of())?
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(0, mut sites, mut tips)?
+    assert tips.len() == 5
+    assert tips[0].plddt == 58.0 && tips[1].plddt == 56.0 && tips[2].plddt == 59.0 && tips[3].plddt == 94.0 && tips[4].plddt == 54.0
+    // Which is what confidence weighting sees: the helix residue counts for more than the tails.
+    assert confidence_weight(tips[3].plddt) > confidence_weight(tips[0].plddt)
+    assert confidence_weight(tips[0].plddt) > confidence_weight(40.0)
+}

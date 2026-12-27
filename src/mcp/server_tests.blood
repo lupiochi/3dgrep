@@ -9,7 +9,7 @@ priv const MCP_INDEX: str = "/idx/pockets.3dg"
 /// in-memory file system as its one capability.
 priv fn seed_mcp_files() needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, CliError } {
     seed_cli_files()?
-    let _ = exec_index("/db", MCP_INDEX, BuildOptions {})?
+    let _ = exec_index("/db", MCP_INDEX, BuildOptions {}, BuildLimits {})?
 }
 
 priv fn mcp_test_config() -> McpConfig {
@@ -78,7 +78,7 @@ priv fn mcp_text(v: std.json.Value, key: str) -> str fails { std.NotFound } {
     s
 }
 
-test "mcp: the handshake names the server and the catalog lists three read-only tools" {
+test "mcp: the handshake names the server and the catalog lists four read-only tools" {
     let s = mcp_session()?
     assert s.feed(MCP_INIT) is .None
     let hello = mcp_reply(mut s)?.get("result")?
@@ -89,7 +89,7 @@ test "mcp: the handshake names the server and the catalog lists three read-only 
 
     assert s.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#) is .None
     let tools = mcp_reply(mut s)?.get("result")?.get("tools")?
-    assert tools.len() == 3
+    assert tools.len() == 4
     let names: Vec<str> = []
     for i in 0..tools.len() {
         let tool = tools.at(i)?
@@ -101,9 +101,10 @@ test "mcp: the handshake names the server and the catalog lists three read-only 
         assert hints.get("openWorldHint")?.as_bool() == .Some(false)
         let schema = tool.get("inputSchema")?
         assert mcp_text(schema, "type")? == "object"
-        assert schema.get("required")?.len() >= 2
+        assert schema.get("required")?.len() >= 1
+        assert schema.get("additionalProperties")?.as_bool() == .Some(false)
     }
-    assert names == ["search_3d_motif", "search_ligand_pocket", "superimpose_motifs"]
+    assert names == ["search_3d_motif", "search_ligand_pocket", "superimpose_motifs", "audit_dataset_split"]
 }
 
 test "mcp: search_3d_motif finds the moved site and reports mapping and transform" {
@@ -171,7 +172,7 @@ test "mcp: search_ligand_pocket turns the residues around a ligand into the quer
         assert found.get("residues")?.len() == 3
         let hit = found.get("hits")?.at(0)?
         assert mcp_text(hit, "structure")? == "small"
-        assert mcp_number(hit, "rmsd")? < 1.0e-6
+        assert mcp_number(hit, "rmsd")? < STORED_SLACK
 
         // The whole pocket can be asked for, and a share of it that is no share is refused.
         let whole = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"coverage":1.0}"#)?
@@ -218,6 +219,109 @@ test "mcp: superimpose_motifs fits two named residue lists and refuses a mismatc
         // Pairing is by position: the lists must be equally long.
         let uneven = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"/q/site.pdb","mobile_residues":"A:1,A:2,A:3","target_structure":"/db/host.pdb","target_residues":"A:1,A:2,A:3,A:4"}"#)?
         assert mcp_error_text(uneven)?.contains("same number of residues")
+    }
+}
+
+test "mcp: audit_dataset_split audits a folder of test structures against the server's index" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        // The server's index holds `host` (the site of `fixed_site`, moved) and `small`.
+        std.sys.Fs.make_dir_all("/t/deeper")?
+        std.sys.Fs.write("/t/lig.pdb", bytes_of(pdb_with_ligand(fixed_site("SER"), "LIG", 6, audit_site_centre())))?
+        std.sys.Fs.write("/t/deeper/clean.pdb", bytes_of(pdb_with_ligand(audit_other_site(), "LIG", 6, Vec3.new(1.5, 1.5, 1.5))))?
+        std.sys.Fs.write("/t/apo.pdb", bytes_of(pdb_text(fixed_site("SER"))))?
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+
+        let result = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","radius":8}"#)?
+        assert result.get_view("isError") is .None
+        let audit = result.get("structuredContent")?
+        let summary = audit.get("summary")?
+        assert mcp_number(summary, "train_structures")? == 2.0
+        assert mcp_number(summary, "test_structures")? == 3.0
+        assert mcp_number(summary, "sites")? == 2.0
+        assert mcp_number(summary, "leaked_sites")? == 1.0
+        assert mcp_number(summary, "same_id_sites")? == 0.0
+        assert mcp_number(audit, "coverage")? == 0.5 && mcp_number(audit, "min_matched")? == 4.0
+        let rows = audit.get("sites")?
+        assert rows.len() == 2
+        let first = rows.at(0)?
+        assert mcp_text(first, "structure")? == "lig" && mcp_text(first, "site")? == "LIG" && mcp_text(first, "train")? == "host"
+        assert first.get("leaked")?.as_bool() == .Some(true) && mcp_number(first, "matched")? == 4.0
+        assert first.get("residues")?.len() == 4
+        assert rows.at(1)?.get("leaked")?.as_bool() == .Some(false)
+        // The text form of the result is the same JSON.
+        let .Some(text) = result.get("content")?.at(0)?.get("text")?.as_str() else {
+            assert false
+            return
+        }
+        assert std.json.decode<AuditJson>(text)?.summary.leaked_sites == 1
+
+        // Sites named by hand, in the call itself; one row asked for.
+        let named = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","sites":"apo A:1,A:2,A:3,A:4 catalytic\nclean A:1,A:2,A:3,A:4","max_sites":1}"#)?
+        let named_audit = named.get("structuredContent")?
+        assert mcp_number(named_audit.get("summary")?, "sites")? == 2.0
+        assert named_audit.get("sites")?.len() == 1 && named_audit.get("truncated")?.as_bool() == .Some(true)
+        assert mcp_text(named_audit.get("sites")?.at(0)?, "site")? == "catalytic"
+
+        // Every way to ask wrongly is an error the agent can read.
+        let none = mcp_call(config, mut s, "audit_dataset_split", "{}")?
+        assert mcp_error_text(none)?.starts_with("audit_dataset_split: bad arguments")
+        let extra = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","train":"http://example.org/train.3dg"}"#)?
+        assert mcp_error_text(extra)?.starts_with("audit_dataset_split: bad arguments")
+        let both = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","ligand":"LIG","sites":"apo A:1,A:2,A:3,A:4"}"#)?
+        assert mcp_error_text(both)?.contains("not both")
+        let rows_asked = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","max_sites":100000}"#)?
+        assert mcp_error_text(rows_asked)?.contains("max_sites")
+        let share = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","coverage":1.5}"#)?
+        assert mcp_error_text(share)?.contains("above 0 and at most 1")
+        let grouped = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","group":true}"#)?
+        assert mcp_error_text(grouped)?.contains("--groups")
+        let atoms = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","atoms":"everything"}"#)?
+        assert mcp_error_text(atoms)?.contains("func")
+        let bad_sites = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","sites":"apo"}"#)?
+        assert mcp_error_text(bad_sites)?.contains("line 1")
+        let nowhere = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/nowhere"}"#)?
+        assert mcp_error_text(nowhere)?.starts_with("/nowhere: ")
+        let a_file = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/q"}"#)?
+        assert a_file.get_view("isError") is .None
+        assert mcp_number(a_file.get("structuredContent")?.get("summary")?, "sites")? == 0.0
+    }
+}
+
+test "mcp: with a root, audit_dataset_split reads test folders inside it and nowhere else" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        std.sys.Fs.make_dir_all("/db/holdout")?
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.Fs.write("/db/holdout/lig.pdb", bytes_of(pdb_with_ligand(fixed_site("SER"), "LIG", 6, audit_site_centre())))?
+        std.sys.Fs.write("/t/lig.pdb", bytes_of(pdb_with_ligand(fixed_site("SER"), "LIG", 6, audit_site_centre())))?
+        // Links inside the root: to a file outside, and to a folder outside.
+        std.sys.Fs.symlink("/t/lig.pdb", "/db/holdout/escape.pdb")?
+        std.sys.Fs.symlink("/t", "/db/linked")?
+        let config = McpConfig { index: MCP_INDEX.clone(), root: .Some("/db") }
+        let s = ready_mcp_session()?
+
+        // A folder below the root, by a relative path and by its full path. The link next to
+        // the real file is not a file of the folder.
+        let inside = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"holdout","radius":8}"#)?
+        assert inside.get_view("isError") is .None
+        let summary = inside.get("structuredContent")?.get("summary")?
+        assert mcp_number(summary, "test_structures")? == 1.0 && mcp_number(summary, "leaked_sites")? == 1.0
+        assert mcp_number(summary, "unread_files")? == 0.0
+        let full = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/db/holdout","radius":8}"#)?
+        assert mcp_number(full.get("structuredContent")?.get("summary")?, "leaked_sites")? == 1.0
+
+        let outside = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t"}"#)?
+        assert mcp_error_text(outside)?.contains("outside")
+        let climbing = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"holdout/../../t"}"#)?
+        assert mcp_error_text(climbing)?.contains("'..'")
+        let linked = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"linked"}"#)?
+        assert mcp_error_text(linked)?.contains("symbolic link")
+        let a_file = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"host.pdb"}"#)?
+        assert mcp_error_text(a_file)?.contains("not a folder")
+        let empty = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":""}"#)?
+        assert mcp_error_text(empty)?.contains("empty")
     }
 }
 
@@ -310,7 +414,7 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         std.sys.Fs.write("/pdb/1SGT.cif", trypsin)?
         std.sys.Fs.write("/pdb/1CSE.cif", subtilisin)?
         provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
-            let summary = exec_index("/pdb", "/idx/proteases.3dg", BuildOptions {})?
+            let summary = exec_index("/pdb", "/idx/proteases.3dg", BuildOptions {}, BuildLimits {})?
             assert summary.starts_with("indexed 2 structures (")
             assert !summary.contains("skipped")
         }
@@ -324,7 +428,7 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         // of 6 axes and both hands. (The 0.5 Å bins this replaced cost 93,312 at this tolerance.)
         assert report.probes <= 128
         assert report.hits.len() == 2
-        assert report.hits[0].structure_id == "1SGT" && report.hits[0].rmsd < 1.0e-6
+        assert report.hits[0].structure_id == "1SGT" && report.hits[0].rmsd < STORED_SLACK
         let hit = report.hits[1]
         assert hit.structure_id == "1CSE"
         assert hit.rmsd < 1.0
@@ -355,7 +459,10 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         // Superposing the two triads directly gives the same number.
         let direct = mcp_call(config, mut s, "superimpose_motifs", r#"{"mobile_structure":"1SGT.cif","mobile_residues":"A:HIS57,A:ASP102,A:SER195","target_structure":"1CSE.cif","target_residues":"E:HIS64,E:ASP32,E:SER221"}"#)?
         let fit = direct.get("structuredContent")?
-        assert (mcp_number(fit, "rmsd")? - hit.rmsd).abs() < 1.0e-9
+        // That tool superposes CA and CB from the files; the hit reports the same pairs' CA+CB
+        // RMSD next to the one it was ranked by, which has the functional tips in it.
+        assert (mcp_number(fit, "rmsd")? - hit.cacb_rmsd).abs() < STORED_SLACK
+        assert hit.rmsd != hit.cacb_rmsd && (hit.rmsd - hit.cacb_rmsd).abs() < 0.2
         assert mcp_number(fit, "seq_identity")? == 1.0
 
         // The other way round, subtilisin's triad finds trypsin's, at the same cost.
@@ -363,9 +470,9 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         let back = search_index_file("/idx/proteases.3dg", reverse, defaults)?
         assert back.probes <= 128
         assert back.hits.len() == 2
-        assert back.hits[0].structure_id == "1CSE" && back.hits[0].rmsd < 1.0e-6
+        assert back.hits[0].structure_id == "1CSE" && back.hits[0].rmsd < STORED_SLACK
         assert back.hits[1].structure_id == "1SGT"
-        assert (back.hits[1].rmsd - hit.rmsd).abs() < 1.0e-9
+        assert (back.hits[1].rmsd - hit.rmsd).abs() < STORED_SLACK
         assert hit_mapping(back.hits[1]) == "E:ASP32>A:ASP102 E:HIS64>A:HIS57 E:SER221>A:SER195"
 
         // The tolerance is an exact test on CA-CA distances, not a hash setting: at 1.0 Å the

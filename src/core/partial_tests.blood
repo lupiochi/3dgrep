@@ -1,0 +1,418 @@
+namespace grep3d
+
+// Calibrated partial matching (`SearchOptions.adaptive`, `--partial auto`): a motif of four or
+// more residues may match with one residue missing, under an RMSD limit that shrinks with the
+// residues matched, and hits are ranked by RMSD plus a penalty per missing residue.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// The six-residue site in fourteen structures: `whole` holds all six (ASP 2 nudged), `five`
+/// lacks GLU 6 and is otherwise exact, `five_off` lacks GLU 6 and has LEU 4 0.9 Å out of place,
+/// `four` lacks two residues, and ten `t*` structures keep only HIS 1, ASP 2 and SER 3.
+priv fn partial_index() -> std.bytes.Bytes fails { IndexError } {
+    let site = six_site()
+    let five = with_residue_renamed(site, 6, "TRP")
+    let four = with_residue_renamed(five, 5, "PHE")
+    let three = with_residue_renamed(four, 4, "MET")
+    let structures: Vec<MotifQuery> = [
+        MotifQuery { id: "five", residues: moved_pocket(five, fixed_motion()) },
+        MotifQuery { id: "five_off", residues: with_residue_pushed(five, 4, Vec3.new(0.9, 0.0, 0.0)) },
+        MotifQuery { id: "four", residues: four },
+        MotifQuery { id: "whole", residues: moved_pocket(with_residue_pushed(site, 2, Vec3.new(0.3, 0.2, 0.0)), fixed_motion()) },
+    ]
+    for i in 0..10 {
+        structures.push(MotifQuery { id: "t$i", residues: three.clone() })
+    }
+    build_index(structures, BuildOptions {})?
+}
+
+/// The hit in structure `id`, when there is exactly one.
+priv fn only_hit_in(report: SearchReport, id: str) -> Option<MotifHit> {
+    let found: Option<MotifHit> = .None
+    for h in report.hits {
+        if h.structure_id != id { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(h.clone())
+    }
+    found
+}
+
+/// One atom more than `pdb_text` writes for each residue: the atom its functional tip is, for
+/// the four amino acids whose tip is a single atom.
+priv fn pdb_text_with_tips(residues: [ResidueFrame]) -> str {
+    let out: str = "HEADER    GENERATED\n"
+    let serial: u64 = 1
+    for r in residues {
+        push_pdb_atom(mut out, serial, " N  ", r, r.n)
+        push_pdb_atom(mut out, serial + 1, " CA ", r, r.ca)
+        push_pdb_atom(mut out, serial + 2, " C  ", r, r.c)
+        push_pdb_atom(mut out, serial + 3, " O  ", r, r.o)
+        push_pdb_atom(mut out, serial + 4, " CB ", r, r.cb)
+        let end = if r.res_name == "SER" { " OG " } else if r.res_name == "CYS" { " SG " } else if r.res_name == "LYS" { " NZ " } else if r.res_name == "THR" { " OG1" } else { "" }
+        if end != "" && r.has_tip { push_pdb_atom(mut out, serial + 5, end, r, r.tip) }
+        serial += 6
+    }
+    out.push("END\n")
+    out
+}
+
+/// Cys 1, Lys 2, Ser 3, Thr 4 where `fixed_site` has its four residues, each with its tip atom
+/// 2.4 Å past the CB.
+priv fn tipped_site() -> Vec<ResidueFrame> {
+    let named = with_residue_renamed(with_residue_renamed(with_residue_renamed(fixed_site("SER"), 1, "CYS"), 2, "LYS"), 4, "THR")
+    with_tips(named, Vec3.new(0.3, -0.5, 0.8), 2.4)
+}
+
+// ---- the rule -------------------------------------------------------------------------------
+
+test "partial: the RMSD limit of a match shrinks with the square root of the residues it has past two" {
+    // A full match keeps the whole limit, whatever its size.
+    for n in 3..20 { assert partial_rmsd_limit(1.5, n, n) == 1.5 }
+    assert partial_rmsd_limit(1.5, 9, 6) == 1.5
+    // One residue short.
+    let half: f64 = 1.0 / 2.0
+    let two_thirds: f64 = 2.0 / 3.0
+    let three_quarters: f64 = 3.0 / 4.0
+    let three: f64 = 3.0
+    assert (partial_rmsd_limit(1.5, 3, 4) - 1.5 * half.sqrt()).abs() < 1.0e-12
+    assert (partial_rmsd_limit(1.5, 4, 5) - 1.5 * two_thirds.sqrt()).abs() < 1.0e-12
+    assert (partial_rmsd_limit(1.5, 5, 6) - 1.5 * three_quarters.sqrt()).abs() < 1.0e-12
+    assert (partial_rmsd_limit(2.0, 5, 6) - three.sqrt()).abs() < 1.0e-12
+    // The larger the motif, the less one missing residue costs; fewer residues, a lower limit.
+    for n in 4..40 {
+        assert partial_rmsd_limit(1.5, n - 1, n) < 1.5
+        if n > 4 {
+            assert partial_rmsd_limit(1.5, n - 1, n) > partial_rmsd_limit(1.5, n - 2, n - 1)
+            assert partial_rmsd_limit(1.5, n - 2, n) < partial_rmsd_limit(1.5, n - 1, n)
+        }
+    }
+    // Two residues fix a superposition and leave nothing to judge it by.
+    assert partial_rmsd_limit(1.5, 2, 6) == 0.0 && partial_rmsd_limit(1.5, 0, 6) == 0.0
+    assert partial_rmsd_limit(1.5, 2, 2) == 1.5
+}
+
+test "partial: a motif of six may miss one residue and no more, and a full match of fair RMSD ranks ahead of the rescue" {
+    let image = partial_index()?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+
+    // Strictly, only the structure that holds all six.
+    let strict = search(index, query, SearchOptions.new())?
+    assert strict.total_hits == 1 && strict.hits[0].structure_id == "whole"
+    assert strict.hits[0].eff_rmsd == strict.hits[0].rmsd && strict.hits[0].query_residues == 6
+
+    let opts = SearchOptions.new()
+    opts.adaptive = true
+    let found = search(index, query, opts)?
+    // All six, and the two that lack one residue; not the one that lacks two, not the triads.
+    assert found.total_hits == 3
+    assert found.hits[0].structure_id == "whole" && found.hits[0].matches.len() == 6
+    assert found.hits[1].structure_id == "five" && found.hits[1].matches.len() == 5
+    assert found.hits[2].structure_id == "five_off" && found.hits[2].matches.len() == 5
+    // The full match is the strict search's hit, to the bit: asking for rescues changes no
+    // full match.
+    assert found.hits[0].rmsd == strict.hits[0].rmsd
+    // Ranked by RMSD plus 0.35 Å per missing residue: the full match at 0.1 Å is ahead of the
+    // exact five at 0 + 0.35.
+    assert found.hits[0].rmsd > 0.05 && found.hits[0].rmsd < 0.3
+    assert found.hits[1].rmsd < STORED_SLACK
+    for h in found.hits {
+        let missing = (6 - h.matches.len()).to_f64()
+        assert (h.eff_rmsd - (h.rmsd + DEFAULT_MISS_PENALTY * missing)).abs() < 1.0e-12
+        assert h.query_residues == 6
+        assert h.rmsd <= partial_rmsd_limit(opts.max_rmsd, h.matches.len(), 6)
+    }
+    for i in 1..found.hits.len() { assert found.hits[i - 1].eff_rmsd <= found.hits[i].eff_rmsd }
+    assert !matched_label(found.hits[1], "A:GLU6") && maps_onto_itself(found.hits[1])
+    // The z-score runs with the ranking.
+    assert z_or_zero(found.hits[0]) > z_or_zero(found.hits[1]) && z_or_zero(found.hits[1]) > z_or_zero(found.hits[2])
+
+    // The penalty is what puts the full match first: without one the exact five leads on its
+    // 0 Å, and a larger one changes no order here.
+    opts.miss_penalty = 0.0
+    let unpenalized = search(index, query, opts)?
+    assert unpenalized.total_hits == 3 && unpenalized.hits[0].structure_id == "five"
+    assert unpenalized.hits[0].eff_rmsd == unpenalized.hits[0].rmsd
+    opts.miss_penalty = 0.5
+    let heavy = search(index, query, opts)?
+    assert heavy.total_hits == 3 && heavy.hits[0].structure_id == "whole" && heavy.hits[1].structure_id == "five"
+    assert (heavy.hits[1].eff_rmsd - heavy.hits[1].rmsd - 0.5).abs() < 1.0e-12
+    // By score, the same three hits.
+    opts.miss_penalty = DEFAULT_MISS_PENALTY
+    opts.sort = .Score
+    assert search(index, query, opts)?.total_hits == 3
+}
+
+test "partial: a rescue must pass the contracted limit, where a fixed coverage would let it through" {
+    let image = partial_index()?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: six_site() }
+    let opts = SearchOptions.new()
+    opts.adaptive = true
+    let .Some(off) = only_hit_in(search(index, query, opts)?, "five_off") else {
+        assert false
+        return
+    }
+    // Five residues, one of them 0.9 Å out of place.
+    assert off.matches.len() == 5 && off.rmsd > 0.2 && off.rmsd < 0.8
+
+    // A limit just above its RMSD: five of six must be within 0.866 of the limit, and it is not.
+    opts.max_rmsd = off.rmsd / 0.93
+    let tight = search(index, query, opts)?
+    assert only_hit_in(tight, "five_off") is .None
+    assert only_hit_in(tight, "five") is .Some(_) && only_hit_in(tight, "whole") is .Some(_)
+    // The same limit with a fixed coverage of five in six accepts it: the limit is not contracted.
+    let fixed = SearchOptions.new()
+    fixed.max_rmsd = opts.max_rmsd
+    fixed.coverage = 0.8
+    let loose = search(index, query, fixed)?
+    assert only_hit_in(loose, "five_off") is .Some(h) && h.matches.len() == 5 && (h.rmsd - off.rmsd).abs() < 1.0e-9
+    // A limit far enough above it lets the rescue through.
+    opts.max_rmsd = off.rmsd / 0.8
+    assert only_hit_in(search(index, query, opts)?, "five_off") is .Some(_)
+}
+
+test "partial: a full match one residue spoils is rescued without that residue, and counted once" {
+    // GLU 6 sits 1.1 Å off: all six fit at 0.30 Å, the other five exactly.
+    let site = six_site()
+    let image = build_index([
+        MotifQuery { id: "exact", residues: moved_pocket(site, fixed_motion()) },
+        MotifQuery { id: "spoiled", residues: with_residue_pushed(site, 6, Vec3.new(1.1, 0.0, 0.0)) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: site }
+    let opts = SearchOptions.new()
+    opts.max_rmsd = 0.2
+    let strict = search(index, query, opts)?
+    assert strict.total_hits == 1 && strict.hits[0].structure_id == "exact"
+
+    opts.adaptive = true
+    let found = search(index, query, opts)?
+    assert found.total_hits == 2
+    // The exact copy once, with all six: never also as five of its six.
+    assert found.hits[0].structure_id == "exact" && found.hits[0].matches.len() == 6
+    let rescued = found.hits[1]
+    assert rescued.structure_id == "spoiled" && rescued.matches.len() == 5
+    assert !matched_label(rescued, "A:GLU6")
+    assert rescued.rmsd < STORED_SLACK && (rescued.eff_rmsd - rescued.rmsd - DEFAULT_MISS_PENALTY).abs() < 1.0e-12
+
+    // With room for all six the spoiled copy is a full match again, at its 0.30 Å.
+    opts.max_rmsd = 1.5
+    let roomy = search(index, query, opts)?
+    assert roomy.total_hits == 2 && roomy.hits[1].structure_id == "spoiled" && roomy.hits[1].matches.len() == 6
+    assert roomy.hits[1].rmsd > 0.2 && roomy.hits[1].eff_rmsd == roomy.hits[1].rmsd
+}
+
+test "partial: three residues must all match, four may match as three" {
+    let image = partial_index()?
+    let index = IndexView.open(image.view_of())?
+
+    // k = 3: asking for calibrated partial matching changes nothing at all.
+    let triad = MotifQuery { id: "triad", residues: fixed_site("SER")[0..3].to_vec() }
+    let strict = SearchOptions.new()
+    let auto = SearchOptions.new()
+    auto.adaptive = true
+    let plain = search(index, triad, strict)?
+    assert plain.total_hits == 14
+    assert report_difference(plain, search(index, triad, auto)?) == ""
+
+    // k = 4 (His, Asp, Ser, Leu): the four structures that hold all four, and then the ten that
+    // hold three, each 0.35 Å behind on a perfect fit.
+    let four = MotifQuery { id: "four", residues: fixed_site("SER") }
+    assert search(index, four, strict)?.total_hits == 4
+    let found = search(index, four, auto)?
+    assert found.total_hits == 14
+    for i in 0..found.hits.len() {
+        let h = found.hits[i]
+        // Full matches first here: none of them is as far off as the penalty.
+        let full = i < 4
+        assert h.matches.len() == if full { 4 } else { 3 }
+        assert (h.eff_rmsd - h.rmsd - if full { 0.0 } else { DEFAULT_MISS_PENALTY }).abs() < 1.0e-12
+        if !full {
+            assert h.structure_id.starts_with("t") && !matched_label(h, "A:LEU4")
+            assert h.rmsd <= partial_rmsd_limit(1.5, 3, 4)
+        }
+    }
+    // Two of four is never a match: a structure with only His and Asp in place gives nothing.
+    let two = with_residue_renamed(with_residue_renamed(fixed_site("SER"), 3, "PHE"), 4, "MET")
+    let sparse = build_index([MotifQuery { id: "two", residues: two }], BuildOptions {})?
+    assert search(IndexView.open(sparse.view_of())?, four, auto)?.total_hits == 0
+}
+
+// ---- how it is asked for --------------------------------------------------------------------
+
+test "partial: auto, strict and a fixed coverage are three ways to ask, one at a time" {
+    let opts = SearchOptions.new()
+    set_partial(mut opts, .Some("auto"), .None, false)?
+    assert opts.adaptive && opts.coverage == 1.0
+    set_partial(mut opts, .Some("strict"), .None, true)?
+    assert !opts.adaptive && opts.coverage == 1.0
+    set_partial(mut opts, .Some("auto"), .None, true)?
+    assert opts.adaptive
+    set_partial(mut opts, .None, .Some(0.75), false)?
+    assert !opts.adaptive && opts.coverage == 0.75
+    // Nothing said: a pocket matches its usual share, a hand-picked motif follows the default.
+    set_partial(mut opts, .None, .None, true)?
+    assert !opts.adaptive && opts.coverage == POCKET_COVERAGE
+    set_partial(mut opts, .None, .None, false)?
+    assert opts.adaptive == PARTIAL_AUTO_BY_DEFAULT && opts.coverage == 1.0
+
+    let both = try set_partial(mut opts, .Some("auto"), .Some(0.5), false)
+    assert both is .Err(e) && e.why.contains("not both")
+    let unknown = try set_partial(mut opts, .Some("loose"), .None, false)
+    assert unknown is .Err(e) && e.why.contains("auto or strict") && e.why.contains("loose")
+
+    assert atoms_named("func")? == .Func && atoms_named("cacb")? == .CaCb
+    let wrong = try atoms_named("backbone")
+    assert wrong is .Err(e) && e.why.contains("func") && e.why.contains("backbone")
+}
+
+test "cli: partial matching, atoms, weights and confidence parse and reach the search" {
+    let plain = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3,A:4"])?
+    match plain {
+        .Query { partial, miss_penalty, atoms, tip_weight, plddt_weight, .. } => {
+            assert partial is .None && miss_penalty is .None && tip_weight is .None
+            assert atoms == "func" && !plddt_weight
+        },
+        _ => assert false,
+    }
+    let full = cli.parse<Cmd>([
+        "query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3,A:4", "--partial", "auto", "--miss-penalty", "0.5",
+        "--atoms", "cacb", "--tip-weight", "0.25", "--plddt-weight",
+    ])?
+    match full {
+        .Query { partial, miss_penalty, atoms, tip_weight, plddt_weight, coverage, .. } => {
+            assert partial is .Some(how) && how == "auto"
+            assert miss_penalty is .Some(cost) && cost == 0.5
+            assert tip_weight is .Some(share) && share == 0.25
+            assert atoms == "cacb" && plddt_weight && coverage is .None
+        },
+        _ => assert false,
+    }
+
+    // The defaults: functional tips at the default share, 0.35 Å a missing residue, no confidence weights.
+    let usual = search_options(cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None))?
+    assert usual.atoms == .Func && usual.tip_weight == DEFAULT_TIP_WEIGHT && usual.miss_penalty == DEFAULT_MISS_PENALTY
+    assert !usual.plddt_weight && usual.adaptive == PARTIAL_AUTO_BY_DEFAULT
+
+    let asked = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+    asked.partial = .Some("auto")
+    asked.miss_penalty = .Some(0.5)
+    asked.atoms = .CaCb
+    asked.tip_weight = .Some(0.25)
+    asked.plddt_weight = true
+    let opts = search_options(asked)?
+    assert opts.adaptive && opts.coverage == 1.0 && opts.miss_penalty == 0.5
+    assert opts.atoms == .CaCb && opts.tip_weight == 0.25 && opts.plddt_weight
+    asked.partial = .Some("strict")
+    assert !search_options(asked)?.adaptive
+    // A pocket may be asked for either way too.
+    let pocket = cli_query_args(.None, .Some("BEN"))
+    pocket.partial = .Some("auto")
+    assert search_options(pocket)?.adaptive
+    // Both at once, or a word that is neither, is refused before any file is opened.
+    asked.coverage = .Some(0.5)
+    let both = try search_options(asked)
+    assert both is .Err(e) && e.why.contains("not both")
+    let odd = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+    odd.partial = .Some("some")
+    assert (try search_options(odd)) is .Err(_)
+}
+
+test "query: tips are read from the file, aligned, and reported beside the CA+CB RMSD in the table and in JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let site = tipped_site()
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/q/site.pdb", bytes_of(pdb_text_with_tips(site)))?
+        std.sys.Fs.write("/db/a_turned.pdb", bytes_of(pdb_text_with_tips(moved_pocket(with_tip_turned(site, 3), fixed_motion()))))?
+        std.sys.Fs.write("/db/b_true.pdb", bytes_of(pdb_text_with_tips(moved_pocket(site, fixed_motion()))))?
+        // Lys 2 deposited without its NZ, Thr 4 turned into a valine: three of the four in place.
+        let cut = with_residue_renamed(with_tip_missing(site, 2), 4, "VAL")
+        std.sys.Fs.write("/db/c_cut.pdb", bytes_of(pdb_text_with_tips(cut)))?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
+
+        let found = exec_query(cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None))?
+        assert found.query.residues.len() == 4
+        for r in found.query.residues { assert r.has_tip }
+        assert found.report.hits.len() == 2
+        let best = found.report.hits[0]
+        let turned = found.report.hits[1]
+        assert best.structure_id == "b_true" && best.rmsd < STORED_SLACK
+        assert turned.structure_id == "a_turned" && turned.rmsd > 0.5 && turned.cacb_rmsd < STORED_SLACK
+
+        let text = render_text(found.query, found.report, 0)
+        assert text.contains("    rmsd    cacb  maxdev  match")
+        let back = std.json.decode<ReportJson>(render_json(found.query, found.report, 0))?
+        assert back.hits.len() == 2
+        assert back.hits[1].structure == "a_turned"
+        assert back.hits[1].rmsd == turned.rmsd && back.hits[1].cacb_rmsd == turned.cacb_rmsd
+        assert back.hits[1].eff_rmsd == turned.rmsd && back.hits[1].query_residues == 4 && back.hits[1].matched == 4
+        for p in back.hits[0].pairs { assert p.tip_dev is .Some(dev) && dev < STORED_SLACK }
+        assert back.hits[1].pairs[2].tip_dev is .Some(dev) && dev > 3.0
+
+        // On CA and CB the turned side chain is as good as the true one.
+        let plain = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        plain.atoms = .CaCb
+        let blind = exec_query(plain)?
+        assert blind.report.hits.len() == 2 && blind.report.hits[0].structure_id == "a_turned"
+        assert blind.report.hits[0].rmsd == blind.report.hits[0].cacb_rmsd && blind.report.hits[1].rmsd < STORED_SLACK
+
+        // Calibrated partial matching brings in the copy that holds three of the four; its
+        // lysine has no tip in the file and is aligned on CA and CB.
+        let auto = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        auto.partial = .Some("auto")
+        let rescued = exec_query(auto)?
+        assert rescued.report.hits.len() == 3
+        let .Some(partial) = only_hit_in(rescued.report, "c_cut") else {
+            assert false
+            return
+        }
+        assert partial.matches.len() == 3 && partial.query_residues == 4
+        assert (partial.eff_rmsd - partial.rmsd - DEFAULT_MISS_PENALTY).abs() < 1.0e-12
+        let json = std.json.decode<ReportJson>(render_json(rescued.query, rescued.report, 0))?
+        let listed: u64 = 0
+        for h in json.hits {
+            if h.structure != "c_cut" { continue }
+            listed += 1
+            assert h.matched == 3 && h.pairs.len() == 3 && h.query_residues == 4
+            assert h.pairs[1].query == "A:LYS2" && h.pairs[1].tip_dev is .None && h.pairs[0].tip_dev is .Some(_)
+        }
+        assert listed == 1
+
+        // A weight or a penalty that makes no sense is a one-line error.
+        let heavy = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        heavy.tip_weight = .Some(1.0)
+        let refused = try exec_query(heavy)
+        assert refused is .Err(e) && e.why.contains("tip weight")
+        let negative = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        negative.miss_penalty = .Some(-0.1)
+        assert (try exec_query(negative)) is .Err(e) && e.why.contains("penalty")
+    }
+}
+
+test "mcp: partial, atoms and plddt_weight reach the search, and a hit carries both RMSDs" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } { seed_mcp_files()? }
+        let config = mcp_test_config()
+        let s = ready_mcp_session()?
+        let found = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","partial":"auto","atoms":"cacb","plddt_weight":true}"#)?
+        assert found.get_view("isError") is .None
+        let hit = found.get("structuredContent")?.get("hits")?.at(0)?
+        assert mcp_text(hit, "structure")? == "host"
+        assert mcp_number(hit, "cacb_rmsd")? == mcp_number(hit, "rmsd")?
+        assert mcp_number(hit, "eff_rmsd")? == mcp_number(hit, "rmsd")?
+        assert mcp_number(hit, "query_residues")? == 4.0
+        let strict = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","partial":"strict","atoms":"func"}"#)?
+        assert strict.get_view("isError") is .None
+
+        let both = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","partial":"auto","coverage":0.5}"#)?
+        assert mcp_error_text(both)?.contains("not both")
+        let odd = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3,A:4","partial":"loose"}"#)?
+        assert mcp_error_text(odd)?.contains("auto or strict")
+        let atoms = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"atoms":"all"}"#)?
+        assert mcp_error_text(atoms)?.contains("func")
+        let pocket = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/db/small.cif","ligand":"BEN","radius":12.0,"partial":"auto","atoms":"cacb"}"#)?
+        assert pocket.get_view("isError") is .None
+    }
+}

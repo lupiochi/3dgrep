@@ -90,7 +90,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     assert loose.hits[1].structure_id == "five" && loose.hits[1].matches.len() == 5
     assert loose.hits[2].structure_id == "four" && loose.hits[2].matches.len() == 4
     assert loose.hits[0].rmsd > 0.01 && loose.hits[0].rmsd > loose.hits[1].rmsd
-    assert loose.hits[1].rmsd < 1.0e-6 && loose.hits[2].rmsd < 1.0e-6
+    assert loose.hits[1].rmsd < STORED_SLACK && loose.hits[2].rmsd < STORED_SLACK
 
     // A hit lists the residues it matched, in query order, each on its own counterpart.
     let five = loose.hits[1]
@@ -102,7 +102,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     assert !matched_label(four, "A:GLU6") && !matched_label(four, "A:LYS5") && matched_label(four, "A:LEU4")
     assert (four.seq_identity - 4.0 / 6.0).abs() < 1.0e-12
     // The transform of a partial hit still lays the matched query residues on the hit's.
-    for m in five.matches { assert m.query_ca.dist(m.hit_ca) < 1.0e-6 && m.query_cb.dist(m.hit_cb) < 1.0e-6 }
+    for m in five.matches { assert m.query_ca.dist(m.hit_ca) < STORED_SLACK && m.query_cb.dist(m.hit_cb) < STORED_SLACK }
 
     // All twelve structures were scored, one alignment each: a seed inside an alignment already
     // grown is not grown again. One residue more beats any RMSD, in the z-score too.
@@ -127,7 +127,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     // The table says how much of the motif each hit covers; JSON carries the count.
     opts.coverage = 0.6
     let table = render_text(query, loose, 0)
-    assert table.contains("    rmsd  maxdev  match  aa_id  votes       z   score  mapping\n")
+    assert table.contains("    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mapping\n")
     assert table.contains("    6/6    6/6") && table.contains("    5/6    5/6") && table.contains("    4/6    4/6")
     assert !table.contains("GLU6>A:TRP6")
     let decoded = std.json.decode<ReportJson>(render_json(query, loose, 0))?
@@ -153,7 +153,7 @@ test "coverage: a matched residue that spoils the fit is dropped, not the whole 
     let found = search(index, query, opts)?
     assert found.total_hits == 1
     let hit = found.hits[0]
-    assert hit.matches.len() == 5 && hit.rmsd < 1.0e-6
+    assert hit.matches.len() == 5 && hit.rmsd < STORED_SLACK
     assert !matched_label(hit, "A:GLU6")
     // With room for the bad residue it stays in.
     opts.max_rmsd = 1.5
@@ -187,7 +187,8 @@ test "coverage: a structure with thousands of seeds is searched by growing its b
     // each other on six residues instead of five, is among them and comes first.
     assert found.candidates == SEEDS_GROWN_PER_STRUCTURE
     assert found.total_hits == SEEDS_GROWN_PER_STRUCTURE
-    assert found.hits[0].matches.len() == 6 && found.hits[0].rmsd < 1.0e-6
+    // A structure 1600 Å long is stored in steps of 0.025 Å.
+    assert found.hits[0].matches.len() == 6 && found.hits[0].rmsd < 0.05
     assert found.hits[0].matches[0].hit_label == "A:HIS401"
     assert found.hits[1].matches.len() == 5
     // Asked for whole, every seed is tried and exactly the one whole copy is found.
@@ -230,7 +231,7 @@ test "coverage: a partial search still finds a moved pocket whole, in the same o
     assert report.hits.len() >= 1
     let top = report.hits[0]
     assert top.structure_id == "target"
-    assert top.matches.len() == n && top.rmsd < 1.0e-4
+    assert top.matches.len() == n && top.rmsd < STORED_SLACK
     assert maps_onto_itself(top)
     // Every hit matches at least half the pocket, within the RMSD limit, best covered first.
     let need = residues_needed(n, 0.5)

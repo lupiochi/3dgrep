@@ -47,8 +47,24 @@
 /bench/data_1k/
 /bench/index/
 /bench/comparison.json
+# The human AlphaFold proteome (bench/fetch_human_proteome.py): the archive, the models extracted
+# from it and the indexes built from them. Only the manifest of what was fetched is tracked.
+/bench/human_afdb/
+/bench/*.tar
+/bench/*.tar.part
+/bench/human_results.json
+# What UniProt says about the human proteins (bench/fetch_human_uniprot.py): a cache; the
+# .meta.json next to it says which release it is and is tracked.
+/bench/human_uniprot_annotations.tsv
+/bench/human_uniprot_annotations.tsv.part
+# The split-leakage study (bench/run_split_leakage.py): its raw results. The report is tracked.
+/bench/split_leakage.json
 !/bench/*.py
 !/bench/manifest.json
 !/bench/RESULTS.md
 !/bench/mcsa_manifest.json
 !/bench/FOLDDISCO_COMPARISON.md
+!/bench/human_proteome_manifest.json
+!/bench/human_uniprot_annotations.meta.json
+!/bench/HUMAN_PROTEOME.md
+!/bench/SPLIT_LEAKAGE.md

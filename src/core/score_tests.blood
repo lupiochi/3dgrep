@@ -131,7 +131,7 @@ test "score: with every residue matched the triplets are the same for all hits, 
 
     let by_rmsd = search(index, query, SearchOptions.new())?
     assert by_rmsd.hits.len() == 2
-    assert by_rmsd.hits[0].structure_id == "large" && by_rmsd.hits[0].rmsd < 1.0e-6
+    assert by_rmsd.hits[0].structure_id == "large" && by_rmsd.hits[0].rmsd < STORED_SLACK
     assert by_rmsd.hits[1].structure_id == "small" && by_rmsd.hits[1].rmsd > 0.01
     assert by_rmsd.hits[0].target_residues == 36 && by_rmsd.hits[1].target_residues == 4
     // Both of the two structures hold all four triplets: each is worth ln(3 / 3) = 0.

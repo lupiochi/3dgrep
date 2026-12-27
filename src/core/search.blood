@@ -4,16 +4,24 @@
 ///
 /// 0. Order: the query's residues are put in a canonical order (chain, number, insertion code,
 ///    name), so the order they were handed over in cannot change any step below.
-/// 1. Probe: every in-window triplet of query residues, in every vertex order its types allow,
-///    is looked up under at most 128 keys (`probe_keys`). Each posting met is a seed: three
-///    query residues paired with three residues of one structure.
-/// 2. Vote: seeds are tallied per structure; structures are visited most-voted first.
+/// 1. Vote: every in-window triplet of query residues, in every vertex order its types allow,
+///    is looked up under at most 128 keys (`probe_plan`). The index answers with the structures
+///    that hold a triplet under one of those keys, not with the triplets themselves.
+/// 2. Find: each such structure's residues are decoded from the index's residue table, and the
+///    triplets that have one of the looked-up keys are found among the residues of the right
+///    types (`find_seeds`). Each is a seed: three query residues paired with three residues of
+///    the structure. No structure file is opened.
 /// 3. Verify and extend: a seed whose three CA-CA distances are not within the tolerance of the
-///    query's is dropped before any fitting. The rest are superposed (CA+CB), then every other
-///    query residue takes the nearest unused residue of the right type whose CA-CA distances to
-///    the residues already matched agree with the query's, refitting after each one.
-/// 4. Score: the full correspondence is superposed with a proper rotation (CA+CB Kabsch) and kept
-///    when its RMSD is within the limit. Alignments onto the same residues keep the best one.
+///    query's is dropped before any fitting. The rest are superposed, then every other query
+///    residue takes the nearest unused residue of the right type whose CA-CA distances to the
+///    residues already matched agree with the query's, refitting after each one.
+/// 4. Score: the full correspondence is superposed with a proper rotation and kept when its RMSD
+///    is within the limit. Alignments onto the same residues keep the best one.
+///
+/// What is superposed (`AlignAtoms`): CA and CB of every matched pair, or CA, CB and the
+/// functional tip of the side chain (`cif.blood`, `functional_tip`). The tip is what tells a
+/// side chain that points into the site from one that points away with the same CA and CB. A
+/// pair in which either residue has no tip falls back on CA and CB; nothing is dropped.
 ///
 /// With a coverage below 1 a hit may leave query residues unmatched: what a ligand pocket needs,
 /// since related proteins share only part of one. Three things change. A query residue that
@@ -22,6 +30,12 @@
 /// fewest residues a hit may match. And since every seed now grows into some alignment, only a
 /// structure's best-supported seeds are grown (`SEEDS_GROWN_PER_STRUCTURE`): a seed's support is
 /// how many other seeds of that structure pair the same residues.
+///
+/// Calibrated partial matching (`SearchOptions.adaptive`) sits between the two. Every full match
+/// is found as with coverage 1. A query of four residues or more may then also match with one
+/// residue missing, under a tighter RMSD limit (`partial_rmsd_limit`: fewer residues leave
+/// fewer degrees of freedom to get wrong by chance), and hits are ranked by `MotifHit.eff_rmsd`,
+/// which charges every missing residue a fixed penalty.
 namespace grep3d
 
 /// Why a query could not be run.
@@ -33,21 +47,59 @@ pub struct QueryError {
 /// What a search orders its hits by.
 @derive(Copy, Eq, Show)
 pub enum SortBy {
-    /// Most residues matched, then lowest CA+CB RMSD.
+    /// Most residues matched, then lowest RMSD.
     Rmsd,
     /// Highest specificity score (`hit_score`), then as `Rmsd`.
     Score,
 }
+
+/// Which atoms of a matched residue pair an alignment superposes.
+@derive(Copy, Eq, Show)
+pub enum AlignAtoms {
+    /// CA and CB, equal weights.
+    CaCb,
+    /// CA, CB and the functional tip; CA and CB alone for a pair without two tips.
+    Func,
+}
+
+/// The share of a residue pair's weight that goes to the functional tip under
+/// `AlignAtoms.Func`; CA and CB split the rest evenly. A fifth: the tip counts half as much as
+/// CA or CB. Chosen among 0, 0.2, 1/3, 0.5 and 2/3 on development data alone (Tier 1 and the
+/// six development families of bench/FOLDDISCO_COMPARISON.md) and frozen before any held-out
+/// run: 0.2 and 1/3 remove the same decoys, and from 1/3 up family members begin to be lost.
+pub const DEFAULT_TIP_WEIGHT: f64 = 0.2
+/// What one unmatched query residue adds to `MotifHit.eff_rmsd`, in Å. Of 0.25, 0.35 and 0.5
+/// none changed any development result; this is the middle one.
+pub const DEFAULT_MISS_PENALTY: f64 = 0.35
 
 /// How a search matches and what it keeps.
 @derive(Copy, Show)
 pub struct SearchOptions {
     /// Match residues by exact amino acid or by physicochemical group.
     pub mode: MatchMode,
+    /// What the hits are ordered by. It changes their order and which ones `max_hits` keeps,
+    /// never which alignments are accepted.
+    pub sort: SortBy,
+    /// Which atoms are superposed, and so what `MotifHit.rmsd` and the RMSD limit are about.
+    pub atoms: AlignAtoms = .Func,
+    /// Weigh every residue pair by the confidence of the structure's residue
+    /// (`confidence_weight` of its pLDDT, which for a predicted model is what the B-factor
+    /// column holds). Leave it off for experimental structures: their B-factors are not pLDDT.
+    pub plddt_weight: bool = false,
+    /// Residues of the indexed structures whose pLDDT is below this are never matched (0 to
+    /// 100; 0 matches every residue; set it with `plddt_floor`). For predicted models only,
+    /// like `plddt_weight`: a match that runs through a disordered stretch of a model is
+    /// geometry the model did not predict. A partial hit may still match the confident residues
+    /// around such a stretch.
+    pub min_plddt: u8 = 0,
+    /// Calibrated partial matching: full matches as with coverage 1, plus matches with one
+    /// residue missing for a query of four or more, under `partial_rmsd_limit`. `coverage` is
+    /// not consulted.
+    pub adaptive: bool = false,
     /// How far the CA-CA distance between two matched residues may differ from the query's, in
     /// Å. It also decides which neighbouring hash buckets are looked in, never how many.
     pub tolerance: f64,
-    /// Largest CA+CB RMSD of a reported hit, in Å.
+    /// Largest RMSD of a reported hit, in Å.
     pub max_rmsd: f64,
     /// How many hits to report, best first.
     pub max_hits: u64,
@@ -57,15 +109,23 @@ pub struct SearchOptions {
     /// every residue must find a partner; below it a hit may leave some out (never fewer than
     /// three matched: `residues_needed`).
     pub coverage: f64,
-    /// What the hits are ordered by. It changes their order and which ones `max_hits` keeps,
-    /// never which alignments are accepted.
-    pub sort: SortBy,
+    /// The functional tip's share of a residue pair's weight under `AlignAtoms.Func`, at least
+    /// 0 and below 1.
+    pub tip_weight: f64 = DEFAULT_TIP_WEIGHT,
+    /// What one unmatched query residue adds to `MotifHit.eff_rmsd`, in Å.
+    pub miss_penalty: f64 = DEFAULT_MISS_PENALTY,
 }
 
-/// Exact matching, 1.25 Å tolerance, 1.5 Å RMSD, 50 hits, every query residue matched, hits by
-/// RMSD.
+/// `value` as a pLDDT floor for `SearchOptions.min_plddt`: a whole number from 0 to 100.
+pub fn plddt_floor(value: u64) -> u8 fails { QueryError } {
+    if value > 100 { fail QueryError { why: "the pLDDT floor must lie between 0 and 100" } }
+    value.to_u8()
+}
+
+/// Exact matching, 1.25 Å tolerance, 1.5 Å RMSD over CA, CB and functional tip, 50 hits, every
+/// query residue matched, hits by RMSD.
 pub fn SearchOptions.new() -> SearchOptions {
-    SearchOptions { mode: .Exact, tolerance: DEFAULT_TOLERANCE, max_rmsd: 1.5, max_hits: 50, max_seeds: 4_000_000, coverage: 1.0, sort: .Rmsd }
+    SearchOptions { mode: .Exact, sort: .Rmsd, tolerance: DEFAULT_TOLERANCE, max_rmsd: 1.5, max_hits: 50, max_seeds: 4_000_000, coverage: 1.0 }
 }
 
 /// How much meeting a query triplet says about a structure: `ln((N + 1) / (df + 1))` for a
@@ -78,7 +138,7 @@ pub fn specificity(structures: u64, df: u64) -> f64 {
 
 /// A hit's score: the specificity of what it matched (`idf`), divided by the square root of the
 /// structure's residue count (a large structure offers more places to match by chance) and by
-/// one plus the CA+CB RMSD in Å (a perfect fit keeps the whole of it, a fit at 1 Å half).
+/// one plus the RMSD in Å (a perfect fit keeps the whole of it, a fit at 1 Å half).
 pub fn hit_score(idf: f64, target_residues: u64, rmsd: f64) -> f64 {
     let size = if target_residues == 0 { 1.0 } else { target_residues.to_f64().sqrt() }
     idf / (size * (1.0 + rmsd))
@@ -93,6 +153,24 @@ pub fn residues_needed(n: u64, coverage: f64) -> u64 {
     need
 }
 
+/// The weight of a residue of predicted confidence `plddt` (0 to 100) in a confidence-weighted
+/// alignment: 0.25 at 50 and below, rising evenly to 1 at 95 and above.
+pub fn confidence_weight(plddt: f64) -> f64 {
+    let held = if !(plddt > 50.0) { 50.0 } else if plddt > 95.0 { 95.0 } else { plddt }
+    (held - 35.0) / 60.0
+}
+
+/// The RMSD limit of a match of `matched` residues of an `n`-residue query under calibrated
+/// partial matching: `max_rmsd` for a full match, `max_rmsd * sqrt((matched - 2) / (n - 2))`
+/// for a partial one. A rigid fit of `m` residues leaves about `m - 2` residues' worth of
+/// deviation free to vary, so a chance match of fewer residues reaches a given RMSD more
+/// easily; the limit shrinks to keep the two equally hard to reach.
+pub fn partial_rmsd_limit(max_rmsd: f64, matched: u64, n: u64) -> f64 {
+    if matched >= n || n < 3 { return max_rmsd }
+    if matched < 3 { return 0.0 }
+    max_rmsd * ((matched - 2).to_f64() / (n - 2).to_f64()).sqrt()
+}
+
 /// The outcome of one search.
 pub struct SearchReport {
     /// Hits in the order `SearchOptions.sort` asks for, at most `max_hits` of them.
@@ -101,7 +179,7 @@ pub struct SearchReport {
     pub total_hits: u64,
     /// Keys looked up.
     pub probes: u64,
-    /// Postings met: one vote each.
+    /// Triplets met under those keys: one vote each.
     pub seeds: u64,
     /// Structures that received at least one vote.
     pub voted_structures: u64,
@@ -111,26 +189,28 @@ pub struct SearchReport {
     pub truncated: bool,
 }
 
-/// One posting met by a probe: query residues `qa, qb, qc` against global residues `ha, hb, hc`
-/// of structure `s`. Ordered by structure first, so sorting groups a structure's seeds.
+/// One vertex order of a query triplet: query residues `a`, `b`, `c` (canonical numbering) and
+/// what is looked up for them.
+@derive(Copy)
+priv struct Probe {
+    a: u8,
+    b: u8,
+    c: u8,
+    /// `trio_slot` of the triplet, the same for every vertex order of it.
+    trio: u32,
+    plan: ProbePlan,
+}
+
+/// One triplet of a structure met by a probe: query residues `qa, qb, qc` against residues
+/// `ha, hb, hc` of the structure (numbered from its first residue).
 @derive(Copy, Eq, Ord)
 priv struct Seed {
-    s: u32,
     qa: u8,
     qb: u8,
     qc: u8,
     ha: u32,
     hb: u32,
     hc: u32,
-}
-
-/// A structure's seeds: `seeds[from..to]`, `votes` of them.
-@derive(Copy)
-priv struct Ballot {
-    votes: u64,
-    s: u64,
-    from: u64,
-    to: u64,
 }
 
 /// An accepted alignment before it is turned into a `MotifHit`.
@@ -142,13 +222,49 @@ priv struct Draft {
     /// The matched residues in ascending order: what makes two drafts the same site.
     site: Vec<u64>,
     fit: Superposition,
-    /// What the z-score is taken over: `badness`.
+    /// CA+CB RMSD of the same pairs under their own best CA+CB superposition.
+    cacb_rmsd: f64,
+    /// `fit.rmsd` plus the penalty for unmatched query residues.
+    eff: f64,
+    /// What the z-score is taken over, and what decides between two drafts of one site.
     badness: f64,
     /// How many residues structure `s` holds.
     residues: u64,
     /// Filled in once every draft is known: `MotifHit.idf` and `MotifHit.score`.
     idf: f64,
     score: f64,
+}
+
+/// How alignments weigh their atoms.
+@derive(Copy)
+priv struct Aligner {
+    /// Superpose the functional tip too.
+    func: bool,
+    /// Weigh pairs by the structure's confidence.
+    plddt: bool,
+    tip_weight: f64,
+}
+
+/// The query and one structure, as an alignment sees them.
+priv struct Frames {
+    q: [Site],
+    qt: [Tip],
+    hs: [Site],
+    ht: [Tip],
+    al: Aligner,
+}
+
+/// What an alignment must satisfy.
+@derive(Copy)
+priv struct Rules {
+    n: u64,
+    mode: MatchMode,
+    adaptive: bool,
+    reach: f64,
+    pair_tolerance: f64,
+    max_rmsd: f64,
+    miss_penalty: f64,
+    min_plddt: f64,
 }
 
 priv const UNMATCHED: u64 = 0xffff_ffff_ffff_ffff
@@ -168,6 +284,8 @@ pub const SEEDS_GROWN_PER_STRUCTURE: u64 = 24
 priv const SAME_PLACEMENT_PAIRS: u64 = 3
 /// Scores that agree to this much are the same and fall back on the RMSD order.
 priv const SCORE_QUANTUM: f64 = 1.0e-9
+/// One more than the largest type code a residue can have (`site_type`).
+priv const TYPE_CODES: u64 = 21
 
 /// True for a CA-CA distance a query triplet may have. The index holds a padded envelope around
 /// this window, so a stored side up to a tolerance away from a query side is still there.
@@ -207,10 +325,12 @@ priv fn canonical_order(residues: [ResidueFrame]) -> Vec<u64> {
 /// Hit order: most residues matched (all hits match every residue unless the coverage is below
 /// 1), then RMSD rounded to a millionth of an Å, then structure (structures are stored sorted
 /// by id, so their numbers order like their ids), then the matched residues in ascending order.
-priv fn draft_order(a: Draft, b: Draft) -> Ordering {
-    if a.site.len() != b.site.len() { return b.site.len().cmp(a.site.len()) }
-    let ra = (a.fit.rmsd / RMSD_QUANTUM).round()
-    let rb = (b.fit.rmsd / RMSD_QUANTUM).round()
+/// With `by_eff`, what calibrated partial matching uses, the penalized RMSD takes the place of
+/// the first two.
+priv fn draft_order(a: Draft, b: Draft, by_eff: bool) -> Ordering {
+    if !by_eff && a.site.len() != b.site.len() { return b.site.len().cmp(a.site.len()) }
+    let ra = ((if by_eff { a.eff } else { a.fit.rmsd }) / RMSD_QUANTUM).round()
+    let rb = ((if by_eff { b.eff } else { b.fit.rmsd }) / RMSD_QUANTUM).round()
     if ra != rb { return ra.cmp(rb) }
     if a.s != b.s { return a.s.cmp(b.s) }
     let n = if a.site.len() < b.site.len() { a.site.len() } else { b.site.len() }
@@ -221,40 +341,15 @@ priv fn draft_order(a: Draft, b: Draft) -> Ordering {
 }
 
 /// Score order: highest score first, then `draft_order`.
-priv fn score_order(a: Draft, b: Draft) -> Ordering {
+priv fn score_order(a: Draft, b: Draft, by_eff: bool) -> Ordering {
     let sa = (a.score / SCORE_QUANTUM).round()
     let sb = (b.score / SCORE_QUANTUM).round()
     if sa != sb { return sb.cmp(sa) }
-    draft_order(a, b)
+    draft_order(a, b, by_eff)
 }
 
 /// Where the query triplet `x < y < z` of an `n`-residue query sits in a table of all of them.
 priv fn trio_slot(n: u64, x: u64, y: u64, z: u64) -> u64 { (x * n + y) * n + z }
-
-/// In how many structures the probes met each query triplet: `result[trio_slot(n, x, y, z)]`.
-/// `seeds` must be sorted, which keeps one structure's seeds together. A triplet probed in
-/// several vertex orders is one triplet.
-priv fn trio_frequencies(seeds: [Seed], n: u64) -> Vec<u32> {
-    let df: Vec<u32> = [0 for _ in 0..(n * n * n)]
-    // The structure a triplet was last met in, plus one; zero for never.
-    let last: Vec<u64> = [0 for _ in 0..(n * n * n)]
-    for seed in seeds {
-        let a = seed.qa.to_u64()
-        let b = seed.qb.to_u64()
-        let c = seed.qc.to_u64()
-        let ab = if a < b { a } else { b }
-        let lo = if c < ab { c } else { ab }
-        let ba = if a > b { a } else { b }
-        let hi = if c > ba { c } else { ba }
-        let slot = trio_slot(n, lo, a + b + c - lo - hi, hi)
-        let mark = seed.s.to_u64() + 1
-        if last[slot] != mark {
-            last[slot] = mark
-            df[slot] += 1
-        }
-    }
-    df
-}
 
 /// The specificity of what `mapping` matched: `specificity` summed over the in-window query
 /// triplets whose three residues all have a partner. A matched triplet was met in at least the
@@ -279,51 +374,261 @@ priv fn mapping_specificity(index: IndexView, q: [Site], mapping: [u64], df: [u3
     total
 }
 
-/// Probes one vertex order of a query triplet and appends a seed for every posting met.
-priv fn collect_seeds(index: IndexView, q: [Site], a: u64, b: u64, c: u64, opts: SearchOptions, mut keys: Vec<TripletKey>, mut seeds: Vec<Seed>, mut report: SearchReport) fails { IndexError } {
-    keys.clear()
-    probe_keys(opts.mode, q[a], q[b], q[c], opts.tolerance, mut keys)
-    for key in keys {
-        report.probes += 1
-        let range = index.postings(key)?
-        for p in range.from..range.to {
-            if seeds.len() >= opts.max_seeds {
-                report.truncated = true
-                return
+// ── stage 1: which structures hold a looked-up key ───────────────────────────────────────────
+
+/// Looks every probe's keys up. Appends to `leads` one entry per structure and probe that share
+/// a key, `structure << 32 | probe`, and counts in `df` in how many structures each query
+/// triplet was met (a triplet probed in several vertex orders is one triplet). Probes of one
+/// triplet must be next to each other in `probes`.
+priv fn vote(index: IndexView, probes: [Probe], mode: MatchMode, mut leads: Vec<u64>, mut df: Vec<u32>, mut report: SearchReport) fails { IndexError } {
+    // The probe, and the triplet, a structure was last listed under, plus one; zero for never.
+    let by_probe: Vec<u32> = [0 for _ in 0..index.n_structures]
+    let by_trio: Vec<u32> = [0 for _ in 0..index.n_structures]
+    let keys: Vec<TripletKey> = []
+    let found: Vec<u32> = []
+    for pn in 0..probes.len {
+        let probe = probes[pn]
+        keys.clear()
+        probe.plan.keys(mode, mut keys)
+        for key in keys {
+            report.probes += 1
+            index.key_structures(key, mut found)?
+            for hit in found {
+                let s = hit.to_u64()
+                if by_probe[s] != pn.to_u32() + 1 {
+                    by_probe[s] = pn.to_u32() + 1
+                    leads.push((s << 32) | pn)
+                }
+                if by_trio[s] != probe.trio + 1 {
+                    by_trio[s] = probe.trio + 1
+                    df[probe.trio.to_u64()] += 1
+                }
             }
-            let t = index.posting(key, p)?
-            let s = index.structure_of(t.a.to_u64())?
-            seeds.push(Seed {
-                s: s.to_u32(),
-                qa: a.to_u8(),
-                qb: b.to_u8(),
-                qc: c.to_u8(),
-                ha: t.a,
-                hb: t.b,
-                hc: t.c,
-            })
         }
     }
 }
 
-/// The best proper superposition of the matched part of `mapping`, or `.None` when nothing is
-/// matched. `hs` holds the structure's sites; `mapping[i]` indexes it.
-priv fn fit_mapping(q: [Site], hs: [Site], mapping: [u64]) -> Option<Superposition> {
+// ── stage 2: the triplets of one structure that have a looked-up key ─────────────────────────
+
+/// How far past the envelope the sweep along x keeps looking, in Å: whether a pair is in range
+/// is then decided by its squared distance alone, never by a rounded difference of coordinates.
+priv const SWEEP_SLACK: f64 = 1.0e-6
+
+/// Appends to `seeds` every triplet of `hs` whose key is one of those looked up by the probes
+/// named in `leads` (entries `structure << 32 | probe`, all of this structure), found without
+/// hashing the structure again: residues are bucketed by type, each residue's neighbours inside
+/// the envelope `[lo, hi]` are listed by type with their distance bins, and a probe walks only
+/// the residues of its three types whose bins it allows. It finds exactly the triplets
+/// `enumerate_triplets` would hash to one of the probe's keys.
+priv fn find_seeds(hs: [Site], probes: [Probe], leads: [u64], mode: MatchMode, lo: f64, hi: f64, mut seeds: Vec<Seed>) {
+    let n = hs.len
+    let wanted: Vec<bool> = [false for _ in 0..TYPE_CODES]
+    for lead in leads {
+        let plan = probes[lead & 0xffff_ffff].plan
+        wanted[plan.t1.to_u64()] = true
+        wanted[plan.t2.to_u64()] = true
+        wanted[plan.t3.to_u64()] = true
+    }
+    let ty: Vec<u8> = [site_type(mode, h.aa) for h in hs]
+    let members: Vec<Vec<u32>> = [[] for _ in 0..TYPE_CODES]
+    let rel: Vec<u64> = []
+    for i in 0..n {
+        if !wanted[ty[i].to_u64()] { continue }
+        rel.push(i)
+        members[ty[i].to_u64()].push(i.to_u32())
+    }
+    // Sweep along x so each residue only meets the ones within reach of it on that axis.
+    rel.sort_by { p, q => hs[p].ca.x.cmp(hs[q].ca.x) }
+    let lo2 = lo * lo
+    let hi2 = hi * hi
+    let pairs: Vec<u64> = []
+    // start[i * TYPE_CODES + t]: where the neighbours of residue i that have type t begin in
+    // `near`; they end where the next run begins.
+    let start: Vec<u32> = [0 for _ in 0..(n * TYPE_CODES + 1)]
+    for p in 0..rel.len() {
+        let i = rel[p]
+        let at = hs[i].ca
+        for q in (p + 1)..rel.len() {
+            let j = rel[q]
+            let other = hs[j].ca
+            if other.x - at.x > hi + SWEEP_SLACK { break }
+            let d = other.sub(at)
+            let d2 = d.dot(d)
+            if d2 < lo2 || d2 > hi2 { continue }
+            pairs.push((i << 32) | j)
+            start[i * TYPE_CODES + ty[j].to_u64() + 1] += 1
+            start[j * TYPE_CODES + ty[i].to_u64() + 1] += 1
+        }
+    }
+    for k in 1..start.len() { start[k] += start[k - 1] }
+    let fill: Vec<u32> = start.clone()
+    // One entry per neighbour: residue, CA bin << 32, CB bin << 36.
+    let near: Vec<u64> = [0 for _ in 0..(pairs.len() * 2)]
+    for pair in pairs {
+        let i = pair >> 32
+        let j = pair & 0xffff_ffff
+        let bins = (ca_bin(hs[i].ca.dist(hs[j].ca)) << 32) | (cb_bin(hs[i].cb.dist(hs[j].cb)) << 36)
+        let slot_i = i * TYPE_CODES + ty[j].to_u64()
+        near[fill[slot_i].to_u64()] = j | bins
+        fill[slot_i] += 1
+        let slot_j = j * TYPE_CODES + ty[i].to_u64()
+        near[fill[slot_j].to_u64()] = i | bins
+        fill[slot_j] += 1
+    }
+    for lead in leads {
+        let probe = probes[lead & 0xffff_ffff]
+        let plan = probe.plan
+        let t2 = plan.t2.to_u64()
+        let t3 = plan.t3.to_u64()
+        for first in members[plan.t1.to_u64()] {
+            let ha = first.to_u64()
+            let b_to = start[ha * TYPE_CODES + t2 + 1].to_u64()
+            let c_from = start[ha * TYPE_CODES + t3].to_u64()
+            let c_to = start[ha * TYPE_CODES + t3 + 1].to_u64()
+            for eb in start[ha * TYPE_CODES + t2].to_u64()..b_to {
+                let hb = near[eb] & 0xffff_ffff
+                if !bin_allowed(plan.ca12, (near[eb] >> 32) & 15) || !bin_allowed(plan.cb12, (near[eb] >> 36) & 15) { continue }
+                // Vertices of equal type are keyed in ascending residue order.
+                if plan.t1 == plan.t2 && hb < ha { continue }
+                for ec in c_from..c_to {
+                    let hc = near[ec] & 0xffff_ffff
+                    if hc == hb { continue }
+                    if !bin_allowed(plan.ca13, (near[ec] >> 32) & 15) || !bin_allowed(plan.cb13, (near[ec] >> 36) & 15) { continue }
+                    if plan.t2 == plan.t3 && hc < hb { continue }
+                    let d = hs[hb].ca.sub(hs[hc].ca)
+                    let d2 = d.dot(d)
+                    if d2 < lo2 || d2 > hi2 { continue }
+                    if !bin_allowed(plan.ca23, ca_bin(hs[hb].ca.dist(hs[hc].ca))) { continue }
+                    if !bin_allowed(plan.cb23, cb_bin(hs[hb].cb.dist(hs[hc].cb))) { continue }
+                    let right = handedness(hs[ha], hs[hb], hs[hc]) > 0.0
+                    if !plan.either_hand && right != plan.right_handed { continue }
+                    seeds.push(Seed { qa: probe.a, qb: probe.b, qc: probe.c, ha: first, hb: hb.to_u32(), hc: hc.to_u32() })
+                }
+            }
+        }
+    }
+}
+
+/// What `find_seeds` must agree with, done the slow way and without the index's keys: hashes
+/// every triplet of `hs` as the indexer does and keeps those whose key a probe looks up.
+/// `lookups` holds `key << 20 | probe` for every key of every probe, ascending.
+priv fn direct_seeds(hs: [Site], probes: [Probe], lookups: [u64], mode: MatchMode, lo: f64, hi: f64, mut seeds: Vec<Seed>) {
+    let found: Vec<Triplet> = []
+    enumerate_triplets(hs, mode, lo, hi, mut found)
+    for t in found {
+        let bound = t.key.bits << 20
+        let at: u64 = 0
+        let end: u64 = lookups.len
+        while at < end {
+            let mid = at + (end - at) / 2
+            if lookups[mid] < bound { at = mid + 1 } else { end = mid }
+        }
+        while at < lookups.len && lookups[at] >> 20 == t.key.bits {
+            let probe = probes[lookups[at] & 0xf_ffff]
+            seeds.push(Seed { qa: probe.a, qb: probe.b, qc: probe.c, ha: t.a, hb: t.b, hc: t.c })
+            at += 1
+        }
+    }
+}
+
+/// Counts the query triplets met in one structure's `seeds` into `df`, each once. `met` is
+/// scratch of the same length as `df`, all false between calls.
+priv fn count_trios(seeds: [Seed], n: u64, mut met: Vec<bool>, mut df: Vec<u32>) {
+    for pass in 0..2 {
+        for seed in seeds {
+            let a = seed.qa.to_u64()
+            let b = seed.qb.to_u64()
+            let c = seed.qc.to_u64()
+            let ab = if a < b { a } else { b }
+            let low = if c < ab { c } else { ab }
+            let ba = if a > b { a } else { b }
+            let high = if c > ba { c } else { ba }
+            let slot = trio_slot(n, low, a + b + c - low - high, high)
+            if pass == 0 {
+                if !met[slot] {
+                    met[slot] = true
+                    df[slot] += 1
+                }
+            } else {
+                met[slot] = false
+            }
+        }
+    }
+}
+
+// ── stages 3 and 4: alignments ───────────────────────────────────────────────────────────────
+
+/// The functional tip's share of the weight of the pair of query residue `i` and structure
+/// residue `h`: nothing unless tips are aligned and both residues have one.
+priv fn tip_share(fr: Frames, i: u64, h: u64) -> f64 {
+    if fr.al.func && fr.qt[i].present && fr.ht[h].present { fr.al.tip_weight } else { 0.0 }
+}
+
+/// The best proper superposition of the matched part of `mapping` over CA and CB alone, or
+/// `.None` when nothing is matched. `mapping[i]` indexes the structure's residues.
+priv fn fit_backbone(fr: Frames, mapping: [u64]) -> Option<Superposition> {
     let from: Vec<Vec3> = []
     let onto: Vec<Vec3> = []
-    for i in 0..q.len {
+    for i in 0..fr.q.len {
         let h = mapping[i]
         if h == UNMATCHED { continue }
-        from.push(q[i].ca)
-        from.push(q[i].cb)
-        onto.push(hs[h].ca)
-        onto.push(hs[h].cb)
+        from.push(fr.q[i].ca)
+        from.push(fr.q[i].cb)
+        onto.push(fr.hs[h].ca)
+        onto.push(fr.hs[h].cb)
     }
     let fit = try superpose(from, onto)
     match fit {
         .Ok(f) => .Some(f),
         .Err(_) => .None,
     }
+}
+
+/// The best proper superposition of the matched part of `mapping` over the atoms and weights
+/// the search aligns with, or `.None` when nothing is matched. Every residue pair has a total
+/// weight of one (times the structure residue's confidence, when that is asked for): CA and CB
+/// share it evenly, after the tip has taken its share when both residues have one.
+priv fn fit_mapping(fr: Frames, mapping: [u64]) -> Option<Superposition> {
+    if !fr.al.func && !fr.al.plddt { return fit_backbone(fr, mapping) }
+    let from: Vec<Vec3> = []
+    let onto: Vec<Vec3> = []
+    let weights: Vec<f64> = []
+    for i in 0..fr.q.len {
+        let h = mapping[i]
+        if h == UNMATCHED { continue }
+        let trust = if fr.al.plddt { confidence_weight(fr.ht[h].plddt) } else { 1.0 }
+        let tip = tip_share(fr, i, h)
+        from.push(fr.q[i].ca)
+        onto.push(fr.hs[h].ca)
+        weights.push(trust * (1.0 - tip) * 0.5)
+        from.push(fr.q[i].cb)
+        onto.push(fr.hs[h].cb)
+        weights.push(trust * (1.0 - tip) * 0.5)
+        if tip > 0.0 {
+            from.push(fr.qt[i].at)
+            onto.push(fr.ht[h].at)
+            weights.push(trust * tip)
+        }
+    }
+    let fit = try superpose_weighted(from, onto, weights)
+    match fit {
+        .Ok(f) => .Some(f),
+        .Err(_) => .None,
+    }
+}
+
+/// How badly query residue `i`, moved by `fit`, sits on structure residue `h`: the squared
+/// deviations of the aligned atoms, CA and CB summed when those are all that is aligned and
+/// weighted as in `fit_mapping` otherwise. Only compared with other values of the same search.
+priv fn pair_deviation(fr: Frames, fit: Superposition, i: u64, h: u64) -> f64 {
+    let dca = fit.transform.apply(fr.q[i].ca).sub(fr.hs[h].ca)
+    let dcb = fit.transform.apply(fr.q[i].cb).sub(fr.hs[h].cb)
+    let backbone = dca.dot(dca) + dcb.dot(dcb)
+    if !fr.al.func { return backbone }
+    let tip = tip_share(fr, i, h)
+    if !(tip > 0.0) { return backbone * 0.5 }
+    let dt = fit.transform.apply(fr.qt[i].at).sub(fr.ht[h].at)
+    backbone * (1.0 - tip) * 0.5 + dt.dot(dt) * tip
 }
 
 /// True when every pair of matched residues is as far apart (CA-CA) in the structure as in the
@@ -343,13 +648,16 @@ priv fn pairs_consistent(q: [Site], hs: [Site], mapping: [u64], pair_tolerance: 
 
 /// Grows a seed's three pairs into a correspondence. Each round takes the unmatched query
 /// residue closest to the matched ones, gives it the nearest unused residue of the right type
-/// that is consistent with every pair so far, and refits. A residue that finds no partner ends
-/// the alignment with `.None` when `whole` is set, and is left `UNMATCHED` otherwise.
-priv fn complete_mapping(q: [Site], hs: [Site], mode: MatchMode, reach: f64, pair_tolerance: f64, whole: bool, mut mapping: Vec<u64>) -> Option<Superposition> {
-    let n = q.len
-    let .Some(first) = fit_mapping(q, hs, mapping) else { return .None }
+/// that is consistent with every pair so far (and not below the pLDDT floor), and refits. A
+/// residue that finds no partner ends the alignment with `.None` when `whole` is set, and is
+/// left `UNMATCHED` otherwise.
+priv fn complete_mapping(fr: Frames, rules: Rules, whole: bool, mut mapping: Vec<u64>) -> Option<Superposition> {
+    let n = fr.q.len
+    let q = fr.q
+    let hs = fr.hs
+    let .Some(first) = fit_mapping(fr, mapping) else { return .None }
     let fit = first
-    let reach2 = reach * reach
+    let reach2 = rules.reach * rules.reach
     let passed: Vec<bool> = [false for _ in 0..n]
     loop {
         // The unmatched query residue nearest to any matched one.
@@ -369,18 +677,16 @@ priv fn complete_mapping(q: [Site], hs: [Site], mode: MatchMode, reach: f64, pai
             }
         }
         if pick == UNMATCHED { break }
-        let want = site_type(mode, q[pick].aa)
+        let want = site_type(rules.mode, q[pick].aa)
         let at_ca = fit.transform.apply(q[pick].ca)
-        let at_cb = fit.transform.apply(q[pick].cb)
         let best = UNMATCHED
         let best_cost: f64 = 0.0
         for h in 0..hs.len {
-            if site_type(mode, hs[h].aa) != want { continue }
+            if site_type(rules.mode, hs[h].aa) != want { continue }
+            if fr.ht[h].plddt < rules.min_plddt { continue }
             let dca = hs[h].ca.sub(at_ca)
-            let d2 = dca.dot(dca)
-            if d2 > reach2 { continue }
-            let dcb = hs[h].cb.sub(at_cb)
-            let cost = d2 + dcb.dot(dcb)
+            if dca.dot(dca) > reach2 { continue }
+            let cost = pair_deviation(fr, fit, pick, h)
             if best != UNMATCHED && cost >= best_cost { continue }
             // Unused, and as far from every matched residue as the query says it should be.
             let free = for m in 0..n {
@@ -388,7 +694,7 @@ priv fn complete_mapping(q: [Site], hs: [Site], mode: MatchMode, reach: f64, pai
                 if mapping[m] == h { break false }
                 let dq = q[pick].ca.dist(q[m].ca)
                 let dh = hs[h].ca.dist(hs[mapping[m]].ca)
-                if (dq - dh).abs() > pair_tolerance { break false }
+                if (dq - dh).abs() > rules.pair_tolerance { break false }
             } else { true }
             if !free { continue }
             best = h
@@ -400,7 +706,7 @@ priv fn complete_mapping(q: [Site], hs: [Site], mode: MatchMode, reach: f64, pai
             continue
         }
         mapping[pick] = best
-        let .Some(next) = fit_mapping(q, hs, mapping) else { return .None }
+        let .Some(next) = fit_mapping(fr, mapping) else { return .None }
         fit = next
     }
     .Some(fit)
@@ -432,19 +738,17 @@ priv fn shared_pairs(a: [u64], b: [u64]) -> u64 {
     k
 }
 
-/// Unmatches the residue that fits worst (CA and CB together) and refits, until the alignment
-/// is within `max_rmsd` or only `floor` residues are left. Returns the fit of what remains.
-priv fn trim_mapping(q: [Site], hs: [Site], max_rmsd: f64, floor: u64, move fit: Superposition, mut mapping: Vec<u64>) -> Superposition {
+/// Unmatches the residue that fits worst and refits, until the alignment is within `max_rmsd`
+/// or only `floor` residues are left. Returns the fit of what remains.
+priv fn trim_mapping(fr: Frames, max_rmsd: f64, floor: u64, move fit: Superposition, mut mapping: Vec<u64>) -> Superposition {
     let left = matched_count(mapping)
     while fit.rmsd > max_rmsd && left > floor {
         let worst = UNMATCHED
         let worst_dev: f64 = 0.0
-        for i in 0..q.len {
+        for i in 0..fr.q.len {
             let h = mapping[i]
             if h == UNMATCHED { continue }
-            let dca = fit.transform.apply(q[i].ca).sub(hs[h].ca)
-            let dcb = fit.transform.apply(q[i].cb).sub(hs[h].cb)
-            let dev = dca.dot(dca) + dcb.dot(dcb)
+            let dev = pair_deviation(fr, fit, i, h)
             if worst == UNMATCHED || dev > worst_dev {
                 worst = i
                 worst_dev = dev
@@ -453,7 +757,7 @@ priv fn trim_mapping(q: [Site], hs: [Site], max_rmsd: f64, floor: u64, move fit:
         if worst == UNMATCHED { break }
         let was = mapping[worst]
         mapping[worst] = UNMATCHED
-        let .Some(next) = fit_mapping(q, hs, mapping) else {
+        let .Some(next) = fit_mapping(fr, mapping) else {
             mapping[worst] = was
             break
         }
@@ -463,31 +767,142 @@ priv fn trim_mapping(q: [Site], hs: [Site], max_rmsd: f64, floor: u64, move fit:
     fit
 }
 
-/// The seeds `from..to` of one structure, best supported first. A seed pairs three query
-/// residues with three of the structure's; its support is the smallest number of this
-/// structure's seeds that make any one of those three pairs. Seeds of a real match agree with
-/// each other on their pairs, seeds met by chance do not. `first` is the structure's first
-/// global residue and `sites` how many it has.
-priv fn seeds_by_support(seeds: [Seed], from: u64, to: u64, n: u64, first: u64, sites: u64) -> Vec<u64> {
+/// Unmatches the one residue whose removal leaves the lowest RMSD, and returns the fit of the
+/// rest. `mapping` must match more than three residues.
+priv fn shed_one(fr: Frames, move fit: Superposition, mut mapping: Vec<u64>) -> Superposition {
+    let best = UNMATCHED
+    for i in 0..fr.q.len {
+        let was = mapping[i]
+        if was == UNMATCHED { continue }
+        mapping[i] = UNMATCHED
+        if fit_mapping(fr, mapping) is .Some(without) {
+            if best == UNMATCHED || without.rmsd < fit.rmsd {
+                best = i
+                fit = without
+            }
+        }
+        mapping[i] = was
+    }
+    if best != UNMATCHED { mapping[best] = UNMATCHED }
+    fit
+}
+
+/// The seeds of one structure, best supported first, as positions in `seeds`. A seed pairs
+/// three query residues with three of the structure's; its support is the smallest number of
+/// this structure's seeds that make any one of those three pairs. Seeds of a real match agree
+/// with each other on their pairs, seeds met by chance do not. `sites` is how many residues the
+/// structure has.
+priv fn seeds_by_support(seeds: [Seed], n: u64, sites: u64) -> Vec<u64> {
     let tally: Vec<u32> = [0 for _ in 0..(n * sites)]
-    for i in from..to {
-        let seed = seeds[i]
-        tally[seed.qa.to_u64() * sites + seed.ha.to_u64() - first] += 1
-        tally[seed.qb.to_u64() * sites + seed.hb.to_u64() - first] += 1
-        tally[seed.qc.to_u64() * sites + seed.hc.to_u64() - first] += 1
+    for seed in seeds {
+        tally[seed.qa.to_u64() * sites + seed.ha.to_u64()] += 1
+        tally[seed.qb.to_u64() * sites + seed.hb.to_u64()] += 1
+        tally[seed.qc.to_u64() * sites + seed.hc.to_u64()] += 1
     }
     let support: Vec<u32> = []
-    for i in from..to {
-        let seed = seeds[i]
-        let a = tally[seed.qa.to_u64() * sites + seed.ha.to_u64() - first]
-        let b = tally[seed.qb.to_u64() * sites + seed.hb.to_u64() - first]
-        let c = tally[seed.qc.to_u64() * sites + seed.hc.to_u64() - first]
+    for seed in seeds {
+        let a = tally[seed.qa.to_u64() * sites + seed.ha.to_u64()]
+        let b = tally[seed.qb.to_u64() * sites + seed.hb.to_u64()]
+        let c = tally[seed.qc.to_u64() * sites + seed.hc.to_u64()]
         let least = if a < b { a } else { b }
         support.push(if c < least { c } else { least })
     }
-    let order: Vec<u64> = [i for i in from..to]
-    order.sort_by { x, y => if support[x - from] != support[y - from] { support[y - from].cmp(support[x - from]) } else { x.cmp(y) } }
+    let order: Vec<u64> = [i for i in 0..seeds.len]
+    order.sort_by { x, y => if support[x] != support[y] { support[y].cmp(support[x]) } else { x.cmp(y) } }
     order
+}
+
+/// Grows the seeds of structure `s` (whose first residue is global residue `first`) into
+/// alignments and keeps the acceptable ones in `drafts`, one per site; drafts of this structure
+/// start at `first_draft`.
+///
+/// With `whole` every seed is tried and every query residue must find a partner. Otherwise the
+/// best-supported seeds are grown and a hit may match as few as `need` residues; `calibrated`
+/// then allows a single residue to be left out and holds the result to `partial_rmsd_limit`.
+priv fn grow_seeds(fr: Frames, rules: Rules, s: u64, first: u64, seeds: [Seed], whole: bool, need: u64, calibrated: bool, first_draft: u64, mut drafts: Vec<Draft>, mut scored: Vec<f64>, mut report: SearchReport) {
+    let n = rules.n
+    let q = fr.q
+    let hs = fr.hs
+    // Every seed when the whole motif must match (most die at their first missing residue);
+    // otherwise the best-supported ones, up to a fixed number of alignments.
+    let tries: Vec<u64> = if whole { [i for i in 0..seeds.len] } else { seeds_by_support(seeds, n, hs.len) }
+    // What was grown here, before trimming: a seed inside it would grow into it again. The full
+    // matches found before a calibrated pass count: a seed inside one has nothing to add.
+    let grown: Vec<Vec<u64>> = []
+    if calibrated {
+        for d in first_draft..drafts.len() {
+            grown.push([if g == UNMATCHED { UNMATCHED } else { g - first } for g in drafts[d].mapping])
+        }
+    }
+    let known_before = grown.len()
+    for i in tries {
+        if !whole && grown.len() - known_before >= SEEDS_GROWN_PER_STRUCTURE { break }
+        let seed = seeds[i]
+        let qa = seed.qa.to_u64()
+        let qb = seed.qb.to_u64()
+        let qc = seed.qc.to_u64()
+        let ha = seed.ha.to_u64()
+        let hb = seed.hb.to_u64()
+        let hc = seed.hc.to_u64()
+        // A seed on a residue below the pLDDT floor is not grown.
+        if rules.min_plddt > 0.0 && (fr.ht[ha].plddt < rules.min_plddt || fr.ht[hb].plddt < rules.min_plddt || fr.ht[hc].plddt < rules.min_plddt) { continue }
+        // A seed that is part of an alignment already accepted here (or, when alignments may
+        // be partial, already grown here) adds nothing.
+        let known = if whole {
+            for d in first_draft..drafts.len() {
+                let m = drafts[d].mapping
+                if m[qa] == ha + first && m[qb] == hb + first && m[qc] == hc + first { break true }
+            } else { false }
+        } else {
+            for m in grown {
+                if m[qa] == ha && m[qb] == hb && m[qc] == hc { break true }
+            } else { false }
+        }
+        if known { continue }
+        let mapping: Vec<u64> = [UNMATCHED for _ in 0..n]
+        mapping[qa] = ha
+        mapping[qb] = hb
+        mapping[qc] = hc
+        // The bucket was coarse: test the seed's own three distances exactly before fitting.
+        if !pairs_consistent(q, hs, mapping, rules.pair_tolerance) { continue }
+        let .Some(full) = complete_mapping(fr, rules, whole, mut mapping) else { continue }
+        let fit = if whole { full } else {
+            grown.push(mapping.clone())
+            if !calibrated {
+                trim_mapping(fr, rules.max_rmsd, need, move full, mut mapping)
+            } else if matched_count(mapping) == n && full.rmsd > rules.max_rmsd {
+                shed_one(fr, move full, mut mapping)
+            } else { full }
+        }
+        if !pairs_consistent(q, hs, mapping, rules.pair_tolerance) { continue }
+        let matched = matched_count(mapping)
+        let eff = fit.rmsd + rules.miss_penalty * (n - matched).to_f64()
+        // The penalized RMSD under calibrated matching. Otherwise RMSD alone when every residue
+        // is matched, and each residue past the fewest allowed counts as one whole RMSD limit.
+        let badness = if rules.adaptive { eff } else if matched >= need { fit.rmsd - rules.max_rmsd * (matched - need).to_f64() } else { fit.rmsd + rules.max_rmsd * (need - matched).to_f64() }
+        report.candidates += 1
+        scored.push(badness)
+        let limit = if calibrated { partial_rmsd_limit(rules.max_rmsd, matched, n) } else { rules.max_rmsd }
+        if fit.rmsd > limit || matched < need { continue }
+        let cacb_rmsd = if !fr.al.func && !fr.al.plddt { fit.rmsd } else if fit_backbone(fr, mapping) is .Some(plain) { plain.rmsd } else { fit.rmsd }
+        let global: Vec<u64> = [if h == UNMATCHED { UNMATCHED } else { h + first } for h in mapping]
+        let site: Vec<u64> = [g for g in global if g != UNMATCHED]
+        site.sort()
+        // The draft already kept for these residues of this structure, when there is one.
+        let twin: Option<u64> = for d in first_draft..drafts.len() {
+            if same_site(drafts[d].site, site) { break .Some(d) }
+            if !whole && shared_pairs(drafts[d].mapping, global) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
+        } else { .None }
+        let draft = Draft { s, votes: seeds.len, mapping: global, site, fit, cacb_rmsd, eff, badness, residues: hs.len, idf: 0.0, score: 0.0 }
+        if twin is .Some(d) {
+            // Under calibrated matching a match of more residues is never given up for one of
+            // fewer in the same place.
+            let better = if rules.adaptive && matched != drafts[d].site.len() { matched > drafts[d].site.len() } else { badness < drafts[d].badness }
+            if better { drafts[d] = draft }
+        } else {
+            drafts.push(draft)
+        }
+    }
 }
 
 /// Refuses options and queries that cannot be searched.
@@ -508,11 +923,20 @@ priv fn check_query(index: IndexView, query: MotifQuery, opts: SearchOptions) fa
     if !(opts.coverage > 0.0) || opts.coverage > 1.0 {
         fail QueryError { why: "coverage must be above 0 and at most 1" }
     }
+    if !(opts.tip_weight >= 0.0) || !(opts.tip_weight < 1.0) {
+        fail QueryError { why: "the tip weight must be at least 0 and below 1" }
+    }
+    if !(opts.miss_penalty >= 0.0) || !std.f64.is_finite(opts.miss_penalty) {
+        fail QueryError { why: "the penalty for an unmatched residue must be a number of Å, 0 or more" }
+    }
+    if opts.min_plddt > 100 {
+        fail QueryError { why: "the pLDDT floor must lie between 0 and 100" }
+    }
     if opts.mode == .Group && !index.groups {
         fail QueryError { why: "this index holds no group keys: rebuild it with --groups to match by physicochemical group" }
     }
     for r in query.residues {
-        if !r.ca.is_finite() || !r.cb.is_finite() {
+        if !r.ca.is_finite() || !r.cb.is_finite() || (r.has_tip && !r.tip.is_finite()) {
             fail QueryError { why: "query residue ${r.label()} has a coordinate that is not finite" }
         }
     }
@@ -521,32 +945,40 @@ priv fn check_query(index: IndexView, query: MotifQuery, opts: SearchOptions) fa
 /// Finds every placement of `query` in the structures of `index`.
 ///
 /// The result does not depend on the order of the query's residues or on where the query sits
-/// in space. Hits come back by ascending CA+CB RMSD; hits that tie to a millionth of an Å are
+/// in space. Hits come back by ascending RMSD; hits that tie to a millionth of an Å are
 /// ordered by structure id, then by the residues they matched. With `opts.sort` set to `.Score`
 /// they come back by descending `MotifHit.score` instead, ties broken the same way; every hit
-/// carries its score either way. A hit's matches are listed in
-/// the order the query's residues were given. A hit's z-score is how many standard
-/// deviations its RMSD lies below the mean RMSD of all full alignments this search scored
-/// (those above the RMSD limit included); there is none when fewer than `MIN_Z_SAMPLE` were
-/// scored.
+/// carries its score either way. A hit's matches are listed in the order the query's residues
+/// were given. A hit's z-score is how many standard deviations its RMSD lies below the mean
+/// RMSD of all full alignments this search scored (those above the RMSD limit included); there
+/// is none when fewer than `MIN_Z_SAMPLE` were scored.
 ///
 /// With `opts.coverage` below 1 a hit may match only some of the query's residues: hits then
 /// come back most residues matched first, RMSD second, a hit lists only the residues it
 /// matched, and the z-score is taken over residues matched and RMSD together (one residue more
-/// outweighs any RMSD within the limit).
+/// outweighs any RMSD within the limit). With `opts.adaptive` hits come back by ascending
+/// `MotifHit.eff_rmsd`, which is also what the z-score is taken over.
 pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> SearchReport fails { IndexError, QueryError } {
+    search_by(index, query, opts, false)?
+}
+
+/// `search`, with the choice of how a structure's seeds are found: from the index's keys and
+/// `find_seeds`, or, with `direct`, by hashing every triplet of every structure again and
+/// consulting no key of the index (`direct_seeds`). The two give the same report; the second is
+/// the slow reference the first is tested against.
+priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, direct: bool) -> SearchReport fails { IndexError, QueryError } {
     check_query(index, query, opts)?
     // order[c]: input position of the residue searched as number c; rank is its inverse.
     let order = canonical_order(query.residues)
     let q: Vec<Site> = [Site.of(query.residues[i]) for i in order]
+    let qt: Vec<Tip> = [Tip.of(query.residues[i]) for i in order]
     let n = q.len()
     let rank: Vec<u64> = [0 for _ in 0..n]
     for c in 0..n { rank[order[c]] = c }
     let report = SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, candidates: 0, truncated: false }
 
-    // 1. Probe every in-window triplet in every vertex order its types allow.
-    let seeds: Vec<Seed> = []
-    let keys: Vec<TripletKey> = []
+    // 1. Plan a lookup for every in-window triplet in every vertex order its types allow.
+    let probes: Vec<Probe> = []
     let usable: u64 = 0
     for x in 0..n {
         for y in (x + 1)..n {
@@ -565,7 +997,7 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
                     let tb = site_type(opts.mode, q[b].aa)
                     let tc = site_type(opts.mode, q[c].aa)
                     if ta > tb || tb > tc { continue }
-                    collect_seeds(index, q, a, b, c, opts, mut keys, mut seeds, mut report)?
+                    probes.push(Probe { a: a.to_u8(), b: b.to_u8(), c: c.to_u8(), trio: trio_slot(n, x, y, z).to_u32(), plan: probe_plan(opts.mode, q[a], q[b], q[c], opts.tolerance) })
                 }
             }
         }
@@ -573,103 +1005,69 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
     if usable == 0 {
         fail QueryError { why: "no three query residues lie within the index's CA-CA window of ${index.min_dist}-${index.max_dist} Å" }
     }
-    report.seeds = seeds.len()
 
-    // 2. Tally votes per structure, most-voted first.
-    seeds.sort()
-    let ballots: Vec<Ballot> = []
-    let from: u64 = 0
-    while from < seeds.len() {
-        let to = from + 1
-        while to < seeds.len() && seeds[to].s == seeds[from].s { to += 1 }
-        ballots.push(Ballot { votes: to - from, s: seeds[from].s.to_u64(), from, to })
-        from = to
+    // 2. Which structures to look in, and for which probes: `structure << 32 | probe`.
+    let df: Vec<u32> = [0 for _ in 0..(n * n * n)]
+    let leads: Vec<u64> = []
+    let lookups: Vec<u64> = []
+    if direct {
+        let keys: Vec<TripletKey> = []
+        for pn in 0..probes.len() {
+            keys.clear()
+            probes[pn].plan.keys(opts.mode, mut keys)
+            report.probes += keys.len()
+            for key in keys { lookups.push((key.bits << 20) | pn) }
+        }
+        lookups.sort()
+        for s in 0..index.n_structures { leads.push(s << 32) }
+    } else {
+        vote(index, probes, opts.mode, mut leads, mut df, mut report)?
+        leads.sort()
     }
-    ballots.sort_by { a, b => if a.votes != b.votes { b.votes.cmp(a.votes) } else { a.s.cmp(b.s) } }
-    report.voted_structures = ballots.len()
 
-    // 3 and 4. Extend each seed, prune, superpose, keep the best alignment per site.
-    let need = residues_needed(n, opts.coverage)
+    // 3 and 4. Structure by structure: find its seeds, extend each, prune, superpose, keep the
+    // best alignment per site.
+    let need = if opts.adaptive { n } else { residues_needed(n, opts.coverage) }
     let whole = need == n
-    let reach = 2.0 * opts.max_rmsd + opts.tolerance
-    let pair_tolerance = opts.tolerance + PAIR_SLACK
+    let rules = Rules { n, mode: opts.mode, adaptive: opts.adaptive, reach: 2.0 * opts.max_rmsd + opts.tolerance, pair_tolerance: opts.tolerance + PAIR_SLACK, max_rmsd: opts.max_rmsd, miss_penalty: opts.miss_penalty, min_plddt: opts.min_plddt.to_f64() }
+    let al = Aligner { func: opts.atoms == .Func && opts.tip_weight > 0.0, plddt: opts.plddt_weight, tip_weight: opts.tip_weight }
+    let lo = envelope_min(index.min_dist)
+    let hi = envelope_max(index.max_dist)
     let drafts: Vec<Draft> = []
     let scored: Vec<f64> = []
-    for ballot in ballots {
-        let range = index.structure_residues(ballot.s)?
-        let hs: Vec<Site> = []
-        for g in range.from..range.to { hs.push(index.site(g)?) }
-        for i in ballot.from..ballot.to {
-            let seed = seeds[i]
-            let ha = seed.ha.to_u64()
-            let hb = seed.hb.to_u64()
-            let hc = seed.hc.to_u64()
-            if ha < range.from || ha >= range.to || hb < range.from || hb >= range.to || hc < range.from || hc >= range.to {
-                fail IndexError { why: "index is damaged: a posting spans two structures" }
-            }
+    let hs: Vec<Site> = []
+    let ht: Vec<Tip> = []
+    let seeds: Vec<Seed> = []
+    let met: Vec<bool> = if direct { [false for _ in 0..(n * n * n)] } else { [] }
+    let at: u64 = 0
+    while at < leads.len() && !report.truncated {
+        let s = leads[at] >> 32
+        let end = at + 1
+        while end < leads.len() && leads[end] >> 32 == s { end += 1 }
+        let range = index.structure_residues(s)?
+        index.load_structure(s, mut hs, mut ht)?
+        seeds.clear()
+        if direct {
+            direct_seeds(hs, probes, lookups, opts.mode, lo, hi, mut seeds)
+            count_trios(seeds, n, mut met, mut df)
+        } else {
+            find_seeds(hs, probes, leads[at..end], opts.mode, lo, hi, mut seeds)
         }
-        // Every seed when the whole motif must match (most die at their first missing residue);
-        // otherwise the best-supported ones, up to a fixed number of alignments.
-        let tries: Vec<u64> = if whole { [i for i in ballot.from..ballot.to] } else { seeds_by_support(seeds, ballot.from, ballot.to, n, range.from, hs.len()) }
-        let grown: Vec<Vec<u64>> = []
+        at = end
+        if seeds.len() == 0 { continue }
+        seeds.sort()
+        if report.seeds + seeds.len() > opts.max_seeds {
+            seeds.truncate(opts.max_seeds - report.seeds)
+            report.truncated = true
+            if seeds.len() == 0 { break }
+        }
+        report.seeds += seeds.len()
+        report.voted_structures += 1
+        let fr = Frames { q: q.view_of(), qt: qt.view_of(), hs: hs.view_of(), ht: ht.view_of(), al }
         let first_draft = drafts.len()
-        for i in tries {
-            if !whole && grown.len() >= SEEDS_GROWN_PER_STRUCTURE { break }
-            let seed = seeds[i]
-            let qa = seed.qa.to_u64()
-            let qb = seed.qb.to_u64()
-            let qc = seed.qc.to_u64()
-            let ha = seed.ha.to_u64() - range.from
-            let hb = seed.hb.to_u64() - range.from
-            let hc = seed.hc.to_u64() - range.from
-            // A seed that is part of an alignment already accepted here (or, when alignments may
-            // be partial, already grown here) adds nothing.
-            let known = if whole {
-                for d in first_draft..drafts.len() {
-                    let m = drafts[d].mapping
-                    if m[qa] == seed.ha.to_u64() && m[qb] == seed.hb.to_u64() && m[qc] == seed.hc.to_u64() { break true }
-                } else { false }
-            } else {
-                for m in grown {
-                    if m[qa] == ha && m[qb] == hb && m[qc] == hc { break true }
-                } else { false }
-            }
-            if known { continue }
-            let mapping: Vec<u64> = [UNMATCHED for _ in 0..n]
-            mapping[qa] = ha
-            mapping[qb] = hb
-            mapping[qc] = hc
-            // The bucket was coarse: test the seed's own three distances exactly before fitting.
-            if !pairs_consistent(q, hs, mapping, pair_tolerance) { continue }
-            let .Some(full) = complete_mapping(q, hs, opts.mode, reach, pair_tolerance, whole, mut mapping) else { continue }
-            let fit = if whole { full } else {
-                // What was grown, before trimming: a seed inside it would grow into it again.
-                grown.push(mapping.clone())
-                trim_mapping(q, hs, opts.max_rmsd, need, move full, mut mapping)
-            }
-            if !pairs_consistent(q, hs, mapping, pair_tolerance) { continue }
-            let matched = matched_count(mapping)
-            // RMSD alone when every residue is matched; each residue past the fewest allowed
-            // otherwise counts as one whole RMSD limit.
-            let badness = if matched >= need { fit.rmsd - opts.max_rmsd * (matched - need).to_f64() } else { fit.rmsd + opts.max_rmsd * (need - matched).to_f64() }
-            report.candidates += 1
-            scored.push(badness)
-            if fit.rmsd > opts.max_rmsd || matched < need { continue }
-            let global: Vec<u64> = [if h == UNMATCHED { UNMATCHED } else { h + range.from } for h in mapping]
-            let site: Vec<u64> = [g for g in global if g != UNMATCHED]
-            site.sort()
-            // The draft already kept for these residues of this structure, when there is one.
-            let twin: Option<u64> = for d in first_draft..drafts.len() {
-                if same_site(drafts[d].site, site) { break .Some(d) }
-                if !whole && shared_pairs(drafts[d].mapping, global) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
-            } else { .None }
-            if twin is .Some(d) {
-                if badness < drafts[d].badness {
-                    drafts[d] = Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness, residues: hs.len(), idf: 0.0, score: 0.0 }
-                }
-            } else {
-                drafts.push(Draft { s: ballot.s, votes: ballot.votes, mapping: global, site, fit, badness, residues: hs.len(), idf: 0.0, score: 0.0 })
-            }
+        grow_seeds(fr, rules, s, range.from, seeds, whole, need, false, first_draft, mut drafts, mut scored, mut report)
+        if opts.adaptive && n >= 4 {
+            grow_seeds(fr, rules, s, range.from, seeds, false, n - 1, true, first_draft, mut drafts, mut scored, mut report)
         }
     }
 
@@ -685,22 +1083,24 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
     }
 
     // Specificity of what each hit matched, from how many structures each query triplet was
-    // met in: the seeds already hold that.
-    let df = trio_frequencies(seeds, n)
+    // met in.
     for draft in mut drafts {
         draft.idf = mapping_specificity(index, q, draft.mapping, df)
-        draft.score = hit_score(draft.idf, draft.residues, draft.fit.rmsd)
+        draft.score = hit_score(draft.idf, draft.residues, if opts.adaptive { draft.eff } else { draft.fit.rmsd })
     }
 
+    let by_eff = opts.adaptive
     if opts.sort == .Score {
-        drafts.sort_by { a, b => score_order(a, b) }
+        drafts.sort_by { a, b => score_order(a, b, by_eff) }
     } else {
-        drafts.sort_by { a, b => draft_order(a, b) }
+        drafts.sort_by { a, b => draft_order(a, b, by_eff) }
     }
     report.total_hits = drafts.len()
     for d in 0..drafts.len() {
         if report.hits.len() >= opts.max_hits { break }
         let draft = drafts[d]
+        let range = index.structure_residues(draft.s)?
+        index.load_structure(draft.s, mut hs, mut ht)?
         let matches: Vec<MatchedResidue> = []
         let same: u64 = 0
         // Back in the order the query was given.
@@ -708,7 +1108,8 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
             let c = rank[i]
             let g = draft.mapping[c]
             if g == UNMATCHED { continue }
-            let h = index.site(g)?
+            let h = hs[g - range.from]
+            let tip = ht[g - range.from]
             if h.aa == q[c].aa { same += 1 }
             matches.push(MatchedResidue {
                 query_index: i,
@@ -720,12 +1121,16 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
                 query_cb: draft.fit.transform.apply(q[c].cb),
                 hit_ca: h.ca,
                 hit_cb: h.cb,
+                tip_dev: if qt[c].present && tip.present { .Some(draft.fit.transform.apply(qt[c].at).dist(tip.at)) } else { .None },
             })
         }
         report.hits.push(MotifHit {
             structure_id: index.structure_id(draft.s)?,
             source: index.structure_source(draft.s)?,
             rmsd: draft.fit.rmsd,
+            cacb_rmsd: draft.cacb_rmsd,
+            eff_rmsd: draft.eff,
+            query_residues: n,
             max_dist_dev: draft.fit.max_dist_dev,
             seq_identity: same.to_f64() / n.to_f64(),
             votes: draft.votes,

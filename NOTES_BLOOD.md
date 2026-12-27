@@ -357,11 +357,10 @@ Apple M4 Pro, release build.
   α/β-hydrolase triads mostly the same sign; a strict bit would lose the subtilisins. The
   α/β-hydrolase triads fit trypsin's better mirrored than not (8 of 8) and are kept out by
   the His–acid CA-CA distance, 1.5–2.1 Å shorter, which is beyond the neighbouring bin.
-- Build: parsing and hashing go through `std.tasks.par_map` in batches of 64
-  (`PoolTasks`, thread count from `BLOOD_THREADS`, default the CPU count), but
-  `encode_index` (copy, one sort of all postings, tables, file image) is one thread and
-  dominates: 10.49 s with one thread against 10.03 s with twelve at 14 Å. Peak memory is
-  about six times the file.
+- Build (as it was in Milestones 7 and 8; replaced in Milestone 9, see below): parsing and
+  hashing went through `std.tasks.par_map` in batches of 64, but writing the index (copy, one
+  sort of all postings, tables, file image) was one thread and dominated: 10.49 s with one
+  thread against 10.03 s with twelve at 14 Å. Peak memory was about six times the file.
 - Folddisco and Foldseek were not installed. The runner's code for them ran only against
   stand-in scripts.
 
@@ -423,3 +422,213 @@ out of date: both tools are now installed under `bench/bin/` and were run for re
   folder ("a load reads only a package's own regular files"). Foldseek leaves a `latest`
   link in its scratch folder: the runner removes each `bench/tmp/foldseek_*` folder after
   the query, and `blood check` must not run while a Foldseek query does.
+
+## Milestone 9: sharded index `3DGIDX04`, functional tips, calibrated partial matching
+
+Numbers and discussion are in `bench/FOLDDISCO_COMPARISON.md`. Where this section differs from
+an earlier one (file magic, build, what is aligned, the RMSD a hit carries), this one is current.
+
+### Index format (`src/core/index.blood`, layout table in its header comment)
+
+- Magic `3DGIDX04`; `01`, `02` and `03` are refused with a message to rebuild.
+- Part A, the residue table: 24 bytes per residue. CA, CB and the functional tip as nine `i16`
+  steps from the centre of the structure's bounding box; amino acid (bit 6 virtual CB, bit 7
+  odd residue name); confidence byte (bits 0..6 pLDDT or B-factor clamped to 0..100, bit 7
+  `has_tip`); insertion code; residue number as `i24`. Chain ids are stored once per run of
+  residues, odd residue names (`MSE` ...) once per residue that has one.
+- The step is per structure: largest extent / 65534, never finer than `QUANT_STEP` = 1/4096 Å.
+  A 50 Å protein gets 0.0008 Å, a 256 Å complex 0.004 Å, and nothing can overflow. Keys are
+  computed from the stored (quantized) coordinates, so a search verifies exactly what was
+  hashed; that is what makes the equivalence test exact.
+- Part B: a 40-bit key (`TripletKey`, bit table in `geom_hash.blood`). The top 8 bits (the low
+  8 bits of the type-triple rank) are the shard; the low 32 bits are the key inside the shard.
+  A shard is a sorted directory of 8-byte rows (`u32` local key, `u32` byte offset) followed by
+  posting lists: ascending structure numbers, first as a varint, the rest as varint
+  differences. A posting says which structure, never where.
+- A structure's repeated keys are merged before they leave the worker, so each
+  (key, structure) pair is stored once.
+- Why two structures of 560 residues gave 120,737 triplets in Milestone 7: not duplicate
+  emission. `enumerate_triplets` already emitted one key per unordered triangle (vertices in
+  ascending type order, equal types in residue order; the query probes the tied orders). The
+  count is every triangle whose three CA-CA sides lie in the stored envelope `[2.0, 13.5]` Å:
+  156 triangles per residue on the 256-structure corpus. What the new format drops is the
+  12-byte posting per triangle (three residue numbers) and the 64-bit key.
+- Where the bytes go on the 256 structures: residue table 1.7 MiB, key directory 55.9 MiB,
+  postings 12.9 MiB, 70.5 MiB in all (249.5 MiB before). The directory dominates because
+  most keys occur in one structure (7.3 M distinct keys for 10.1 M postings), and 8 bytes per
+  distinct key is what the task's layout asks for. A posting itself is 1.3 bytes.
+- Build (`src/io/indexer.blood`): phase 1 parses and hashes files with
+  `std.tasks.par_map_dynamic(jobs, 1)` (one file per worker as it comes free, batches of 256
+  files read ahead); phase 2 runs `encode_shard` for the 256 shards the same way, each shard
+  reading every structure's keys and writing only its own buffers, no lock; phase 3 assembles
+  and writes. The bytes do not depend on thread count (`sort_parts` orders structures first).
+  `3dgrep index` prints the three phase times.
+- Build, measured (mains power, Low Power Mode off, median of 3; section 6 of the comparison):
+  256 structures 1.08 s on one thread, 0.19 s on twelve (5.6x), 0.5 GiB peak RSS; 1,000
+  structures 4.37 s and 0.67 s (6.5x), 1.3 GiB, 211.4 MiB on disk. The Milestone 8 binary in
+  the same session: 21.5 s and 20.4 s, 4.4 GiB, 821.8 MiB. On twelve threads the 1,000-structure
+  build is 0.38 s parse and hash, 0.16 s shards, 0.13 s write; the write is the one serial
+  phase left. Peak memory is still every structure's keys at once (about 1.3 MiB per
+  structure); nothing is flushed before phase 3.
+- What the smaller file costs at query time: a posting no longer names residues, so stage 2
+  below re-triangulates each voted structure. The twelve family queries on 1,000 structures
+  take 3.7 ms of search at the median against 1.7 ms on the old format (slowest 12.0 against
+  4.1 ms); the 13-residue pocket query 133 against 94 ms, with `--group` 1.31 against 0.59 s.
+  On CA and CB the pocket query returns the old format's 429 hits (same mappings, RMSD within
+  0.0006 Å, the quantization) and one more.
+- Search (`search.blood`): stage 1 votes with part B (flat `Vec`s, one entry per structure and
+  probe); stage 2 decodes a voted structure's residues from part A and finds its triangles
+  with a looked-up key in memory (`find_seeds`: residues bucketed by type, an x-sweep for
+  neighbours inside the envelope, per-type neighbour runs with their distance bins). No
+  structure file is opened. `find_seeds` finds exactly the triangles `enumerate_triplets`
+  would have hashed to one of the probed keys; `sharded_tests.blood` proves it against a
+  direct triangle index kept in the test, for triads and for partial pockets, hit for hit and
+  RMSD for RMSD under `--atoms cacb`.
+
+### Functional tips (`cif.blood` `functional_tip`, `kabsch.blood` `superpose_weighted`)
+
+- One point per residue from the side chain's end, as a centroid of atoms that a 180° flip
+  only relabels (ASP `CG OD1 OD2`, HIS the five ring atoms, PHE the six, ...); GLY has none,
+  ALA's is CB. A residue with an end atom missing keeps its place and has `has_tip = false`.
+  The fallbacks: ASP without `CG` uses `(OD1, OD2)`, ARG without `NH1`/`NH2` uses `CZ`, HIS
+  uses the ring atoms present when there are at least three, and `SE` stands in for the sulfur
+  of selenocysteine and selenomethionine.
+- `--atoms func` (default) superposes CA, CB and tip of each matched pair; a pair in which
+  either residue has no tip is aligned on CA and CB. Each pair has total weight 1: the tip
+  takes `--tip-weight` (default `DEFAULT_TIP_WEIGHT = 0.2`), CA and CB split the rest.
+  `--atoms cacb` is the search of Milestone 8.
+- A hit carries `rmsd` (weighted, over what was aligned), `cacb_rmsd` (from a separate
+  CA+CB-optimal fit of the same pairs, equal to `rmsd` under `--atoms cacb`) and `eff_rmsd`.
+  The table has both RMSD columns; JSON and MCP have all three.
+- `--plddt-weight`: a pair's weight times `(clamp(pLDDT, 50, 95) - 35) / 60` of the
+  structure's residue. Off by default and not benchmarked: the corpus is crystal structures,
+  whose B-factors are not pLDDT.
+- `superpose_weighted` is the quaternion method with weighted centroids and a weighted
+  covariance, so the rotation is proper by construction; all-zero, negative or non-finite
+  weights are a typed error.
+
+### Calibrated partial matching (`--partial auto|strict`)
+
+- `--partial` and `--coverage` exclude each other. Neither given: `--residues` is strict,
+  `--ligand` is coverage 0.3 (`PARTIAL_AUTO_BY_DEFAULT = false`).
+- `auto`: three residues must all match. Four or more may match with one missing, never two,
+  never fewer than three, under `partial_rmsd_limit = max_rmsd * sqrt((m - 2) / (k - 2))`.
+  Hits are ordered by `eff_rmsd = rmsd + miss_penalty * (k - m)`, `--miss-penalty` default
+  `DEFAULT_MISS_PENALTY = 0.35`.
+
+### How the three constants were chosen (frozen before any held-out run)
+
+- Data: Tier 1 (256) plus the members of the six development families (carboxypeptidase A,
+  enolase, RNase A, thermolysin, triosephosphate isomerase, tyrosine phosphatase), 312
+  structures, nine queries (`run_folddisco_comparison.py --only tune`). Rule fixed first:
+  highest mean sensitivity to the first false positive, then average precision, then fewer
+  false positives.
+- Tip weight over 0, 0.2, 1/3, 0.5, 2/3: 0.2 and 1/3 tie on recall and remove most false
+  positives (strict: 7 at weight 0, 2 at 0.2, 1 at 1/3); from 1/3 up family members start to
+  drop under `auto`, from 0.5 up under strict. 0.2 is the smallest weight that did the work.
+- Miss penalty over 0.25, 0.35, 0.5: no difference in any arm. The middle value was kept; the
+  flag exists, the choice is not supported by data either way.
+- `auto` raised recall on the development data (116 to 120 of 132) at 3 more false positives
+  (2 to 5), and added false positives on the four-residue zinc finger. Recommended for family
+  queries, not made the default.
+- Not implemented: an inter-tip distance filter, and a tighter limit for three-residue
+  sub-matches. Neither was needed to remove the decoys the tips already remove, and adding
+  one after seeing held-out results would have broken the split.
+
+### Language and tools
+
+- A closure that captures cannot be bound with `let`; pass it where it is used, or write a
+  function.
+- A float literal is not a method receiver (`untyped_literal`): bind it to a typed `let` first.
+- `break .Some(x)` inside `for ... else` needs an expected type for the dot (`dot_call`):
+  give the `let` that takes the loop's value a type.
+- Struct update from an element of a borrowed slice needs the copy spelled out,
+  `Frame { aa, ..r.clone() }`, in a comprehension as in a loop.
+- `std.tasks.par_map_dynamic(items, 1) { x => f(x) }` hands out one item at a time, which is
+  what uneven work (files of very different size, shards of very different size) wants;
+  `par_map` splits into equal ranges up front.
+- zsh does not split an unquoted variable into words: `folddisco query $args` passes one
+  argument. Use `${=args}` or an array. (A set of hand-run Folddisco probes was invalid for
+  this reason and was redone from Python.)
+
+## Milestone 10: the human proteome, `--min-plddt`, `audit-split`
+
+Numbers: `bench/HUMAN_PROTEOME.md` (20,550 AlphaFold models) and `bench/SPLIT_LEAKAGE.md`.
+The Milestone 9 reports are frozen in `bench/archive_m9/` (read-only).
+
+### Index build with bounded memory (`src/io/indexer.blood`, `src/core/index.blood`)
+
+- The Milestone 9 build held every hashed key in memory: 11.5 GiB peak on the proteome. Keys
+  now spill to temporary files next to the index once `--key-memory` MiB of them are held
+  (default 512), and are merged shard by shard. Default: 3.7 GiB peak, same wall time, and the
+  index is byte for byte the one the in-memory build writes (`--key-memory 128`: 2.1 GiB).
+- A shard too large to encode at once is cut into slices at key boundaries (`cut_slices`,
+  `encode_in_slices`); medium shards too, so that twelve workers encoding at once stay bounded.
+- With `--groups` the group keys crowd into shards 0..83 (few distinct residue-type triples),
+  which is what made slicing necessary; exact keys spread evenly.
+- The bytes of an index depend on how the input folder was spelled (relative or absolute):
+  the source path of every structure is stored. Compare builds made with the same spelling.
+- Temporary files are `*.tmp` next to the index and are removed on success and on failure.
+
+### pLDDT (`cif.blood`, `search.blood`)
+
+- AlphaFold mmCIF keeps pLDDT in `B_iso_or_equiv`; `cif.blood` already read it, and a test on
+  a real AFDB snippet pins that (CA B-factor equals `_ma_qa_metric_local` on every sampled
+  residue of the proteome).
+- `--plddt-weight` (Milestone 9) did not help on real models: over 15 queries it found one
+  positive fewer and nine false positives more than no weighting. It stays opt-in.
+- `--min-plddt N` (new, default 0 = off; MCP `min_plddt`): residues of the indexed structures
+  below N are never matched. Both places that give a query residue a partner check it: the
+  seed's three residues in `grow_seeds` and the candidates in `complete_mapping`. A partial
+  match can therefore leave a low-confidence residue out instead of being dropped.
+- `SearchOptions` is `@derive(Copy)`, and one more `f64` took it past the 64 bytes
+  `blood lint` allows for a Copy struct (`large_copy_struct`). The floor is a whole number
+  anyway, so it is stored as `u8` (`plddt_floor(u64) -> u8` checks 0..100) and fits in the
+  padding next to the enums and flags.
+- The floor was chosen after reading results (the filter was first applied after the fact at
+  the two floors named beforehand, 50 and 70). The frozen constants were not touched.
+
+### `3dgrep audit-split` (`src/core/audit.blood`, `src/io/auditor.blood`, MCP `audit_dataset_split`)
+
+- The task text for this part was cut off after the usage line
+  (`3dgrep audit-split --train <TRAIN_INDEX_OR_DIR> --test <TEST_DIR> [OPTIONS]`). The options,
+  the thresholds and the study are this implementation's own design.
+- A site is the pocket around each ligand of a test structure (HETATM groups of 6 atoms or
+  more, not ions or crystallization additives; `--ligand` names one) or a list given with
+  `--sites FILE` (`STRUCTURE RESIDUES [NAME]` per line). Each site is searched in the training
+  index with partial matching; it is leaked when a training structure matches `--coverage` of
+  its residues (default 0.5) and at least `--min-matched` (default 4) within `--max-rmsd`.
+- Exit status 0 no leak, 1 leak, 2 error, so it works as a check in a pipeline. `--json` for
+  everything, one row per site.
+- `--train` takes an index or a folder; a folder is indexed into `--index-out` or
+  `<folder>.audit.3dg`.
+- A search that stops at the seed limit and finds nothing is reported as `incomplete`, not as
+  clean.
+- The MCP tool reads test folders only inside `--root`, by the same rules as the other tools
+  (no `..`, no symbolic links, a folder and not a file), serially, with caps on files and
+  sites. No new capability: `package.blood` is unchanged.
+- What the study measured (`bench/SPLIT_LEAKAGE.md`, 1,000 structures, 286 pockets): a random
+  split leaks 31.8% of pockets at the defaults and every catalytic site; a 30% identity split
+  still leaks remote homologues (1.5% of pockets at six residues or more, 9 of 42 catalytic
+  sites); a fold-disjoint split leaves only matches of four or five residues between
+  unrelated structures (15.4% of pockets), which is the audit's background. `--min-matched 6`
+  takes that under 1%. The default stays 4 until the missing part of the task text says
+  otherwise; the option's help says what 4 lets through. Three-residue sites match by chance
+  at about 1 Å in unrelated folds and cannot be audited this way.
+
+### Language and tools
+
+- Names are package-global even when `priv`: a `priv fn sites_of` in one file and a test
+  helper of the same name in another is `duplicate_definition`.
+- `@cli.Command(long: "test")` on a field named `test_dir` gives `--test <TEST_DIR>`.
+- `Vec.pop()` raises `std.NotFound`; it has to be handled even when the vector is known to be
+  non-empty.
+- `[v[0], v[1], v[2]]` of non-Copy elements is refused (`view_escapes`); clone or build the
+  elements in place.
+- `try f()` wraps exactly one failure into a `Result`. For a call that can fail in two ways,
+  `let x: Option<T> = try f()` drops them.
+- `@derive(Copy)` on a struct over 64 bytes is a lint finding (`large_copy_struct`).
+- MMseqs2 and Foldseek leave a `latest` symbolic link in their temporary folder, and
+  `blood check` refuses a package that holds a symbolic link anywhere. The study keeps those
+  folders outside the package (`tempfile.mkdtemp`).
+

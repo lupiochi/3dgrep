@@ -6,7 +6,7 @@ priv fn triad_viewer() -> ViewerState needs { std.sys.Fs, std.sys.Clock, std.tas
     std.sys.Fs.make_dir_all("/pdb")?
     std.sys.Fs.write("/pdb/1SGT.pdb", bytes_of(sgt_excerpt()))?
     std.sys.Fs.write("/pdb/1CSE.pdb", bytes_of(cse_excerpt()))?
-    let _ = exec_index("/pdb", "/triads.3dg", BuildOptions {})?
+    let _ = exec_index("/pdb", "/triads.3dg", BuildOptions {}, BuildLimits {})?
     let found = exec_query(QueryArgs { index: "/triads.3dg", structure: "/pdb/1SGT.pdb", residues: .Some("A:57,A:102,A:195"), ligand: .None })?
     let hits = found.report.hits.clone()
     let s = ViewerState.new(found.query.id, move hits)
@@ -109,7 +109,7 @@ test "atoms: a hit is drawn from the heavy atoms of both files, rings closed, th
         let s = triad_viewer()?
         // Trypsin finds itself and, on another fold, subtilisin; the viewer opens on the latter.
         assert s.hits.len() == 2
-        assert s.hits[0].structure_id == "1SGT" && s.hits[0].rmsd < 1.0e-6
+        assert s.hits[0].structure_id == "1SGT" && s.hits[0].rmsd < STORED_SLACK
         assert s.hits[1].structure_id == "1CSE" && s.hits[1].rmsd > 0.05 && s.hits[1].rmsd < 1.5
         assert s.hits[1].source == "/pdb/1CSE.pdb"
         assert s.selected == 1

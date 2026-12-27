@@ -1,0 +1,295 @@
+namespace grep3d
+
+priv fn push_het_atom(mut out: str, serial: u64, name: str, het_id: str, seq: u64, at: Vec3) {
+    out.push("HETATM")
+    out.push(left_padded("$serial", 5))
+    out.push(" ")
+    out.push(name)
+    out.push(" ")
+    out.push(left_padded(het_id, 3))
+    out.push(" A")
+    out.push(left_padded("$seq", 4))
+    out.push("    ")
+    out.push(left_padded(std.text.fmt_f64_fixed(at.x, 3), 8))
+    out.push(left_padded(std.text.fmt_f64_fixed(at.y, 3), 8))
+    out.push(left_padded(std.text.fmt_f64_fixed(at.z, 3), 8))
+    out.push("  1.00  0.00\n")
+}
+
+/// A group of `atoms` (at most 8) carbon atoms named C1, C2, ... within 0.9 Å of `centre`.
+priv fn push_het_group(mut out: str, serial: u64, het_id: str, seq: u64, atoms: u64, centre: Vec3) {
+    let offsets: Vec<Vec3> = [
+        Vec3.new(0.7, 0.0, 0.0), Vec3.new(-0.7, 0.0, 0.0), Vec3.new(0.0, 0.7, 0.0), Vec3.new(0.0, -0.7, 0.0),
+        Vec3.new(0.0, 0.0, 0.7), Vec3.new(0.0, 0.0, -0.7), Vec3.new(0.5, 0.5, 0.5), Vec3.new(-0.5, -0.5, -0.5),
+    ]
+    for i in 0..atoms {
+        push_het_atom(mut out, serial + i, " C${i + 1} ", het_id, seq, centre.add(offsets[i]))
+    }
+}
+
+/// `residues` as a PDB file with a ligand `het_id` of `atoms` atoms around `centre`.
+priv fn pdb_with_ligand(residues: [ResidueFrame], het_id: str, atoms: u64, centre: Vec3) -> str {
+    let text = pdb_text(residues)
+    let out: str = text_range(text, 0, text.len() - 4)
+    push_het_group(mut out, 900, het_id, 501, atoms, centre)
+    out.push("END\n")
+    out
+}
+
+/// Where a ligand sits among the residues of `fixed_site`.
+priv fn audit_site_centre() -> Vec3 { Vec3.new(3.1, 2.5, 1.5) }
+
+/// `fixed_site("SER")` with two more residues next to it.
+priv fn audit_six_site() -> Vec<ResidueFrame> {
+    let out = fixed_site("SER")
+    out.push(placed_frame("TRP", 5, Vec3.new(8.0, 6.0, 3.0), Vec3.new(0.0, 0.0, 1.0)))
+    out.push(placed_frame("GLU", 6, Vec3.new(-3.0, 4.0, 4.0), Vec3.new(0.0, 1.0, 0.0)))
+    out
+}
+
+/// Four residues that have nothing in common with `fixed_site`.
+priv fn audit_other_site() -> Vec<ResidueFrame> {
+    [
+        placed_frame("TRP", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0)),
+        placed_frame("TYR", 2, Vec3.new(5.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("PHE", 3, Vec3.new(0.0, 5.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("MET", 4, Vec3.new(0.0, 0.0, 5.0), Vec3.new(1.0, 1.0, 0.0)),
+    ]
+}
+
+/// A training folder with the site of `fixed_site` (moved) and an unrelated structure, and a
+/// test folder with one file per case the audit tells apart.
+priv fn seed_audit_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/train")?
+    std.sys.Fs.make_dir_all("/test/more")?
+    std.sys.Fs.write("/train/host.pdb", bytes_of(pdb_text(moved_pocket(fixed_site("SER"), fixed_motion()))))?
+    std.sys.Fs.write("/train/far.pdb", bytes_of(pdb_text([
+        placed_frame("LYS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0)),
+        placed_frame("ARG", 2, Vec3.new(4.5, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("GLN", 3, Vec3.new(0.0, 4.5, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("ASN", 4, Vec3.new(0.0, 0.0, 4.5), Vec3.new(1.0, 1.0, 0.0)),
+    ])))?
+    // The site again, in a structure of another name: leaked.
+    std.sys.Fs.write("/test/lig.pdb", bytes_of(pdb_with_ligand(fixed_site("SER"), "LIG", 6, audit_site_centre())))?
+    // The site in a file named like a training structure: leaked, and the same id.
+    std.sys.Fs.write("/test/more/HOST.pdb", bytes_of(pdb_with_ligand(fixed_site("SER"), "LIG", 6, audit_site_centre())))?
+    // A site the training set does not have.
+    std.sys.Fs.write("/test/clean.pdb", bytes_of(pdb_with_ligand(audit_other_site(), "LIG", 6, Vec3.new(1.5, 1.5, 1.5))))?
+    // Six residues, four of which the training set holds.
+    std.sys.Fs.write("/test/six.pdb", bytes_of(pdb_with_ligand(audit_six_site(), "DRG", 8, audit_site_centre())))?
+    // Three residues around a ligand: too small a site.
+    let three: Vec<ResidueFrame> = [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("ASP", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("SER", 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0)),
+    ]
+    std.sys.Fs.write("/test/tiny.pdb", bytes_of(pdb_with_ligand(three, "LIG", 6, Vec3.new(2.8, 2.3, 0.3))))?
+    // No ligand at all, and a file that is not a structure.
+    std.sys.Fs.write("/test/apo.pdb", bytes_of(pdb_text(fixed_site("SER"))))?
+    std.sys.Fs.write("/test/broken.cif", bytes_of("data_X\nloop_\n_atom_site.id\n1\n"))?
+}
+
+priv fn audit_test_args(train: str) -> AuditArgs {
+    AuditArgs { train: train.clone(), test_dir: "/test", radius: 8.0 }
+}
+
+priv fn audit_row(audit: AuditJson, structure: str) -> SiteAudit {
+    for row in audit.sites {
+        if row.structure == structure {
+            return SiteAudit { structure: row.structure.clone(), site: row.site.clone(), residues: [r.clone() for r in row.residues], leaked: row.leaked, train: row.train.clone(), matched: row.matched, rmsd: row.rmsd, seq_identity: row.seq_identity, train_hits: row.train_hits, same_id: row.same_id, incomplete: row.incomplete }
+        }
+    }
+    assert false
+    SiteAudit { structure: "", site: "", residues: [], leaked: false, train: "", matched: 0, rmsd: 0.0, seq_identity: 0.0, train_hits: 0, same_id: false, incomplete: false }
+}
+
+test "audit: ligands are the HETATM groups that are not ions, additives or modified residues" {
+    let text = pdb_text(fixed_site("SER"))
+    let pdb: str = text_range(text, 0, text.len() - 4)
+    push_het_group(mut pdb, 100, "GOL", 401, 6, Vec3.new(20.0, 0.0, 0.0))
+    push_het_group(mut pdb, 110, "LIG", 402, 6, audit_site_centre())
+    push_het_group(mut pdb, 120, "ZN", 403, 1, Vec3.new(1.0, 1.0, 1.0))
+    // A modified residue: a HETATM group with a backbone.
+    push_het_atom(mut pdb, 130, " N  ", "MSE", 5, Vec3.new(30.0, 0.0, 0.0))
+    push_het_atom(mut pdb, 131, " CA ", "MSE", 5, Vec3.new(31.0, 0.0, 0.0))
+    push_het_atom(mut pdb, 132, " C  ", "MSE", 5, Vec3.new(32.0, 0.0, 0.0))
+    push_het_group(mut pdb, 133, "MSE", 5, 4, Vec3.new(31.0, 1.5, 0.0))
+    // A second copy of the ligand, and a ligand whose first copy is too small.
+    push_het_group(mut pdb, 140, "LIG", 404, 8, Vec3.new(40.0, 0.0, 0.0))
+    push_het_group(mut pdb, 150, "FRG", 405, 3, Vec3.new(50.0, 0.0, 0.0))
+    push_het_group(mut pdb, 160, "FRG", 406, 8, Vec3.new(60.0, 0.0, 0.0))
+    pdb.push("END\n")
+    let structure = parse_structure("x", bytes_of(pdb))?
+
+    assert ligand_ids(structure, AUDIT_MIN_LIGAND_ATOMS) == ["LIG"]
+    // With no size limit the ion and the fragment count; the additive and the residue never.
+    assert ligand_ids(structure, 1) == ["LIG", "ZN", "FRG"]
+    assert ligand_ids(parse_structure("apo", bytes_of(pdb_text(fixed_site("SER"))))?, 1).len() == 0
+
+    assert is_additive("GOL") && is_additive("HOH") && is_additive("SO4")
+    assert !is_additive("LIG") && !is_additive("") && !is_additive("GO")
+    assert same_id_text("1abc", "1ABC") && !same_id_text("1abc", "1abd") && !same_id_text("1abc", "1abcd")
+}
+
+test "audit: a sites file names structures, residues and sites, and a bad line is named by its number" {
+    let sites = parse_sites("# catalytic sites\n1sgt A:57,A:102,A:195 triad\n\n  host\tA:1,A:2,A:3,A:4\r\n")?
+    assert sites.len() == 2
+    assert sites[0].structure == "1sgt" && sites[0].selectors == "A:57,A:102,A:195" && sites[0].name == "triad"
+    assert sites[1].structure == "host" && sites[1].selectors == "A:1,A:2,A:3,A:4" && sites[1].name == "site"
+
+    let short = try parse_sites("1sgt A:57,A:102,A:195 triad\n1cse\n")
+    assert short is .Err(e) && e.why.contains("line 2") && e.why.contains("STRUCTURE RESIDUES")
+    let long = try parse_sites("1sgt A:57,A:102,A:195 the triad\n")
+    assert long is .Err(e) && e.why.contains("line 1")
+    let garbled = try parse_sites("\n\n1sgt A57,A102\n")
+    assert garbled is .Err(e) && e.why.contains("line 3") && e.why.contains("CHAIN:NUMBER")
+    let nothing = try parse_sites("# only a comment\n\n")
+    assert nothing is .Err(e) && e.why.contains("names no site")
+}
+
+test "audit: the share of a site that must match is never fewer residues than the floor" {
+    let plan = AuditPlan { search: audit_search_options() }
+    assert plan.search.coverage == AUDIT_COVERAGE && plan.min_matched == 4
+    // Half of twenty residues is ten; half of six would be three, and four are asked for.
+    assert site_coverage(20, plan) == 0.5
+    assert residues_needed(6, site_coverage(6, plan)) == 4
+    assert residues_needed(8, site_coverage(8, plan)) == 4
+    assert residues_needed(9, site_coverage(9, plan)) == 5
+    // A site no larger than the floor must match whole.
+    assert site_coverage(4, plan) == 1.0 && site_coverage(3, plan) == 1.0
+    let strict = AuditPlan { search: audit_search_options(), min_matched: 6 }
+    assert residues_needed(6, site_coverage(6, strict)) == 6
+    assert residues_needed(20, site_coverage(20, strict)) == 10
+}
+
+test "test_mock_fs: audit-split tells a leaked site from a clean one, against a folder and against an index" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_audit_files()?
+
+        // A training folder is indexed first, next to itself.
+        let done = exec_audit(audit_test_args("/train"))?
+        assert done.indexed == .Some("/train.audit.3dg")
+        let s = done.audit.summary
+        assert s.train_structures == 2
+        assert s.test_structures == 6 && s.unread_files == 1
+        assert s.sites == 4 && s.structures_with_sites == 4
+        assert s.leaked_sites == 3 && s.leaked_structures == 3
+        assert s.fully_matched_sites == 2 && s.same_id_sites == 1
+        assert s.sites_left_out == 1 && s.incomplete_sites == 0
+        assert done.audit.coverage == 0.5 && done.audit.min_matched == 4 && done.audit.max_rmsd == 1.5
+        assert !done.audit.truncated
+
+        // Leaked rows come first.
+        assert done.audit.sites.len() == 4
+        assert done.audit.sites[2].leaked && !done.audit.sites[3].leaked
+        let lig = audit_row(done.audit, "lig")
+        assert lig.site == "LIG" && lig.leaked && lig.train == "host" && lig.matched == 4 && lig.residues.len() == 4
+        assert lig.rmsd < 0.01 && lig.seq_identity == 1.0 && lig.train_hits == 1 && !lig.same_id
+        let own = audit_row(done.audit, "HOST")
+        assert own.leaked && own.same_id && own.train == "host"
+        let six = audit_row(done.audit, "six")
+        assert six.site == "DRG" && six.leaked && six.matched == 4 && six.residues.len() == 6 && six.train == "host"
+        let clean = audit_row(done.audit, "clean")
+        assert !clean.leaked && clean.train == "" && clean.train_hits == 0 && !clean.incomplete
+
+        // What was not audited is said, with the reason.
+        assert done.audit.left_out.len() == 2
+        assert done.audit.left_out[0].starts_with("/test/broken.cif: ") && done.audit.left_out[0].contains("atom_id")
+        assert done.audit.left_out[1] == "tiny LIG: 3 residues, fewer than 4"
+
+        let text = render_audit_text(done.audit)
+        assert text.starts_with("audit-split: 4 sites of 4 test structures (6 read) against 2 training structures\n")
+        assert text.contains("  leaked sites: 3 of 4 (75.0%): a training structure holds at least 50% of the site's residues (and at least 4) in the same arrangement, within 1.50 Å\n")
+        assert text.contains("  matched residue for residue: 2\n")
+        assert text.contains("  sites matched by a training structure of the same id: 1\n")
+        assert text.contains("  not audited: 1 sites, 1 files (listed below)\n")
+        assert text.contains("host (same id in training)\n")
+        assert text.contains("not audited: tiny LIG: 3 residues, fewer than 4\n")
+        assert !text.contains("cut short")
+        let json = render_audit_json(done.audit)
+        assert json.ends_with("}\n")
+        let back = std.json.decode<AuditJson>(json)?
+        assert back.summary.leaked_sites == 3 && back.sites.len() == 4 && back.sites[0].leaked
+        assert back.left_out.len() == 2
+
+        // The index that run wrote is a training set too, and gives the same audit.
+        let again = exec_audit(audit_test_args("/train.audit.3dg"))?
+        assert again.indexed is .None
+        assert render_audit_json(again.audit) == json
+        // --index-out says where the index of a folder goes.
+        let placed = exec_audit(AuditArgs { train: "/train/", test_dir: "/test", radius: 8.0, index_out: .Some("/tmp/t.3dg") })?
+        assert placed.indexed == .Some("/tmp/t.3dg") && render_audit_json(placed.audit) == json
+    }
+}
+
+test "test_mock_fs: audit-split thresholds, one ligand, named sites and wrong arguments" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_audit_files()?
+        let _ = exec_index("/train", "/t.3dg", BuildOptions {}, BuildLimits {})?
+
+        // Four of six residues are not the whole site, and not five.
+        let whole = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, coverage: 1.0 })?
+        assert whole.audit.summary.leaked_sites == 2 && !audit_row(whole.audit, "six").leaked
+        let five = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, min_matched: 5 })?
+        assert five.audit.summary.leaked_sites == 2 && !audit_row(five.audit, "six").leaked
+        // A tighter RMSD limit keeps an exact copy.
+        let tight = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, max_rmsd: 0.2, atoms: .CaCb })?
+        assert tight.audit.summary.leaked_sites == 3
+
+        // One ligand: structures without it have no site and are not news.
+        let one = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, ligand: .Some("DRG") })?
+        assert one.audit.summary.sites == 1 && one.audit.summary.leaked_sites == 1 && one.audit.summary.sites_left_out == 0
+        assert one.audit.sites[0].structure == "six"
+        // A smaller site is audited when asked, and must match whole.
+        let small = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, min_residues: 3 })?
+        assert small.audit.summary.sites == 5 && small.audit.summary.sites_left_out == 0
+        assert audit_row(small.audit, "tiny").leaked && audit_row(small.audit, "tiny").matched == 3
+
+        // Sites named by hand, of files with or without a ligand.
+        std.sys.Fs.write("/sites.txt", bytes_of("# hand-named\napo A:1,A:2,A:3,A:4 catalytic\nclean A:1,A:2,A:3,A:4\nsix A:1,A:2,A:99,A:4 gone\nnobody A:1,A:2,A:3,A:4\n"))?
+        let named = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", sites: .Some("/sites.txt") })?
+        assert named.audit.summary.sites == 2 && named.audit.summary.leaked_sites == 1
+        assert audit_row(named.audit, "apo").site == "catalytic" && audit_row(named.audit, "apo").leaked
+        assert audit_row(named.audit, "clean").site == "site" && !audit_row(named.audit, "clean").leaked
+        assert named.audit.summary.sites_left_out == 1
+        assert named.audit.left_out[1].starts_with("six gone: ") && named.audit.left_out[1].contains("99")
+
+        let both = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", ligand: .Some("LIG"), sites: .Some("/sites.txt") })
+        assert both is .Err(e) && e.why.contains("not both")
+        let no_sites = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", sites: .Some("/nope.txt") })
+        assert no_sites is .Err(e) && e.why.starts_with("/nope.txt: ")
+        let no_train = try exec_audit(AuditArgs { train: "/nope.3dg", test_dir: "/test" })
+        assert no_train is .Err(e) && e.why.starts_with("/nope.3dg: ")
+        let not_index = try exec_audit(AuditArgs { train: "/sites.txt", test_dir: "/test" })
+        assert not_index is .Err(e) && e.why.starts_with("/sites.txt: ")
+        let no_test = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/nowhere" })
+        assert no_test is .Err(e) && e.why.starts_with("/nowhere: ")
+        std.sys.Fs.make_dir_all("/empty")?
+        let empty = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/empty" })
+        assert empty is .Err(e) && e.why.contains("no structure file")
+        let share = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", coverage: 0.0 })
+        assert share is .Err(e) && e.why.contains("above 0 and at most 1")
+        let grouped = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", group: true })
+        assert grouped is .Err(e) && e.why.contains("--groups")
+        let few = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", min_matched: 2 })
+        assert few is .Err(e) && e.why.contains("at least 3 residues")
+
+        // A training folder given with --group is indexed with group keys, and then matches.
+        let by_group = exec_audit(AuditArgs { train: "/train", test_dir: "/test", radius: 8.0, group: true, index_out: .Some("/g.3dg") })?
+        assert by_group.audit.summary.leaked_sites == 3
+    }
+}
+
+test "audit: a long list of sites is cut, leaked rows first, and the summary still counts all" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_audit_files()?
+        let _ = exec_index("/train", "/t.3dg", BuildOptions {}, BuildLimits {})?
+        let plan = AuditPlan { radius: 8.0, search: audit_search_options() }
+        let run = audit_directory("/t.3dg", "/test", plan)?
+        let cut = audit_json(run.files, run.unread, run.train_structures, plan, 2)
+        assert cut.truncated && cut.sites.len() == 2 && cut.sites[0].leaked && cut.sites[1].leaked
+        assert cut.summary.sites == 4 && cut.summary.leaked_sites == 3
+        assert render_audit_text(cut).contains("(more sites than shown; the summary counts all of them)\n")
+        assert percent_text(1, 3) == "33.3" && percent_text(0, 0) == "0.0" && percent_text(4, 4) == "100.0"
+    }
+}

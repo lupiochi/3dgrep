@@ -1,5 +1,5 @@
 /// Rigid superposition of matched point sets (Kabsch's problem), solved with Horn's unit
-/// quaternion method. Pure: no `needs`, no I/O.
+/// quaternion method, with or without a weight per point pair. Pure: no `needs`, no I/O.
 ///
 /// Proper rotations only. The search runs over unit quaternions, and every unit quaternion is a
 /// rotation with `det(R) = +1`, so a mirror image can never be fitted by a reflection: this is the
@@ -173,6 +173,91 @@ pub fn superpose(mobile: [Vec3], target: [Vec3]) -> Superposition fails { Kabsch
         if d2 > worst { worst = d2 }
     }
     let rmsd = (sum / mobile.len.to_f64()).sqrt()
+    if !std.f64.is_finite(rmsd) {
+        fail KabschError { why: "coordinates are too large to superpose" }
+    }
+    Superposition { transform, rmsd, max_dist_dev: worst.sqrt() }
+}
+
+/// As `superpose`, with point pair `i` counting `weights[i]` times: the proper rotation and
+/// shift that minimise the weighted sum of squared distances. The RMSD is the weighted one,
+/// `sqrt(sum of w d² / sum of w)`; the largest deviation is taken over pairs of non-zero weight.
+/// With equal weights it is `superpose`.
+///
+/// Fails when the lists differ in length, are empty, hold a coordinate that is not finite or a
+/// weight that is negative or not finite, or when every weight is zero.
+pub fn superpose_weighted(mobile: [Vec3], target: [Vec3], weights: [f64]) -> Superposition fails { KabschError } {
+    if mobile.len != target.len || mobile.len != weights.len {
+        fail KabschError { why: "point sets and weights differ in length: ${mobile.len}, ${target.len} and ${weights.len}" }
+    }
+    if mobile.len == 0 {
+        fail KabschError { why: "nothing to superpose: the point sets are empty" }
+    }
+    let total = 0.0
+    for i in 0..mobile.len {
+        if !mobile[i].is_finite() || !target[i].is_finite() {
+            fail KabschError { why: "point $i has a coordinate that is not finite" }
+        }
+        if !(weights[i] >= 0.0) || !std.f64.is_finite(weights[i]) {
+            fail KabschError { why: "point $i has a weight that is negative or not finite" }
+        }
+        total += weights[i]
+    }
+    if !(total > 0.0) {
+        fail KabschError { why: "nothing to superpose: every weight is zero" }
+    }
+    let cm = Vec3.zero()
+    let ct = Vec3.zero()
+    for i in 0..mobile.len {
+        cm = cm.add(mobile[i].scale(weights[i]))
+        ct = ct.add(target[i].scale(weights[i]))
+    }
+    cm = cm.scale(1.0 / total)
+    ct = ct.scale(1.0 / total)
+    let sxx = 0.0
+    let sxy = 0.0
+    let sxz = 0.0
+    let syx = 0.0
+    let syy = 0.0
+    let syz = 0.0
+    let szx = 0.0
+    let szy = 0.0
+    let szz = 0.0
+    for i in 0..mobile.len {
+        let w = weights[i]
+        let a = mobile[i].sub(cm)
+        let b = target[i].sub(ct)
+        sxx += w * a.x * b.x
+        sxy += w * a.x * b.y
+        sxz += w * a.x * b.z
+        syx += w * a.y * b.x
+        syy += w * a.y * b.y
+        syz += w * a.y * b.z
+        szx += w * a.z * b.x
+        szy += w * a.z * b.y
+        szz += w * a.z * b.z
+    }
+    let horn: [f64; 16] = [
+        sxx + syy + szz, syz - szy, szx - sxz, sxy - syx,
+        syz - szy, sxx - syy - szz, sxy + syx, szx + sxz,
+        szx - sxz, sxy + syx, syy - sxx - szz, syz + szy,
+        sxy - syx, szx + sxz, syz + szy, szz - sxx - syy,
+    ]
+    let q = dominant_eigenvector(horn)
+    let rot = Mat3.from_quat(q.w, q.x, q.y, q.z)
+    if !((rot.det() - 1.0).abs() <= 1.0e-9) {
+        fail KabschError { why: "the fitted transform is not a proper rotation" }
+    }
+    let transform = Rigid { rot, shift: ct.sub(rot.apply(cm)) }
+    let sum = 0.0
+    let worst = 0.0
+    for i in 0..mobile.len {
+        let d = transform.apply(mobile[i]).sub(target[i])
+        let d2 = d.dot(d)
+        sum += weights[i] * d2
+        if weights[i] > 0.0 && d2 > worst { worst = d2 }
+    }
+    let rmsd = (sum / total).sqrt()
     if !std.f64.is_finite(rmsd) {
         fail KabschError { why: "coordinates are too large to superpose" }
     }

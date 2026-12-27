@@ -5,16 +5,6 @@ namespace grep3d
 /// The motion that moves nothing.
 priv fn no_motion() -> Rigid { Rigid { rot: Mat3.identity(), shift: Vec3.zero() } }
 
-/// The three-letter name of amino-acid index `aa` (`UNK` when out of range): the inverse of
-/// `aa_index`, which only the generators need.
-priv fn aa_name(aa: u8) -> str {
-    let names: Vec<str> = [
-        "ALA", "CYS", "ASP", "GLU", "PHE", "GLY", "HIS", "ILE", "LYS", "LEU",
-        "MET", "ASN", "PRO", "GLN", "ARG", "SER", "THR", "VAL", "TRP", "TYR",
-    ]
-    if aa < 20 { names[aa.to_u64()].clone() } else { "UNK" }
-}
-
 /// A value in [-1, 1] with 1e-6 resolution.
 priv fn gen_unit(mut t: std.Tape) -> f64 {
     t.pick(2_000_001).to_f64() / 1_000_000.0 - 1.0
@@ -48,7 +38,8 @@ priv fn gen_rigid(mut t: std.Tape) -> Rigid {
 
 /// A pocket of `n` residues (n <= 64). CA atoms sit in distinct cells of a 4 Å grid with ±0.5 Å
 /// of jitter, so every CA-CA distance is at least 3 Å and at most about 14 Å for nearby cells;
-/// N, C and CB hang off CA at bond length in random directions, O off C.
+/// N, C and CB hang off CA at bond length in random directions, O off C. Three residues in four
+/// have a functional tip, 1 to 3.5 Å past the CB in a random direction.
 priv fn gen_pocket(mut t: std.Tape, n: u64, cells_per_axis: u64) -> Vec<ResidueFrame> {
     let cells = cells_per_axis * cells_per_axis * cells_per_axis
     let used: Vec<bool> = [false for _ in 0..cells]
@@ -67,6 +58,10 @@ priv fn gen_pocket(mut t: std.Tape, n: u64, cells_per_axis: u64) -> Vec<ResidueF
         )
         let c = ca.add(gen_direction(mut t).scale(1.52))
         let aa = t.pick(20).to_u8()
+        let cb = ca.add(gen_direction(mut t).scale(1.53))
+        let has_tip = t.pick(4) != 0
+        let reach = 1.0 + t.pick(2501).to_f64() / 1000.0
+        let tip = if has_tip { cb.add(gen_direction(mut t).scale(reach)) } else { cb }
         out.push(ResidueFrame {
             chain: "A",
             res_seq: i.to_i64() + 1,
@@ -77,8 +72,10 @@ priv fn gen_pocket(mut t: std.Tape, n: u64, cells_per_axis: u64) -> Vec<ResidueF
             ca,
             c,
             o: c.add(gen_direction(mut t).scale(1.23)),
-            cb: ca.add(gen_direction(mut t).scale(1.53)),
+            cb,
             virtual_cb: false,
+            tip,
+            has_tip,
         })
     }
     out
@@ -86,19 +83,7 @@ priv fn gen_pocket(mut t: std.Tape, n: u64, cells_per_axis: u64) -> Vec<ResidueF
 
 /// `r` with every atom moved by `m`.
 priv fn moved_frame(r: ResidueFrame, m: Rigid) -> ResidueFrame {
-    ResidueFrame {
-        chain: r.chain.clone(),
-        res_seq: r.res_seq,
-        ins_code: r.ins_code,
-        res_name: r.res_name.clone(),
-        aa: r.aa,
-        n: m.apply(r.n),
-        ca: m.apply(r.ca),
-        c: m.apply(r.c),
-        o: m.apply(r.o),
-        cb: m.apply(r.cb),
-        virtual_cb: r.virtual_cb,
-    }
+    ResidueFrame { n: m.apply(r.n), ca: m.apply(r.ca), c: m.apply(r.c), o: m.apply(r.o), cb: m.apply(r.cb), tip: m.apply(r.tip), ..r.clone() }
 }
 
 priv fn moved_pocket(pocket: Vec<ResidueFrame>, m: Rigid) -> Vec<ResidueFrame> {
@@ -111,19 +96,7 @@ priv fn mirror_x(p: Vec3) -> Vec3 { Vec3.new(-p.x, p.y, p.z) }
 priv fn mirrored_pocket(pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
     let out: Vec<ResidueFrame> = []
     for r in pocket {
-        out.push(ResidueFrame {
-            chain: r.chain.clone(),
-            res_seq: r.res_seq,
-            ins_code: r.ins_code,
-            res_name: r.res_name.clone(),
-            aa: r.aa,
-            n: mirror_x(r.n),
-            ca: mirror_x(r.ca),
-            c: mirror_x(r.c),
-            o: mirror_x(r.o),
-            cb: mirror_x(r.cb),
-            virtual_cb: r.virtual_cb,
-        })
+        out.push(ResidueFrame { n: mirror_x(r.n), ca: mirror_x(r.ca), c: mirror_x(r.c), o: mirror_x(r.o), cb: mirror_x(r.cb), tip: mirror_x(r.tip), ..r.clone() })
     }
     out
 }

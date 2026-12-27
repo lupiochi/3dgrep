@@ -15,15 +15,20 @@ priv fn cli_query_args(residues: Option<str>, ligand: Option<str>) -> QueryArgs 
 
 test "cli: index parses with its defaults and with every option" {
     let plain = cli.parse<Cmd>(["index", "structures"])?
-    assert plain is .Index { dir, out, min_dist, max_dist, groups } && dir == "structures" && out == "index.3dg" && min_dist == 3.0 && max_dist == 12.0 && !groups
-    let full = cli.parse<Cmd>(["index", "structures", "-o", "x.3dg", "--min-dist", "4", "--max-dist", "12.5", "--groups"])?
-    assert full is .Index { dir, out, min_dist, max_dist, groups } && dir == "structures" && out == "x.3dg" && min_dist == 4.0 && max_dist == 12.5 && groups
+    assert plain is .Index { dir, out, min_dist, max_dist, groups, key_memory } && dir == "structures" && out == "index.3dg" && min_dist == 3.0 && max_dist == 12.0 && !groups && key_memory == 512
+    let full = cli.parse<Cmd>(["index", "structures", "-o", "x.3dg", "--min-dist", "4", "--max-dist", "12.5", "--groups", "--key-memory", "64"])?
+    assert full is .Index { dir, out, min_dist, max_dist, groups, key_memory } && dir == "structures" && out == "x.3dg" && min_dist == 4.0 && max_dist == 12.5 && groups && key_memory == 64
+    // The default of the flag is the default of the build, and the flag scales both limits.
+    let usual = BuildLimits.for_key_memory(512)
+    assert usual.spill_keys == DEFAULT_SPILL_KEYS && usual.group_bytes == DEFAULT_GROUP_BYTES
+    assert usual.batch_files == DEFAULT_BATCH_FILES
+    assert BuildLimits.for_key_memory(1).spill_keys == 131_072
 }
 
 test "cli: query parses with its defaults and with every option" {
     let plain = cli.parse<Cmd>(["query", "idx.3dg", "-s", "1sgt.cif", "-r", "A:57,A:102,A:195"])?
     match plain {
-        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, json, tui } => {
+        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, json, tui, .. } => {
             assert index == "idx.3dg" && structure == "1sgt.cif"
             assert residues is .Some(r) && r == "A:57,A:102,A:195"
             assert ligand is .None
@@ -38,7 +43,7 @@ test "cli: query parses with its defaults and with every option" {
         "--tolerance", "0.5", "--group", "--coverage", "0.5", "--max-hits", "5", "--json",
     ])?
     match full {
-        .Query { index: _, structure: _, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, json, tui } => {
+        .Query { index: _, structure: _, residues, ligand, radius, max_rmsd, tolerance, group, coverage, max_hits, json, tui, .. } => {
             assert residues is .None
             assert coverage is .Some(share) && share == 0.5
             assert ligand is .Some(l) && l == "BEN"
@@ -50,11 +55,48 @@ test "cli: query parses with its defaults and with every option" {
     let viewer = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--tui"])?
     assert viewer is .Query { tui, sort, .. } && tui && sort == "rmsd"
     let scored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--sort", "score"])?
-    assert scored is .Query { sort, .. } && sort == "score"
+    assert scored is .Query { sort, min_plddt, .. } && sort == "score" && min_plddt == 0
+    let floored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--min-plddt", "50"])?
+    assert floored is .Query { min_plddt, plddt_weight, .. } && min_plddt == 50 && !plddt_weight
     let server = cli.parse<Cmd>(["mcp", "idx.3dg"])?
     assert server is .Mcp { index, root } && index == "idx.3dg" && root is .None
     let fenced = cli.parse<Cmd>(["mcp", "idx.3dg", "--root", "/data/pdb"])?
     assert fenced is .Mcp { index, root } && index == "idx.3dg" && root == .Some("/data/pdb")
+}
+
+test "cli: audit-split parses with its defaults and with every option" {
+    let plain = cli.parse<Cmd>(["audit-split", "--train", "train.3dg", "--test", "holdout"])?
+    match plain {
+        .AuditSplit { train, test_dir, ligand, sites, radius, coverage, max_rmsd, tolerance, group, atoms, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out, json } => {
+            assert train == "train.3dg" && test_dir == "holdout"
+            assert ligand is .None && sites is .None && index_out is .None
+            assert radius == DEFAULT_POCKET_RADIUS && coverage == AUDIT_COVERAGE && max_rmsd == 1.5 && tolerance == DEFAULT_TOLERANCE
+            assert min_residues == AUDIT_MIN_RESIDUES && min_matched == AUDIT_MIN_MATCHED && min_ligand_atoms == AUDIT_MIN_LIGAND_ATOMS
+            assert atoms == "func" && !group && !plddt_weight && !json
+        },
+        _ => assert false,
+    }
+    let full = cli.parse<Cmd>([
+        "audit-split", "--train", "train_dir", "--test", "holdout", "-l", "STI", "--radius", "6", "--coverage", "0.7",
+        "--max-rmsd", "1.0", "--tolerance", "0.5", "--group", "--atoms", "cacb", "--plddt-weight", "--min-residues", "6",
+        "--min-matched", "5", "--min-ligand-atoms", "10", "--index-out", "t.3dg", "--json",
+    ])?
+    match full {
+        .AuditSplit { train, test_dir, ligand, sites, radius, coverage, max_rmsd, tolerance, group, atoms, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out, json } => {
+            assert train == "train_dir" && test_dir == "holdout"
+            assert ligand == .Some("STI") && sites is .None && index_out == .Some("t.3dg")
+            assert radius == 6.0 && coverage == 0.7 && max_rmsd == 1.0 && tolerance == 0.5
+            assert min_residues == 6 && min_matched == 5 && min_ligand_atoms == 10
+            assert atoms == "cacb" && group && plddt_weight && json
+        },
+        _ => assert false,
+    }
+    let named = cli.parse<Cmd>(["audit-split", "--train", "t.3dg", "--test", "d", "--sites", "sites.txt"])?
+    assert named is .AuditSplit { sites, .. } && sites == .Some("sites.txt")
+    // Both sides of the split are required.
+    assert (try cli.parse<Cmd>(["audit-split", "--train", "t.3dg"])) is .Err(_)
+    assert (try cli.parse<Cmd>(["audit-split", "--test", "d"])) is .Err(_)
+    assert (try cli.parse<Cmd>(["audit-split", "--train", "t.3dg", "--test", "d", "--url", "http://example.org"])) is .Err(_)
 }
 
 test "cli: a missing argument, an unknown option and a bad number are usage errors" {
@@ -120,7 +162,7 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
         seed_cli_files()?
 
         // The index folder does not exist yet: `index` creates it.
-        let summary = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        let summary = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
         assert summary.starts_with("indexed 2 structures (7 residues, ")
         assert summary.contains("into /out/idx/pockets.3dg")
         assert !summary.contains("skipped")
@@ -176,13 +218,13 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
 test "query: a ligand pocket is a motif too" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         seed_cli_files()?
-        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
         let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 12.0 }
         let found = exec_query(args)?
         assert found.query.residues.len() == 3
         assert found.report.hits.len() == 1
         assert found.report.hits[0].structure_id == "small"
-        assert found.report.hits[0].rmsd < 1.0e-6
+        assert found.report.hits[0].rmsd < STORED_SLACK
         assert hit_mapping(found.report.hits[0]).contains("A:SER2A>A:SER2A")
 
         // At 4 Å only one residue lines the ligand: too small to be a motif.
@@ -194,21 +236,21 @@ test "query: a ligand pocket is a motif too" {
 }
 
 test "query: coverage defaults to the whole motif for named residues and to 0.3 of a ligand pocket" {
-    let named = search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))
+    let named = search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?
     assert named.coverage == 1.0
-    let pocket = search_options(cli_query_args(.None, .Some("BEN")))
+    let pocket = search_options(cli_query_args(.None, .Some("BEN")))?
     assert pocket.coverage == POCKET_COVERAGE && POCKET_COVERAGE == 0.3
     // Said out loud, it is what was said, for either kind of motif.
     let asked = cli_query_args(.Some("A:1,A:2,A:3"), .None)
     asked.coverage = .Some(0.75)
-    assert search_options(asked).coverage == 0.75
+    assert search_options(asked)?.coverage == 0.75
     let whole_pocket = cli_query_args(.None, .Some("BEN"))
     whole_pocket.coverage = .Some(1.0)
-    assert search_options(whole_pocket).coverage == 1.0
+    assert search_options(whole_pocket)?.coverage == 1.0
 
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         seed_cli_files()?
-        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
         let none = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 12.0, coverage: .Some(0.0) }
         let refused = try exec_query(none)
         assert refused is .Err(e) && e.why.contains("coverage must be above 0 and at most 1")
@@ -225,15 +267,15 @@ test "query: hits are ordered by rmsd unless score is asked for, and by nothing 
     let empty = try sort_named("")
     assert empty is .Err(_)
     // The order asked for reaches the search.
-    assert search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None)).sort == .Rmsd
+    assert search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?.sort == .Rmsd
     let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, sort: .Score }
-    assert search_options(args).sort == .Score
+    assert search_options(args)?.sort == .Score
 }
 
 test "query: every way to ask wrongly is a one-line error, and nothing was found is not an error" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         seed_cli_files()?
-        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {})?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
 
         let neither = try exec_query(cli_query_args(.None, .None))
         assert neither is .Err(e) && e.why.contains("--residues")
@@ -257,9 +299,9 @@ test "query: every way to ask wrongly is a one-line error, and nothing was found
         let grouped = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, group: true })
         assert grouped is .Err(e) && e.why.contains("--groups")
 
-        let bad_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { min_dist: 9.0, max_dist: 4.0 })
+        let bad_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { min_dist: 9.0, max_dist: 4.0 }, BuildLimits {})
         assert bad_window is .Err(_)
-        let no_folder = try exec_index("/nowhere", "/out/none.3dg", BuildOptions {})
+        let no_folder = try exec_index("/nowhere", "/out/none.3dg", BuildOptions {}, BuildLimits {})
         assert no_folder is .Err(e) && e.why.starts_with("/nowhere: ")
 
         // A tight RMSD limit on a query that is not in the index: no hits, said plainly.

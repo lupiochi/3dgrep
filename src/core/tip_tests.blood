@@ -1,0 +1,607 @@
+namespace grep3d
+
+// ---- functional tips: helpers ---------------------------------------------------------------
+
+priv fn tip_atom(res: str, name: str, at: Vec3) -> AtomRecord {
+    AtomRecord { hetatm: false, name: name.clone(), res_name: res.clone(), chain: "A", res_seq: 7, ins_code: ' ', pos: at }
+}
+
+/// One residue's atom records: a backbone at fixed places, then `names[i]` at `at[i]`.
+priv fn residue_atoms(res: str, names: [str], at: [Vec3]) -> Vec<AtomRecord> {
+    let out: Vec<AtomRecord> = [
+        tip_atom(res, "N", Vec3.new(-1.46, 0.0, 0.0)),
+        tip_atom(res, "CA", Vec3.zero()),
+        tip_atom(res, "C", Vec3.new(0.5, 1.4, 0.0)),
+        tip_atom(res, "O", Vec3.new(0.4, 2.6, 0.0)),
+    ]
+    for i in 0..names.len { out.push(tip_atom(res, names[i], at[i])) }
+    out
+}
+
+/// The heavy side-chain atoms of amino acid `aa`, CB first, as a structure file names them.
+priv fn side_chain_names(aa: u8) -> Vec<str> {
+    let names: Vec<str> = match aa {
+        0 => ["CB"],
+        1 => ["CB", "SG"],
+        2 => ["CB", "CG", "OD1", "OD2"],
+        3 => ["CB", "CG", "CD", "OE1", "OE2"],
+        4 => ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"],
+        6 => ["CB", "CG", "ND1", "CD2", "CE1", "NE2"],
+        7 => ["CB", "CG1", "CG2", "CD1"],
+        8 => ["CB", "CG", "CD", "CE", "NZ"],
+        9 => ["CB", "CG", "CD1", "CD2"],
+        10 => ["CB", "CG", "SD", "CE"],
+        11 => ["CB", "CG", "OD1", "ND2"],
+        12 => ["CB", "CG", "CD"],
+        13 => ["CB", "CG", "CD", "OE1", "NE2"],
+        14 => ["CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"],
+        15 => ["CB", "OG"],
+        16 => ["CB", "OG1", "CG2"],
+        17 => ["CB", "CG1", "CG2"],
+        18 => ["CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
+        19 => ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"],
+        _ => [],
+    }
+    names
+}
+
+/// The atoms whose centroid is the functional tip of amino acid `aa`, written out from the
+/// definition rather than read from the code under test.
+priv fn stated_tip_names(aa: u8) -> Vec<str> {
+    let names: Vec<str> = match aa {
+        0 => ["CB"],
+        1 => ["SG"],
+        2 => ["CG", "OD1", "OD2"],
+        3 => ["CD", "OE1", "OE2"],
+        4 => ["CG", "CD1", "CD2", "CE1", "CE2", "CZ"],
+        6 => ["CG", "ND1", "CD2", "CE1", "NE2"],
+        7 => ["CB", "CG1", "CG2", "CD1"],
+        8 => ["NZ"],
+        9 => ["CG", "CD1", "CD2"],
+        10 => ["SD"],
+        11 => ["CG", "OD1", "ND2"],
+        12 => ["CB", "CG", "CD"],
+        13 => ["CD", "OE1", "NE2"],
+        14 => ["CZ", "NH1", "NH2"],
+        15 => ["OG"],
+        16 => ["OG1"],
+        17 => ["CB", "CG1", "CG2"],
+        18 => ["CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
+        19 => ["OH"],
+        _ => [],
+    }
+    names
+}
+
+/// The atom names a 180° flip of the side chain's end group exchanges, in pairs: a flipped
+/// ring, carboxylate, amide, guanidinium or isopropyl sits in the same density under the other
+/// labels, and which way round a depositor names it is arbitrary.
+priv fn flip_pairs(aa: u8) -> Vec<str> {
+    let pairs: Vec<str> = match aa {
+        2 => ["OD1", "OD2"],
+        3 => ["OE1", "OE2"],
+        4 => ["CD1", "CD2", "CE1", "CE2"],
+        6 => ["ND1", "CD2", "CE1", "NE2"],
+        9 => ["CD1", "CD2"],
+        11 => ["OD1", "ND2"],
+        13 => ["OE1", "NE2"],
+        14 => ["NH1", "NH2"],
+        17 => ["CG1", "CG2"],
+        19 => ["CD1", "CD2", "CE1", "CE2"],
+        _ => [],
+    }
+    pairs
+}
+
+priv fn position_of(names: [str], name: str) -> u64 {
+    for i in 0..names.len {
+        if names[i] == name { return i }
+    }
+    names.len
+}
+
+/// The one residue `atoms` describe.
+priv fn only_residue(atoms: Vec<AtomRecord>) -> ResidueFrame fails { std.NotFound } {
+    let frames = build_residues(atoms)
+    if frames.len() != 1 { fail std.NotFound {} }
+    frames[0].clone()
+}
+
+/// `names` and `at` without the atom called `name`.
+priv fn residue_without(res: str, names: [str], at: [Vec3], name: str) -> ResidueFrame fails { std.NotFound } {
+    let kept_names: Vec<str> = []
+    let kept_at: Vec<Vec3> = []
+    for i in 0..names.len {
+        if names[i] == name { continue }
+        kept_names.push(names[i].clone())
+        kept_at.push(at[i])
+    }
+    only_residue(residue_atoms(res, kept_names, kept_at))?
+}
+
+/// Somewhere to put side-chain atom `i`: no two alike, none on the backbone.
+priv fn spread_point(i: u64) -> Vec3 {
+    let k = i.to_f64()
+    Vec3.new(1.3 + 0.7 * k, -0.9 - 0.4 * k * k, 1.1 + 0.3 * k * k * k - 0.8 * k)
+}
+
+// ---- functional tips: tests -----------------------------------------------------------------
+
+test "tip: every amino acid's tip is the centroid its definition names, wherever the atoms are" (seed: u64, mut t: std.Tape) {
+    for code in 0..20 {
+        let aa = code.to_u8()
+        let res = aa_name(aa)
+        let names = side_chain_names(aa)
+        let at: Vec<Vec3> = [Vec3.new(gen_unit(mut t) * 6.0, gen_unit(mut t) * 6.0, gen_unit(mut t) * 6.0) for _ in 0..names.len()]
+        let r = only_residue(residue_atoms(res, names, at))?
+        if aa == 5 {
+            // Glycine: no side chain, no tip, and the tip slot repeats its virtual CB.
+            assert !r.has_tip && r.virtual_cb && r.tip.dist(r.cb) == 0.0
+            continue
+        }
+        let stated = stated_tip_names(aa)
+        let sum = Vec3.zero()
+        for name in stated { sum = sum.add(at[position_of(names, name)]) }
+        let expected = sum.scale(1.0 / stated.len().to_f64())
+        assert r.has_tip
+        assert r.tip.dist(expected) < 1.0e-9
+
+        // The order of the records in the file does not matter.
+        let back_names: Vec<str> = [names[names.len() - 1 - i].clone() for i in 0..names.len()]
+        let back_at: Vec<Vec3> = [at[names.len() - 1 - i] for i in 0..names.len()]
+        let backwards = only_residue(residue_atoms(res, back_names, back_at))?
+        assert backwards.has_tip && backwards.tip.dist(r.tip) < 1.0e-9
+
+        // Rigid motion: the tip moves with the residue.
+        let motion = gen_rigid(mut t)
+        let all = residue_atoms(res, names, at)
+        let moved_atoms: Vec<AtomRecord> = [AtomRecord { pos: motion.apply(a.pos), ..a.clone() } for a in all]
+        let moved = only_residue(moved_atoms)?
+        assert moved.tip.dist(motion.apply(r.tip)) < 1.0e-6
+    }
+}
+
+test "tip: a 180° flip that exchanges atom labels leaves the tip where it was" (seed: u64, mut t: std.Tape) {
+    let flippable: u64 = 0
+    for code in 0..20 {
+        let aa = code.to_u8()
+        let pairs = flip_pairs(aa)
+        if pairs.len() == 0 { continue }
+        flippable += 1
+        let res = aa_name(aa)
+        let names = side_chain_names(aa)
+        let at: Vec<Vec3> = [Vec3.new(gen_unit(mut t) * 6.0, gen_unit(mut t) * 6.0, gen_unit(mut t) * 6.0) for _ in 0..names.len()]
+        let before = only_residue(residue_atoms(res, names, at))?
+        // The same atoms in the same places, under the labels the other convention gives them.
+        let flipped = at.clone()
+        let moved_far: f64 = 0.0
+        for p in 0..(pairs.len() / 2) {
+            let a = position_of(names, pairs[2 * p])
+            let b = position_of(names, pairs[2 * p + 1])
+            assert a < names.len() && b < names.len()
+            flipped[a] = at[b]
+            flipped[b] = at[a]
+            moved_far += at[a].dist(at[b])
+        }
+        let after = only_residue(residue_atoms(res, names, flipped))?
+        assert before.has_tip && after.has_tip
+        assert after.tip.dist(before.tip) < 1.0e-9
+        // The labels really did change places: a tip on any single one of them would have moved.
+        if moved_far > 0.5 {
+            let single = flipped[position_of(names, pairs[0])].dist(at[position_of(names, pairs[0])])
+            assert single > 0.0
+        }
+    }
+    // Asp, Glu, Phe, His, Leu, Asn, Gln, Arg, Val, Tyr.
+    assert flippable == 10
+}
+
+test "tip: a residue with its end atoms missing keeps its place and loses only its tip" {
+    // Serine without OG, leucine without one CD, lysine cut back to CE, tryptophan one ring
+    // atom short, phenylalanine without CZ: no tip, the CB in its slot, the residue still there.
+    for code in 0..20 {
+        let aa = code.to_u8()
+        if aa == 0 || aa == 5 { continue }
+        let res = aa_name(aa)
+        let names = side_chain_names(aa)
+        let at: Vec<Vec3> = [spread_point(i) for i in 0..names.len()]
+        let whole = only_residue(residue_atoms(res, names, at))?
+        assert whole.has_tip
+        let last = stated_tip_names(aa)
+        let gone = last[last.len() - 1]
+        let cut = residue_without(res, names, at, gone)?
+        // Aspartate and arginine have a stated fallback; histidine needs three ring atoms.
+        if aa == 6 {
+            assert cut.has_tip
+            let ring: Vec<str> = ["CG", "ND1", "CD2", "CE1"]
+            let sum = Vec3.zero()
+            for name in ring { sum = sum.add(at[position_of(names, name)]) }
+            assert cut.tip.dist(sum.scale(0.25)) < 1.0e-9
+            continue
+        }
+        if aa == 14 {
+            assert cut.has_tip && cut.tip.dist(at[position_of(names, "CZ")]) < 1.0e-9
+            continue
+        }
+        assert !cut.has_tip
+        assert cut.tip.dist(cut.cb) == 0.0
+        assert cut.aa == aa && cut.label() == whole.label()
+        assert cut.ca.dist(whole.ca) == 0.0 && (gone == "CB" || cut.cb.dist(whole.cb) == 0.0)
+    }
+
+    // Aspartate without its CG: the midpoint of the two oxygens.
+    let asp = side_chain_names(2)
+    let asp_at: Vec<Vec3> = [spread_point(i) for i in 0..asp.len()]
+    let no_cg = residue_without("ASP", asp, asp_at, "CG")?
+    assert no_cg.has_tip
+    assert no_cg.tip.dist(asp_at[2].add(asp_at[3]).scale(0.5)) < 1.0e-9
+    // Arginine without its CZ has nothing to fall back on.
+    let arg = side_chain_names(14)
+    let arg_at: Vec<Vec3> = [spread_point(i) for i in 0..arg.len()]
+    assert !residue_without("ARG", arg, arg_at, "CZ")?.has_tip
+    // Histidine with two ring atoms left does not make a ring.
+    let his: Vec<str> = ["CB", "CG", "ND1"]
+    let his_at: Vec<Vec3> = [spread_point(i) for i in 0..3]
+    assert !only_residue(residue_atoms("HIS", his, his_at))?.has_tip
+    // Selenomethionine and selenocysteine: the selenium stands where the sulfur would.
+    let mse: Vec<str> = ["CB", "CG", "SE", "CE"]
+    let mse_at: Vec<Vec3> = [spread_point(i) for i in 0..4]
+    let seleno = only_residue(residue_atoms("MSE", mse, mse_at))?
+    assert seleno.has_tip && seleno.tip.dist(mse_at[2]) == 0.0
+    // An alanine without a CB atom has only a virtual one: no tip. A residue of unknown type
+    // has none either.
+    let bare: Vec<str> = []
+    let nowhere: Vec<Vec3> = []
+    let ala = only_residue(residue_atoms("ALA", bare, nowhere))?
+    assert ala.virtual_cb && !ala.has_tip
+    let odd: Vec<str> = ["CB", "OG"]
+    let odd_at: Vec<Vec3> = [spread_point(0), spread_point(1)]
+    assert !only_residue(residue_atoms("XYZ", odd, odd_at))?.has_tip
+}
+
+test "tip: the B-factor of CA is kept as a pLDDT, and confidence rises from 0.25 at 50 to 1 at 95" {
+    let names: Vec<str> = ["CB", "OG"]
+    let at: Vec<Vec3> = [spread_point(0), spread_point(1)]
+    let atoms = residue_atoms("SER", names, at)
+    assert only_residue(atoms)?.plddt == 100.0
+    let scored: Vec<AtomRecord> = [AtomRecord { b_iso: .Some(if a.name == "CA" { 87.5 } else { 12.0 }), ..a.clone() } for a in atoms]
+    assert only_residue(scored)?.plddt == 87.5
+    let hot: Vec<AtomRecord> = [AtomRecord { b_iso: .Some(240.0), ..a.clone() } for a in atoms]
+    assert only_residue(hot)?.plddt == 100.0
+
+    assert confidence_weight(50.0) == 0.25
+    assert confidence_weight(0.0) == 0.25
+    assert confidence_weight(-5.0) == 0.25
+    assert confidence_weight(95.0) == 1.0
+    assert confidence_weight(100.0) == 1.0
+    assert (confidence_weight(72.5) - 0.625).abs() < 1.0e-12
+    assert confidence_weight(60.0) < confidence_weight(80.0)
+}
+
+// ---- weighted superposition -----------------------------------------------------------------
+
+/// `n` points within ±8 Å of the origin.
+priv fn gen_points(mut t: std.Tape, n: u64) -> Vec<Vec3> {
+    [Vec3.new(gen_unit(mut t) * 8.0, gen_unit(mut t) * 8.0, gen_unit(mut t) * 8.0) for _ in 0..n]
+}
+
+test "test_se3_invariance: a weighted superposition recovers any motion, by a proper rotation, whatever the weights" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4, 24)
+    let points = gen_points(mut t, n)
+    // Weights from 0.05 to 3; about one point in six counts for nothing.
+    let weights: Vec<f64> = [if t.pick(6) == 0 { 0.0 } else { 0.05 + t.pick(2951).to_f64() / 1000.0 } for _ in 0..n]
+    let counted: u64 = 0
+    for w in weights {
+        if w > 0.0 { counted += 1 }
+    }
+    if counted < 4 {
+        t.reject()
+        return
+    }
+    let motion = gen_rigid(mut t)
+    let moved: Vec<Vec3> = [motion.apply(p) for p in points]
+
+    let fit = superpose_weighted(points, moved, weights)?
+    assert fit.rmsd < 1.0e-4 && fit.max_dist_dev < 1.0e-4
+    assert (fit.transform.rot.det() - 1.0).abs() < 1.0e-9
+    assert mat_distance(fit.transform.rot, motion.rot) < 1.0e-6
+    // Points that carried no weight land on their images all the same.
+    for i in 0..n { assert fit.transform.apply(points[i]).dist(moved[i]) < 1.0e-4 }
+
+    // The score of an imperfect fit does not depend on where either set sits.
+    let other = gen_points(mut t, n)
+    let base = superpose_weighted(points, other, weights)?
+    let elsewhere = gen_rigid(mut t)
+    let other_moved: Vec<Vec3> = [elsewhere.apply(p) for p in other]
+    let again = superpose_weighted(moved, other_moved, weights)?
+    assert (base.rmsd - again.rmsd).abs() < 1.0e-6
+    assert (base.max_dist_dev - again.max_dist_dev).abs() < 1.0e-6
+    assert (again.transform.rot.det() - 1.0).abs() < 1.0e-9
+
+    // Only the ratios of the weights matter.
+    let scaled: Vec<f64> = [w * 7.5 for w in weights]
+    let rescaled = superpose_weighted(points, other, scaled)?
+    assert (rescaled.rmsd - base.rmsd).abs() < 1.0e-9
+    assert mat_distance(rescaled.transform.rot, base.transform.rot) < 1.0e-9
+
+    // A point of weight zero can be anywhere: the fit does not move.
+    let stray = other.clone()
+    let moved_one: bool = false
+    for i in 0..n {
+        if weights[i] == 0.0 {
+            stray[i] = stray[i].add(Vec3.new(40.0, -25.0, 60.0))
+            moved_one = true
+        }
+    }
+    if moved_one {
+        let unmoved = superpose_weighted(points, stray, weights)?
+        assert (unmoved.rmsd - base.rmsd).abs() < 1.0e-9
+        assert mat_distance(unmoved.transform.rot, base.transform.rot) < 1.0e-9
+    }
+
+    // Equal weights are the unweighted fit.
+    let even: Vec<f64> = [0.4 for _ in 0..n]
+    let flat = superpose_weighted(points, other, even)?
+    let plain = superpose(points, other)?
+    assert (flat.rmsd - plain.rmsd).abs() < 1.0e-9
+    assert (flat.max_dist_dev - plain.max_dist_dev).abs() < 1.0e-9
+    assert mat_distance(flat.transform.rot, plain.transform.rot) < 1.0e-9
+    assert flat.transform.shift.dist(plain.transform.shift) < 1.0e-6
+}
+
+test "test_chirality_rejection: a weighted superposition never mirrors, and a mirror image costs what its thickness says" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(4, 16)
+    let points = gen_points(mut t, n)
+    // Whole-number weights, so the weighted scatter is the plain scatter of the points repeated.
+    let times: Vec<u64> = [t.uint_span(1, 3) for _ in 0..n]
+    let weights: Vec<f64> = [k.to_f64() for k in times]
+    let repeated: Vec<Vec3> = []
+    for i in 0..n {
+        for _ in 0..times[i] { repeated.push(points[i]) }
+    }
+    let c3 = smallest_scatter_eigenvalue(repeated)
+    let total = repeated.len().to_f64()
+    if !(c3 / total > 0.01) {
+        t.reject()
+        return
+    }
+    let expected = 2.0 * (c3 / total).sqrt()
+    let mirror: Vec<Vec3> = [mirror_x(p) for p in points]
+    let fit = superpose_weighted(points, mirror, weights)?
+    assert (fit.transform.rot.det() - 1.0).abs() < 1.0e-9
+    assert fit.rmsd > 0.19
+    assert (fit.rmsd - expected).abs() < 1.0e-5
+
+    // Wherever the mirror image is put, and whatever the weights are multiplied by.
+    let motion = gen_rigid(mut t)
+    let far: Vec<Vec3> = [motion.apply(p) for p in mirror]
+    let thirds: Vec<f64> = [w / 3.0 for w in weights]
+    let again = superpose_weighted(points, far, thirds)?
+    assert (again.transform.rot.det() - 1.0).abs() < 1.0e-9
+    assert (again.rmsd - expected).abs() < 1.0e-5
+
+    // Control: the unmirrored copy is an exact fit under the same weights.
+    let same: Vec<Vec3> = [motion.apply(p) for p in points]
+    assert superpose_weighted(points, same, weights)?.rmsd < 1.0e-4
+}
+
+test "weighted superposition: mismatched, empty, negative and all-zero input is a typed error" {
+    let a: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 2.0, 0.0)]
+    let good: Vec<f64> = [1.0, 2.0, 0.0]
+    assert superpose_weighted(a, a, good)?.rmsd < 1.0e-9
+    let short: Vec<f64> = [1.0, 2.0]
+    assert (try superpose_weighted(a, a, short)) is .Err(_)
+    let negative: Vec<f64> = [1.0, -0.5, 1.0]
+    assert (try superpose_weighted(a, a, negative)) is .Err(_)
+    let zero: Vec<f64> = [0.0, 0.0, 0.0]
+    assert (try superpose_weighted(a, a, zero)) is .Err(_)
+    let not_a_number: Vec<f64> = [1.0, 0.0 / 0.0, 1.0]
+    assert (try superpose_weighted(a, a, not_a_number)) is .Err(_)
+    let none: Vec<Vec3> = []
+    let no_weights: Vec<f64> = []
+    let empty = try superpose_weighted(none, none, no_weights)
+    assert empty is .Err(_)
+}
+
+// ---- searching with tips --------------------------------------------------------------------
+
+/// `site` with a functional tip on every residue, `reach` Å past its CB along `toward`.
+priv fn with_tips(site: Vec<ResidueFrame>, toward: Vec3, reach: f64) -> Vec<ResidueFrame> {
+    [ResidueFrame { tip: r.cb.add(toward.scale(reach / toward.norm())), has_tip: true, ..r.clone() } for r in site]
+}
+
+/// `site` with the tip of residue `seq` swung to the other side of its CB.
+priv fn with_tip_turned(site: Vec<ResidueFrame>, seq: i64) -> Vec<ResidueFrame> {
+    [if r.res_seq == seq { ResidueFrame { tip: r.cb.add(r.cb.sub(r.tip)), ..r.clone() } } else { r.clone() } for r in site]
+}
+
+/// `site` with residue `seq` deposited without its end atoms.
+priv fn with_tip_missing(site: Vec<ResidueFrame>, seq: i64) -> Vec<ResidueFrame> {
+    [if r.res_seq == seq { ResidueFrame { tip: r.cb, has_tip: false, ..r.clone() } } else { r.clone() } for r in site]
+}
+
+test "func: a side chain turned away ranks below the true site though CA and CB are the same" {
+    let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let motion = fixed_motion()
+    let image = build_index([
+        MotifQuery { id: "a_turned", residues: moved_pocket(with_tip_turned(site, 3), motion) },
+        MotifQuery { id: "b_true", residues: moved_pocket(site, motion) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: site.clone() }
+
+    // On CA and CB the two cannot be told apart: both fit exactly, and the id decides.
+    let plain = SearchOptions.new()
+    plain.atoms = .CaCb
+    let blind = search(index, query, plain)?
+    assert blind.hits.len() == 2
+    assert blind.hits[0].structure_id == "a_turned" && blind.hits[0].rmsd < STORED_SLACK
+    assert blind.hits[1].structure_id == "b_true" && blind.hits[1].rmsd < STORED_SLACK
+    assert blind.hits[0].cacb_rmsd == blind.hits[0].rmsd
+
+    // With the tip the true site is first at 0 Å and the turned one pays for its 4.8 Å.
+    let seen = search(index, query, SearchOptions.new())?
+    assert seen.hits.len() == 2
+    assert seen.hits[0].structure_id == "b_true" && seen.hits[0].rmsd < STORED_SLACK
+    let turned = seen.hits[1]
+    assert turned.structure_id == "a_turned"
+    assert turned.rmsd > 0.5
+    assert turned.cacb_rmsd < turned.rmsd
+    assert turned.matches.len() == 4
+    for m in turned.matches {
+        let dev = if m.tip_dev is .Some(d) { d } else { -1.0 }
+        if m.query_label == "A:SER3" { assert dev > 3.0 } else { assert dev >= 0.0 && dev < 2.0 }
+    }
+
+    // A tighter limit drops the turned one; CA and CB alone would have kept it.
+    let tight = SearchOptions.new()
+    tight.max_rmsd = 0.5
+    let kept = search(index, query, tight)?
+    assert kept.hits.len() == 1 && kept.hits[0].structure_id == "b_true"
+    tight.atoms = .CaCb
+    assert search(index, query, tight)?.hits.len() == 2
+
+    // A tip weight of zero is CA and CB.
+    let weightless = SearchOptions.new()
+    weightless.tip_weight = 0.0
+    let flat = search(index, query, weightless)?
+    assert flat.hits.len() == 2 && flat.hits[0].structure_id == "a_turned"
+    assert flat.hits[0].rmsd == blind.hits[0].rmsd && flat.hits[1].rmsd == blind.hits[1].rmsd
+    // A heavier tip makes the turned side chain cost more.
+    let heavy = SearchOptions.new()
+    heavy.tip_weight = 0.6
+    heavy.max_rmsd = 4.0
+    let light = SearchOptions.new()
+    light.tip_weight = 0.2
+    light.max_rmsd = 4.0
+    let heavy_hits = search(index, query, heavy)?
+    let light_hits = search(index, query, light)?
+    assert heavy_hits.hits.len() == 2 && light_hits.hits.len() == 2
+    assert heavy_hits.hits[1].rmsd > light_hits.hits[1].rmsd
+}
+
+test "func: a residue without a tip, in the query or in the structure, is aligned on CA and CB and never dropped" {
+    let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let motion = fixed_motion()
+    let image = build_index([
+        MotifQuery { id: "cut", residues: moved_pocket(with_tip_missing(site, 2), motion) },
+        MotifQuery { id: "whole", residues: moved_pocket(site, motion) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+
+    // The structure lacks a tip the query has.
+    let found = search(index, MotifQuery { id: "query", residues: site.clone() }, SearchOptions.new())?
+    assert found.hits.len() == 2
+    for h in found.hits {
+        assert h.matches.len() == 4 && h.rmsd < STORED_SLACK && h.cacb_rmsd < STORED_SLACK
+        for m in h.matches {
+            let lacking = h.structure_id == "cut" && m.query_label == "A:ASP2"
+            assert (m.tip_dev is .None) == lacking
+            if m.tip_dev is .Some(dev) { assert dev < STORED_SLACK }
+        }
+    }
+
+    // The query lacks a tip the structures have.
+    let asked = search(index, MotifQuery { id: "query", residues: with_tip_missing(site, 4) }, SearchOptions.new())?
+    assert asked.hits.len() == 2
+    for h in asked.hits {
+        assert h.matches.len() == 4 && h.rmsd < STORED_SLACK
+        for m in h.matches {
+            let lacking = m.query_label == "A:LEU4" || (h.structure_id == "cut" && m.query_label == "A:ASP2")
+            assert (m.tip_dev is .None) == lacking
+        }
+    }
+
+    // No tips anywhere: the default search is the CA+CB search, number for number.
+    let bare_image = build_index([MotifQuery { id: "bare", residues: moved_pocket(fixed_site("SER"), motion) }], BuildOptions {})?
+    let bare_index = IndexView.open(bare_image.view_of())?
+    let bare_query = MotifQuery { id: "query", residues: fixed_site("SER") }
+    let by_func = search(bare_index, bare_query, SearchOptions.new())?
+    let plain = SearchOptions.new()
+    plain.atoms = .CaCb
+    let by_cacb = search(bare_index, bare_query, plain)?
+    assert by_func.hits.len() == 1 && by_cacb.hits.len() == 1
+    assert (by_func.hits[0].rmsd - by_cacb.hits[0].rmsd).abs() < 1.0e-9
+    assert (by_func.hits[0].cacb_rmsd - by_cacb.hits[0].rmsd).abs() < 1.0e-9
+}
+
+test "plddt weight: a residue the model is unsure of counts for less, and full confidence changes nothing" {
+    let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let motion = fixed_motion()
+    // The same site with LEU 4 a little out of place: once confidently, once at pLDDT 40.
+    let shifted: Vec<ResidueFrame> = [if r.res_seq == 4 { ResidueFrame { ca: r.ca.add(Vec3.new(0.9, 0.0, 0.0)), cb: r.cb.add(Vec3.new(0.9, 0.0, 0.0)), tip: r.tip.add(Vec3.new(0.9, 0.0, 0.0)), ..r.clone() } } else { r.clone() } for r in site]
+    let unsure: Vec<ResidueFrame> = [if r.res_seq == 4 { ResidueFrame { plddt: 40.0, ..r.clone() } } else { r.clone() } for r in shifted]
+    let image = build_index([
+        MotifQuery { id: "sure", residues: moved_pocket(shifted, motion) },
+        MotifQuery { id: "unsure", residues: moved_pocket(unsure, motion) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: site.clone() }
+
+    let unweighted = search(index, query, SearchOptions.new())?
+    assert unweighted.hits.len() == 2
+    assert (unweighted.hits[0].rmsd - unweighted.hits[1].rmsd).abs() < STORED_SLACK
+    assert unweighted.hits[0].rmsd > 0.2
+
+    let weighted = SearchOptions.new()
+    weighted.plddt_weight = true
+    let report = search(index, query, weighted)?
+    assert report.hits.len() == 2
+    assert report.hits[0].structure_id == "unsure"
+    assert report.hits[1].structure_id == "sure"
+    assert report.hits[0].rmsd < report.hits[1].rmsd - 0.05
+    // Where every residue is at full confidence the weights change nothing.
+    assert (report.hits[1].rmsd - unweighted.hits[0].rmsd).abs() < 1.0e-9
+    // The same on CA and CB alone.
+    weighted.atoms = .CaCb
+    let plain = search(index, query, weighted)?
+    assert plain.hits.len() == 2 && plain.hits[0].structure_id == "unsure"
+    assert plain.hits[0].rmsd < plain.hits[1].rmsd - 0.05
+    assert plain.hits[0].cacb_rmsd > plain.hits[0].rmsd
+}
+
+test "min plddt: a hit that matches a residue below the floor is dropped, and a partial hit may leave that residue out" {
+    let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let motion = fixed_motion()
+    // The same site twice: once at full confidence, once with LEU 4 at pLDDT 40.
+    let unsure: Vec<ResidueFrame> = [if r.res_seq == 4 { ResidueFrame { plddt: 40.0, ..r.clone() } } else { r.clone() } for r in site]
+    let image = build_index([
+        MotifQuery { id: "sure", residues: moved_pocket(site, motion) },
+        MotifQuery { id: "unsure", residues: moved_pocket(unsure, motion) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: site.clone() }
+
+    // No floor, and a floor the unsure residue still clears: both structures are hits.
+    assert search(index, query, SearchOptions.new())?.hits.len() == 2
+    let low = SearchOptions.new()
+    low.min_plddt = 40
+    assert search(index, query, low)?.hits.len() == 2
+
+    // A floor of 50 leaves the confident copy alone and drops the other.
+    let floor = SearchOptions.new()
+    floor.min_plddt = 50
+    let kept = search(index, query, floor)?
+    assert kept.hits.len() == 1 && kept.total_hits == 1
+    assert kept.hits[0].structure_id == "sure"
+    floor.atoms = .CaCb
+    let plain = search(index, query, floor)?
+    assert plain.hits.len() == 1 && plain.hits[0].structure_id == "sure"
+
+    // With partial matching the unsure structure comes back without the residue below the floor.
+    let partial = SearchOptions.new()
+    partial.min_plddt = 50
+    partial.coverage = 0.5
+    let some = search(index, query, partial)?
+    assert some.hits.len() == 2
+    assert some.hits[0].structure_id == "sure" && some.hits[0].matches.len() == site.len()
+    assert some.hits[1].structure_id == "unsure" && some.hits[1].matches.len() < site.len()
+
+    // The floor is a pLDDT: 0 to 100.
+    let wrong = SearchOptions.new()
+    wrong.min_plddt = 101
+    let over: Option<SearchReport> = try search(index, query, wrong)
+    assert over is .None
+    assert (try plddt_floor(101)) is .Err(_)
+    assert plddt_floor(100)? == 100 && plddt_floor(0)? == 0
+}

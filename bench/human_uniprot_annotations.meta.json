@@ -1,0 +1,41 @@
+{
+  "about": "UniProtKB annotations of the reviewed human proteins; written by bench/fetch_human_uniprot.py",
+  "query": "(organism_id:9606) AND (reviewed:true)",
+  "fields": [
+    "accession",
+    "reviewed",
+    "id",
+    "gene_primary",
+    "protein_name",
+    "length",
+    "ec",
+    "protein_families",
+    "keyword",
+    "ft_zn_fing",
+    "ft_act_site",
+    "xref_merops",
+    "xref_pfam"
+  ],
+  "columns": [
+    "Entry",
+    "Reviewed",
+    "Entry Name",
+    "Gene Names (primary)",
+    "Protein names",
+    "Length",
+    "EC number",
+    "Protein families",
+    "Keywords",
+    "Zinc finger",
+    "Active site",
+    "MEROPS",
+    "Pfam"
+  ],
+  "url": "https://rest.uniprot.org/uniprotkb/stream?format=tsv&query=%28organism_id%3A9606%29+AND+%28reviewed%3Atrue%29&fields=accession%2Creviewed%2Cid%2Cgene_primary%2Cprotein_name%2Clength%2Cec%2Cprotein_families%2Ckeyword%2Cft_zn_fing%2Cft_act_site%2Cxref_merops%2Cxref_pfam",
+  "uniprot_release": "2026_04",
+  "uniprot_release_date": "04-November-2026",
+  "fetched": "2026-12-27",
+  "rows": 20429,
+  "bytes": 8566825,
+  "sha256": "1386fd5b24af4ae33431505c2148f0310b07d58fc7037f01443316be61a4b3cb"
+}

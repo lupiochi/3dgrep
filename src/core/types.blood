@@ -151,6 +151,16 @@ pub fn aa_letter(aa: u8) -> u8 {
     if aa < 20 { AA_LETTERS.byte(aa.to_u64()) } else { 'X' }
 }
 
+priv const AA_NAMES: str = "ALACYSASPGLUPHEGLYHISILELYSLEUMETASNPROGLNARGSERTHRVALTRPTYR"
+
+/// The three-letter name of amino-acid index `aa`: `ALA` for 0. `UNK` for anything past the
+/// twenty. A residue indexed under another name (`MSE` counted as methionine) keeps that name
+/// elsewhere; this is the name the index does not need to store.
+pub fn aa_name(aa: u8) -> str {
+    if aa >= 20 { return "UNK" }
+    text_range(AA_NAMES, aa.to_u64() * 3, aa.to_u64() * 3 + 3)
+}
+
 /// Physicochemical groups: a partition of the 20 amino acids used by group-level keys.
 pub const GROUP_HYDROPHOBIC: u8 = 0
 pub const GROUP_AROMATIC: u8 = 1
@@ -186,10 +196,13 @@ pub struct AtomRecord {
     /// Insertion code, or a space when there is none.
     pub ins_code: u8,
     pub pos: Vec3,
+    /// The temperature factor column (`B_iso_or_equiv`): the per-residue pLDDT in a predicted
+    /// model. None when the file has no such column or the field is not a number.
+    pub b_iso: Option<f64> = .None,
 }
 
-/// One amino-acid residue reduced to its backbone frame plus CB. A glycine (or a residue whose
-/// CB is missing) carries a virtual CB built from ideal tetrahedral geometry.
+/// One amino-acid residue reduced to its backbone frame, CB and functional tip. A glycine (or a
+/// residue whose CB is missing) carries a virtual CB built from ideal tetrahedral geometry.
 pub struct ResidueFrame {
     pub chain: str,
     pub res_seq: i64,
@@ -203,6 +216,29 @@ pub struct ResidueFrame {
     pub o: Vec3,
     pub cb: Vec3,
     pub virtual_cb: bool,
+    /// The functional tip `F`: one point for the chemistry at the end of the side chain
+    /// (`functional_tip` in `cif.blood`). Equal to `cb` when `has_tip` is false.
+    pub tip: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    /// False for glycine, for a residue of unknown type and for one deposited without the atoms
+    /// its tip is built from: such a residue is aligned on CA and CB alone.
+    pub has_tip: bool = false,
+    /// The CA atom's temperature factor held to 0..100: the pLDDT of a predicted model. 100 when
+    /// the file gives none.
+    pub plddt: f64 = 100.0,
+}
+
+/// The functional tip of one residue as alignment sees it, kept beside its `Site`.
+@derive(Copy, Show)
+pub struct Tip {
+    /// The tip, or the CB when `present` is false.
+    pub at: Vec3,
+    pub present: bool,
+    /// pLDDT in 0..100 (see `ResidueFrame.plddt`).
+    pub plddt: f64,
+}
+
+pub fn Tip.of(r: ResidueFrame) -> Tip {
+    Tip { at: if r.has_tip { r.tip } else { r.cb }, present: r.has_tip, plddt: r.plddt }
 }
 
 /// The bytes `from..to` of `s` as text. Text taken from files, paths and the command line may
@@ -253,7 +289,7 @@ pub struct MotifQuery {
     pub residues: Vec<ResidueFrame>,
 }
 
-/// The 64-bit key of one residue triplet. See `geom_hash.blood` for the bit layout.
+/// The key of one residue triplet: 40 bits in a `u64`. See `geom_hash.blood` for the layout.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub struct TripletKey {
     pub bits: u64,
@@ -272,6 +308,9 @@ pub struct MatchedResidue {
     pub query_cb: Vec3,
     pub hit_ca: Vec3,
     pub hit_cb: Vec3,
+    /// How far apart the two functional tips are after superposition, in Å; none when either
+    /// residue has no tip.
+    pub tip_dev: Option<f64> = .None,
 }
 
 /// One structure that contains the query motif.
@@ -279,8 +318,16 @@ pub struct MotifHit {
     pub structure_id: str,
     /// The file the structure was indexed from, as the indexer was given it; empty when unknown.
     pub source: str = "",
-    /// CA+CB RMSD in Å after optimal proper-rotation superposition.
+    /// RMSD in Å after optimal proper-rotation superposition, over the atoms the search aligned:
+    /// CA, CB and functional tip with their weights (`AlignAtoms.Func`), or CA and CB alone.
     pub rmsd: f64,
+    /// CA+CB RMSD in Å of the same residue pairs under their own best CA+CB superposition.
+    pub cacb_rmsd: f64 = 0.0,
+    /// What hits are ranked by when partial matches are calibrated (`Partial.Auto`): `rmsd` plus
+    /// a penalty for every query residue left unmatched. Equal to `rmsd` for a full match.
+    pub eff_rmsd: f64 = 0.0,
+    /// How many residues the query has.
+    pub query_residues: u64 = 0,
     /// Largest single-atom deviation in Å after superposition.
     pub max_dist_dev: f64,
     /// Share of the query's residues matched with the same amino acid.

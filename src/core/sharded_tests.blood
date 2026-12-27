@@ -1,0 +1,300 @@
+namespace grep3d
+
+// The sharded index against the reference it replaced: stage 1 (votes from the key lists) and
+// stage 2 (seeds found in the decoded residue table) must report exactly what hashing every
+// triplet of every structure reports.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// `pocket` with every residue turned into one of five amino acids (His, Asp, Ser, Thr, Glu):
+/// with so few to choose from, a motif has many places to match, and Ser and Thr share a group.
+priv fn with_few_types(pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
+    let kinds: [u8; 5] = [6, 2, 15, 16, 3]
+    [ResidueFrame { res_name: aa_name(kinds[r.aa.to_u64() % 5]), aa: kinds[r.aa.to_u64() % 5], ..r.clone() } for r in pocket]
+}
+
+/// The first three residues of `pocket` whose CA-CA distances all lie in `[lo, hi]`, by
+/// position; empty when there are none.
+priv fn first_triple_within(pocket: [ResidueFrame], lo: f64, hi: f64) -> Vec<u64> {
+    let n = pocket.len
+    for x in 0..n {
+        for y in (x + 1)..n {
+            let xy = pocket[x].ca.dist(pocket[y].ca)
+            if xy < lo || xy > hi { continue }
+            for z in (y + 1)..n {
+                let xz = pocket[x].ca.dist(pocket[z].ca)
+                let yz = pocket[y].ca.dist(pocket[z].ca)
+                if xz >= lo && xz <= hi && yz >= lo && yz <= hi { return [x, y, z] }
+            }
+        }
+    }
+    []
+}
+
+/// The first way two reports differ, or nothing when they are the same report: the same
+/// counters and, hit for hit, the same structure, residues and numbers to the last bit.
+priv fn report_difference(a: SearchReport, b: SearchReport) -> str {
+    if a.total_hits != b.total_hits { return "total hits ${a.total_hits} and ${b.total_hits}" }
+    if a.hits.len() != b.hits.len() { return "hits listed ${a.hits.len()} and ${b.hits.len()}" }
+    if a.probes != b.probes { return "probes ${a.probes} and ${b.probes}" }
+    if a.seeds != b.seeds { return "seeds ${a.seeds} and ${b.seeds}" }
+    if a.voted_structures != b.voted_structures { return "voted structures ${a.voted_structures} and ${b.voted_structures}" }
+    if a.candidates != b.candidates { return "candidates ${a.candidates} and ${b.candidates}" }
+    if a.truncated != b.truncated { return "truncated" }
+    for i in 0..a.hits.len() {
+        let x = a.hits[i]
+        let y = b.hits[i]
+        if x.structure_id != y.structure_id { return "hit $i: structure ${x.structure_id} and ${y.structure_id}" }
+        if x.rmsd != y.rmsd { return "hit $i: rmsd ${x.rmsd} and ${y.rmsd}" }
+        if x.cacb_rmsd != y.cacb_rmsd { return "hit $i: cacb rmsd" }
+        if x.eff_rmsd != y.eff_rmsd { return "hit $i: effective rmsd" }
+        if x.max_dist_dev != y.max_dist_dev { return "hit $i: largest deviation" }
+        if x.votes != y.votes { return "hit $i: votes ${x.votes} and ${y.votes}" }
+        if x.zscore != y.zscore { return "hit $i: z-score" }
+        if x.idf != y.idf { return "hit $i: specificity ${x.idf} and ${y.idf}" }
+        if x.score != y.score { return "hit $i: score" }
+        if x.seq_identity != y.seq_identity || x.target_residues != y.target_residues || x.query_residues != y.query_residues { return "hit $i: counts" }
+        if x.matches.len() != y.matches.len() { return "hit $i: residues matched" }
+        for j in 0..x.matches.len() {
+            let m = x.matches[j]
+            let o = y.matches[j]
+            if m.query_label != o.query_label || m.hit_label != o.hit_label { return "hit $i: ${m.query_label} on ${m.hit_label} and on ${o.hit_label}" }
+            if m.tip_dev != o.tip_dev { return "hit $i: tip deviation" }
+            if m.hit_ca.dist(o.hit_ca) != 0.0 || m.query_ca.dist(o.query_ca) != 0.0 { return "hit $i: coordinates" }
+        }
+    }
+    ""
+}
+
+// ---- equivalence ----------------------------------------------------------------------------
+
+// Native (a seed, not a tape parameter) for the same reason as the search tests.
+test "equivalence: on CA and CB the sharded index gives the hits and RMSDs of direct triangle indexing, for triads and partial pockets" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let count = t.uint_span(3, 5)
+    let structures: Vec<MotifQuery> = []
+    for i in 0..count {
+        let size = t.uint_span(12, 34)
+        structures.push(MotifQuery { id: "s$i", residues: with_few_types(gen_pocket(mut t, size, 4)) })
+    }
+    let home = structures[0].residues.clone()
+    let triple = first_triple_within(home, DEFAULT_MIN_DIST + 0.7, DEFAULT_MAX_DIST - 0.7)
+    if triple.len() == 0 { return }
+    // A second, noisy copy of the first structure somewhere else, so there is more to find than
+    // the place the query was cut from.
+    structures.push(MotifQuery { id: "twin", residues: moved_pocket(jittered_pocket(mut t, home, 0.20), gen_rigid(mut t)) })
+    let image = build_index(structures, BuildOptions { groups: true })?
+    let index = IndexView.open(image.view_of())?
+
+    // A three-residue triad, and a pocket around it: the triad plus what lies within 9 Å of its
+    // first residue, eight residues at the most, moved and with 0.15 Å of noise.
+    let triad: Vec<ResidueFrame> = [home[i].clone() for i in triple]
+    let around: Vec<ResidueFrame> = triad.clone()
+    for i in 0..home.len() {
+        if around.len() >= 8 { break }
+        if i == triple[0] || i == triple[1] || i == triple[2] { continue }
+        if home[i].ca.dist(home[triple[0]].ca) <= 9.0 { around.push(home[i].clone()) }
+    }
+    let pocket = moved_pocket(jittered_pocket(mut t, around, 0.15), gen_rigid(mut t))
+    let triad_query = MotifQuery { id: "triad", residues: moved_pocket(triad, gen_rigid(mut t)) }
+    let pocket_query = MotifQuery { id: "pocket", residues: pocket }
+
+    let tolerances: [f64; 3] = [0.5, 1.25, 2.0]
+    let found_triad: u64 = 0
+    let found_pocket: u64 = 0
+    for tolerance in tolerances {
+        for by_group in 0..2 {
+            let opts = SearchOptions.new()
+            opts.atoms = .CaCb
+            opts.tolerance = tolerance
+            opts.max_hits = 400
+            if by_group == 1 { opts.mode = .Group }
+
+            // The whole triad.
+            let fast = search(index, triad_query, opts)?
+            let slow = search_by(index, triad_query, opts, true)?
+            assert report_difference(fast, slow) == ""
+            found_triad += fast.total_hits
+            for h in fast.hits { assert h.cacb_rmsd == h.rmsd && h.eff_rmsd == h.rmsd && h.matches.len() == 3 }
+
+            // The pocket, whole and with half of it allowed to be missing.
+            let shares: [f64; 2] = [1.0, 0.5]
+            for share in shares {
+                opts.coverage = share
+                let quick = search(index, pocket_query, opts)?
+                let reference = search_by(index, pocket_query, opts, true)?
+                assert report_difference(quick, reference) == ""
+                found_pocket += quick.total_hits
+            }
+            // By score instead of by RMSD: the same hits in the same other order.
+            opts.sort = .Score
+            assert report_difference(search(index, pocket_query, opts)?, search_by(index, pocket_query, opts, true)?) == ""
+        }
+    }
+    // The triad was cut from a structure of the index: it is found there at every setting, and
+    // the pocket's own residues are found at the two wider tolerances.
+    assert found_triad >= 6
+    assert found_pocket >= 4
+
+    // The default alignment (functional tips) and calibrated partial matching go through the
+    // same two stages: they agree with the reference as well.
+    let usual = SearchOptions.new()
+    usual.max_hits = 400
+    assert report_difference(search(index, triad_query, usual)?, search_by(index, triad_query, usual, true)?) == ""
+    usual.adaptive = true
+    assert report_difference(search(index, pocket_query, usual)?, search_by(index, pocket_query, usual, true)?) == ""
+    usual.plddt_weight = true
+    assert report_difference(search(index, pocket_query, usual)?, search_by(index, pocket_query, usual, true)?) == ""
+}
+
+test "equivalence: a seed limit cuts both searches at the same seed" {
+    let site = six_site()
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "c$i", residues: site.clone() } for i in 0..6]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: site }
+    let opts = SearchOptions.new()
+    opts.atoms = .CaCb
+    let all = search(index, query, opts)?
+    assert all.total_hits == 6 && !all.truncated
+    assert report_difference(all, search_by(index, query, opts, true)?) == ""
+    opts.max_seeds = all.seeds / 2 + 3
+    let cut = search(index, query, opts)?
+    assert cut.truncated && cut.seeds == opts.max_seeds
+    // The reference stops at the same seed with the same hits. Its specificity is counted over
+    // the structures it reached before stopping, the index's over all that hold the key, so
+    // that one number (and the score made from it) is left out of the comparison here.
+    let reference = search_by(index, query, opts, true)?
+    assert reference.truncated && reference.seeds == cut.seeds && reference.candidates == cut.candidates
+    assert reference.total_hits == cut.total_hits && cut.total_hits >= 1 && cut.total_hits < 6
+    for i in 0..cut.hits.len() {
+        assert same_hit(cut.hits[i], reference.hits[i], 0.0)
+        assert cut.hits[i].votes == reference.hits[i].votes
+    }
+}
+
+// ---- the residue table ----------------------------------------------------------------------
+
+test "index: stored coordinates are within 0.005 Å for a protein and never wrap for a complex of any size" (seed: u64, mut t: std.Tape) {
+    let extents: [f64; 6] = [8.0, 45.0, 150.0, 300.0, 3000.0, 40000.0]
+    for extent in extents {
+        // Twelve residues in a box `extent` across, somewhere far from the origin, two of them in
+        // opposite corners so the box is filled.
+        let centre = Vec3.new(gen_unit(mut t) * 9000.0, gen_unit(mut t) * 9000.0, gen_unit(mut t) * 9000.0)
+        let residues: Vec<ResidueFrame> = []
+        for i in 0..12 {
+            let at = if i == 0 { Vec3.new(-0.5, -0.5, -0.5) } else if i == 1 { Vec3.new(0.5, 0.5, 0.5) } else { Vec3.new(gen_unit(mut t) * 0.5, gen_unit(mut t) * 0.5, gen_unit(mut t) * 0.5) }
+            let r = placed_frame(aa_name(t.pick(20).to_u8()), i.to_i64() + 1, centre.add(at.scale(extent)), gen_direction(mut t))
+            let tipped = t.pick(3) != 0
+            residues.push(ResidueFrame { tip: if tipped { r.cb.add(gen_direction(mut t).scale(2.5)) } else { r.cb }, has_tip: tipped, ..r })
+        }
+        let fit = Quantizer.fit(residues)
+        // A step never smaller than the floor, and 32767 of them reach every atom.
+        assert fit.scale >= QUANT_STEP
+        for r in residues {
+            let points: [Vec3; 3] = [r.ca, r.cb, r.tip]
+            for p in points {
+                assert (p.x - fit.origin.x).abs() <= fit.scale * 32767.0
+                assert (p.y - fit.origin.y).abs() <= fit.scale * 32767.0
+                assert (p.z - fit.origin.z).abs() <= fit.scale * 32767.0
+            }
+        }
+        // 0.005 Å a step at about 327 Å across; a protein of ordinary size is far inside that.
+        if extent <= 300.0 { assert fit.scale < 0.005 }
+        if extent <= 45.0 { assert fit.scale < 0.001 }
+
+        let image = build_index([MotifQuery { id: "x", residues: residues.clone() }], BuildOptions {})?
+        let view = IndexView.open(image.view_of())?
+        let stored = view.quantizer(0)?
+        assert stored.scale == fit.scale && stored.origin.dist(fit.origin) == 0.0
+        let sites: Vec<Site> = []
+        let tips: Vec<Tip> = []
+        view.load_structure(0, mut sites, mut tips)?
+        assert sites.len() == 12
+        // Half a step on each axis at the most: 0.87 of a step in all.
+        let worst = fit.scale * 0.8661
+        for i in 0..12 {
+            let r = residues[i]
+            assert sites[i].ca.dist(r.ca) <= worst
+            assert sites[i].cb.dist(r.cb) <= worst
+            assert tips[i].present == r.has_tip
+            assert tips[i].at.dist(if r.has_tip { r.tip } else { r.cb }) <= worst
+            if extent <= 300.0 {
+                assert sites[i].ca.dist(r.ca) < 0.005 && sites[i].cb.dist(r.cb) < 0.005 && tips[i].at.dist(r.tip) < 0.005
+            }
+        }
+    }
+}
+
+test "index: chains, odd residue names, insertion codes, negative numbers, tips and pLDDT come back as they went in" {
+    let base = fixed_site("SER")
+    let residues: Vec<ResidueFrame> = [
+        ResidueFrame { chain: "AAA", res_seq: -5, plddt: 87.4, has_tip: true, tip: Vec3.new(1.0, 2.0, 3.0), ..base[0].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 0, ins_code: 'B', res_name: "MSE", aa: aa_index("MSE"), plddt: 0.0, ..base[1].clone() },
+        ResidueFrame { chain: "b", res_seq: 8_388_607, res_name: "XYZ", aa: AA_UNKNOWN, virtual_cb: true, plddt: 49.5, ..base[2].clone() },
+        ResidueFrame { chain: "b", res_seq: -8_388_607, plddt: 250.0, ..base[3].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 12, ins_code: 'A', res_name: "SEC", aa: aa_index("SEC"), plddt: 62.5, ..base[0].clone() },
+    ]
+    let image = build_index([
+        MotifQuery { id: "first", residues: fixed_site("THR") },
+        MotifQuery { id: "odd", residues: residues.clone() },
+    ], BuildOptions {})?
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == 2 && view.n_residues == 9
+    let range = view.structure_residues(1)?
+    assert range.from == 4 && range.to == 9
+    let labels: Vec<str> = []
+    for i in 0..5 { labels.push(view.residue_label(range.from + i)?) }
+    for i in 0..5 { assert labels[i] == residues[i].label() }
+    assert labels[0] == "AAA:HIS-5"
+    assert labels[1] == "AAA:MSE0B"
+    assert labels[2] == "b:XYZ8388607"
+    assert labels[3] == "b:LEU-8388607"
+    assert labels[4] == "AAA:SEC12A"
+    // The first structure's labels are untouched by its neighbour's odd names.
+    assert view.residue_label(2)? == "A:THR3"
+
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(1, mut sites, mut tips)?
+    assert sites[1].aa == 10 && sites[2].aa == AA_UNKNOWN && sites[4].aa == 1
+    assert tips[0].present && tips[0].at.dist(Vec3.new(1.0, 2.0, 3.0)) < 0.005
+    assert !tips[1].present && tips[1].at.dist(sites[1].cb) == 0.0
+    // pLDDT to the nearest whole number, held to 0..100.
+    assert tips[0].plddt == 87.0 && tips[1].plddt == 0.0 && tips[2].plddt == 50.0 && tips[3].plddt == 100.0 && tips[4].plddt == 63.0
+
+    // A residue number past 24 bits is refused, not folded.
+    let too_far: Vec<ResidueFrame> = [ResidueFrame { res_seq: 8_388_608, ..base[0].clone() }]
+    let refused = try hash_structure("far", too_far, BuildOptions {})
+    assert refused is .Err(_)
+}
+
+test "index: a key lists each structure once however many of its triplets share the key, and the lists are delta-coded bytes" {
+    // 300 structures that all hold the same site: every key lists all 300, in order.
+    let site = fixed_site("SER")
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "s${1000 + i}", residues: site.clone() } for i in 0..300]
+    let image = build_index(structures, BuildOptions {})?
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == 300
+    // Four triplets of four different residues: four keys, 1200 postings, one byte each (every
+    // gap is 1), against 300 structures of 4 residues at 24 bytes.
+    assert view.n_keys == 4 && view.n_postings == 1200 && view.n_triplets == 1200
+    let layout = view.layout()
+    assert layout.residue_table >= 300 * 4 * RESIDUE_ROW
+    assert layout.postings <= 1200 + 4 * 2
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(7, mut sites, mut tips)?
+    let triplets: Vec<Triplet> = []
+    enumerate_triplets(sites, .Exact, envelope_min(DEFAULT_MIN_DIST), envelope_max(DEFAULT_MAX_DIST), mut triplets)
+    assert triplets.len() == 4
+    let holders: Vec<u32> = []
+    for tr in triplets {
+        view.key_structures(tr.key, mut holders)?
+        assert holders.len() == 300
+        for i in 0..300 { assert holders[i].to_u64() == i }
+        // The key's shard is the top byte of its 40 bits, the rest is what the shard lists.
+        assert tr.key.shard() == tr.key.bits >> 32 && tr.key.shard() < 256
+        assert tr.key.local().to_u64() == tr.key.bits & 0xffff_ffff
+    }
+}

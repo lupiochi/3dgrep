@@ -1,0 +1,442 @@
+/// `3dgrep audit-split`: do the binding sites of a test set recur in the training set?
+///
+/// A machine-learning split is usually made by sequence identity or by global fold. Neither
+/// says whether the site a model is asked about, the residues around a ligand or a catalytic
+/// site, was already shown to it in training: two proteins of unrelated sequence can hold the
+/// same site. This file answers that for one test structure at a time. Every site of the
+/// structure is searched as a motif in an index of the training set, and the site counts as
+/// leaked when a training structure holds enough of it in the same 3D arrangement.
+///
+/// Nothing here touches a file: `audit_structure` takes a parsed structure and an index image,
+/// so the same code runs on a worker of the command line and inside an MCP tool call.
+namespace grep3d
+
+/// The smallest share of a site's residues a training structure must match for the site to
+/// count as leaked, when none is given: half of them.
+pub const AUDIT_COVERAGE: f64 = 0.5
+/// The fewest residues a site must have to be audited, when none is given. Three residues in
+/// one arrangement recur by chance across any large set of proteins.
+pub const AUDIT_MIN_RESIDUES: u64 = 4
+/// The fewest residues a training structure must match for a site to count as leaked, when
+/// none is given (a site smaller than this must be matched whole). Half of a six-residue
+/// pocket is three residues, and three residues prove nothing. Four is permissive: on the
+/// 1,000-structure study of `bench/SPLIT_LEAKAGE.md`, about 15% of ligand pockets still find
+/// a match of four or five residues in training structures of another fold, against under
+/// 1% at six.
+pub const AUDIT_MIN_MATCHED: u64 = 4
+/// The fewest atoms a ligand must have for its pocket to be audited when ligands are found
+/// automatically: lone ions and the smallest solvent molecules are not ligands of interest.
+pub const AUDIT_MIN_LIGAND_ATOMS: u64 = 6
+/// How many hits of a site's search are looked through for a training structure that has the
+/// test structure's own id.
+pub const AUDIT_HITS_READ: u64 = 50
+
+/// HET ids that are never a ligand of interest when ligands are found automatically: water,
+/// cryoprotectants, precipitants, buffers, reducing agents and the sugars of glycosylation.
+/// Naming one of them with `--ligand` audits it all the same.
+pub const AUDIT_ADDITIVES: str = " HOH WAT DOD GOL EDO PEG PGE PG4 1PE 2PE P6G PE4 15P MPD MRD TRS MES EPE BTB DMS ACT ACY FMT SO4 PO4 NO3 IPA EOH BME DTT IMD CIT NAG MAN BMA FUC "
+
+/// A site named by hand: residues of one test structure.
+pub struct NamedSite {
+    /// The id of the test structure: its file name without folders and extension.
+    pub structure: str,
+    /// What the site is called in the report.
+    pub name: str,
+    /// The residues, as `3dgrep query --residues` takes them.
+    pub selectors: str,
+}
+
+/// What is audited and how a site is matched.
+pub struct AuditPlan {
+    /// Sites named by hand. When there are any, only they are audited.
+    pub named: Vec<NamedSite> = [],
+    /// Without named sites: the one ligand whose pocket is audited, or none for the pocket of
+    /// every ligand `ligand_ids` finds.
+    pub ligand: Option<str> = .None,
+    /// Residues with an atom this close to a ligand form its pocket, in Å.
+    pub radius: f64 = DEFAULT_POCKET_RADIUS,
+    pub min_ligand_atoms: u64 = AUDIT_MIN_LIGAND_ATOMS,
+    /// Sites of fewer residues are left out and counted.
+    pub min_residues: u64 = AUDIT_MIN_RESIDUES,
+    /// A match of fewer residues than this does not make a site leaked, whatever share of the
+    /// site it is; a site smaller than this must be matched whole.
+    pub min_matched: u64 = AUDIT_MIN_MATCHED,
+    /// How a site is searched in the training index. Its `coverage` is the share of a site a
+    /// training structure must match for the site to count as leaked.
+    pub search: SearchOptions,
+}
+
+/// The search a site is audited with unless the caller says otherwise: exact amino acids, CA,
+/// CB and functional tip under 1.5 Å, at least `AUDIT_COVERAGE` of the site.
+pub fn audit_search_options() -> SearchOptions {
+    let opts = SearchOptions.new()
+    opts.coverage = AUDIT_COVERAGE
+    opts.adaptive = false
+    opts.max_hits = AUDIT_HITS_READ
+    opts
+}
+
+/// What the audit found for one site of one test structure.
+@derive(std.Json)
+pub struct SiteAudit {
+    /// The test structure.
+    pub structure: str,
+    /// The ligand's HET id, or the name of a site named by hand.
+    pub site: str,
+    /// The residues of the site.
+    pub residues: Vec<str>,
+    /// True when a training structure matched the share of the site the audit asks for.
+    pub leaked: bool,
+    /// The training structure that matched most of the site (lowest RMSD among equals); empty
+    /// when none matched.
+    pub train: str,
+    /// How many of the site's residues that structure matched.
+    pub matched: u64,
+    /// RMSD of that match over the aligned atoms, in Å.
+    pub rmsd: f64,
+    /// Share of the site's residues matched with the same amino acid.
+    pub seq_identity: f64,
+    /// How many training structures matched.
+    pub train_hits: u64,
+    /// True when one of them has the test structure's own id: the structure itself is in the
+    /// training set.
+    pub same_id: bool,
+    /// True when the search stopped at its seed limit: a `leaked` of false then means "not
+    /// found among what was looked at", not "not there".
+    pub incomplete: bool,
+}
+
+/// What the audit found for one test structure.
+pub struct FileAudit {
+    pub id: str,
+    pub sites: Vec<SiteAudit>,
+    /// One line per site that was not audited, saying why.
+    pub left_out: Vec<str>,
+}
+
+priv fn ascii_folded(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// True when `a` and `b` are the same text, ASCII letters compared without case.
+pub fn same_id_text(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_folded(a.byte(i)) != ascii_folded(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// True when `het_id` is on the list of additives (`AUDIT_ADDITIVES`).
+pub fn is_additive(het_id: str) -> bool {
+    het_id.len() > 0 && AUDIT_ADDITIVES.contains(" $het_id ")
+}
+
+priv fn same_group(a: AtomRecord, b: AtomRecord) -> bool {
+    a.res_seq == b.res_seq && a.ins_code == b.ins_code && a.chain == b.chain && a.res_name == b.res_name
+}
+
+/// The HET ids of the ligands of `structure` whose pockets are audited, in file order, each
+/// once. A ligand is a run of `HETATM` records of one residue that has at least `min_atoms`
+/// atoms, is not an additive and is not a modified amino acid (a group with `N`, `CA` and `C`
+/// atoms is part of a chain). Of several copies of a ligand the first in the file decides,
+/// because that is the copy `extract_pocket_around_ligand` takes the pocket of.
+pub fn ligand_ids(structure: Structure, min_atoms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    let from: u64 = 0
+    while from < structure.atoms.len() {
+        let to = from + 1
+        while to < structure.atoms.len() && same_group(structure.atoms[from], structure.atoms[to]) { to += 1 }
+        let head = structure.atoms[from]
+        if head.hetatm && !seen.contains(head.res_name) {
+            seen.push(head.res_name.clone())
+            let backbone: u64 = 0
+            for i in from..to {
+                let name = structure.atoms[i].name
+                if name == "N" || name == "CA" || name == "C" { backbone += 1 }
+            }
+            if to - from >= min_atoms && backbone < 3 && !is_additive(head.res_name) {
+                out.push(head.res_name.clone())
+            }
+        }
+        from = to
+    }
+    out
+}
+
+/// One line of a sites file: `STRUCTURE RESIDUES [NAME]`, fields separated by blanks or tabs,
+/// residues separated by commas. Empty lines and lines that start with `#` give nothing.
+pub fn parse_site_line(line: str, number: u64) -> Option<NamedSite> fails { QueryError } {
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= line.len() {
+        let gap = i == line.len() || line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r'
+        if gap {
+            if i > start { fields.push(text_range(line, start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if fields.len() == 0 || fields[0].starts_with("#") { return .None }
+    if fields.len() < 2 || fields.len() > 3 {
+        fail QueryError { why: "sites file, line $number: expected STRUCTURE RESIDUES [NAME], for example 1sgt A:57,A:102,A:195 triad" }
+    }
+    let _checked = try { parse_selectors(fields[1])? } catch {
+        QueryError { why } => fail QueryError { why: "sites file, line $number: $why" },
+    }
+    let name: str = if fields.len() == 3 { fields[2].clone() } else { "site" }
+    .Some(NamedSite { structure: fields[0].clone(), name, selectors: fields[1].clone() })
+}
+
+/// The sites a sites file names. See `parse_site_line` for a line.
+pub fn parse_sites(text: str) -> Vec<NamedSite> fails { QueryError } {
+    let out: Vec<NamedSite> = []
+    let start: u64 = 0
+    let number: u64 = 1
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            if parse_site_line(text_range(text, start, i), number)? is .Some(site) { out.push(site) }
+            start = i + 1
+            number += 1
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        fail QueryError { why: "the sites file names no site" }
+    }
+    out
+}
+
+/// A site waiting to be searched.
+priv struct SiteAsked {
+    name: str,
+    residues: Vec<ResidueFrame>,
+}
+
+/// The sites of `structure` under `plan`. A site that cannot be built (a named residue that is
+/// not there, a ligand with no residue near it) goes to `left_out` with the reason.
+priv fn audit_sites_of(structure: Structure, plan: AuditPlan, mut left_out: Vec<str>) -> Vec<SiteAsked> {
+    let out: Vec<SiteAsked> = []
+    if plan.named.len() > 0 {
+        for site in plan.named {
+            if !same_id_text(site.structure, structure.id) { continue }
+            let picked = try {
+                let selectors = parse_selectors(site.selectors)?
+                select_residues(structure, selectors)?
+            } catch {
+                QueryError { why } => {
+                    left_out.push("${structure.id} ${site.name}: $why")
+                    continue
+                },
+            }
+            out.push(SiteAsked { name: site.name.clone(), residues: picked })
+        }
+        return out
+    }
+    let ligands: Vec<str> = match plan.ligand {
+        .Some(het_id) => [het_id.clone()],
+        .None => ligand_ids(structure, plan.min_ligand_atoms),
+    }
+    for het_id in ligands {
+        let pocket = try { extract_pocket_around_ligand(structure, het_id, plan.radius)? } catch {
+            PocketError { why } => {
+                // A structure without the one ligand asked for has no site; that is not news.
+                if plan.ligand is .None { left_out.push("${structure.id} $het_id: $why") }
+                continue
+            },
+        }
+        out.push(SiteAsked { name: het_id.clone(), residues: pocket })
+    }
+    out
+}
+
+/// The share of an `n`-residue site a training structure must match under `plan`: the plan's
+/// coverage, raised as far as `plan.min_matched` residues ask for.
+pub fn site_coverage(n: u64, plan: AuditPlan) -> f64 {
+    if n == 0 { return 1.0 }
+    let floor = if plan.min_matched >= n { 1.0 } else { plan.min_matched.to_f64() / n.to_f64() }
+    if floor > plan.search.coverage { floor } else { plan.search.coverage }
+}
+
+/// Audits one test structure against the training index: finds its sites under `plan`,
+/// searches each in `index` and says whether a training structure holds it.
+pub fn audit_structure(index: IndexView, structure: Structure, plan: AuditPlan) -> FileAudit {
+    let found = FileAudit { id: structure.id.clone(), sites: [], left_out: [] }
+    let asked = audit_sites_of(structure, plan, mut found.left_out)
+    for site in move asked {
+        if site.residues.len() < plan.min_residues {
+            found.left_out.push("${structure.id} ${site.name}: ${site.residues.len()} residues, fewer than ${plan.min_residues}")
+            continue
+        }
+        let labels: Vec<str> = [r.label() for r in site.residues]
+        let opts = plan.search
+        opts.coverage = site_coverage(site.residues.len(), plan)
+        let query = MotifQuery { id: structure.id.clone(), residues: site.residues }
+        let report = try { search(index, query, opts)? } catch {
+            QueryError { why } => {
+                found.left_out.push("${structure.id} ${site.name}: $why")
+                continue
+            },
+            IndexError { why } => {
+                found.left_out.push("${structure.id} ${site.name}: $why")
+                continue
+            },
+        }
+        let row = SiteAudit { structure: structure.id.clone(), site: site.name.clone(), residues: labels, leaked: false, train: "", matched: 0, rmsd: 0.0, seq_identity: 0.0, train_hits: report.total_hits, same_id: false, incomplete: report.truncated }
+        if report.hits.len() > 0 {
+            let best = report.hits[0]
+            row.leaked = true
+            row.train = best.structure_id.clone()
+            row.matched = best.matches.len()
+            row.rmsd = best.rmsd
+            row.seq_identity = best.seq_identity
+            for hit in report.hits {
+                if same_id_text(hit.structure_id, structure.id) { row.same_id = true }
+            }
+        }
+        found.sites.push(row)
+    }
+    found
+}
+
+/// The whole audit in numbers.
+@derive(Show, std.Json)
+pub struct AuditSummary {
+    /// Test structures read.
+    pub test_structures: u64,
+    /// Of them, those with at least one audited site.
+    pub structures_with_sites: u64,
+    /// Sites audited.
+    pub sites: u64,
+    /// Sites a training structure matched.
+    pub leaked_sites: u64,
+    /// Of them, sites a training structure matched residue for residue.
+    pub fully_matched_sites: u64,
+    /// Test structures with at least one leaked site.
+    pub leaked_structures: u64,
+    /// Sites matched by a training structure with the test structure's own id.
+    pub same_id_sites: u64,
+    /// Sites whose search stopped at its seed limit and found nothing: not known to be clean.
+    pub incomplete_sites: u64,
+    /// Sites that were not audited (too few residues, residues not found, ...).
+    pub sites_left_out: u64,
+    /// Test files that could not be read or parsed.
+    pub unread_files: u64,
+    /// Structures in the training index.
+    pub train_structures: u64,
+}
+
+/// Adds up `files`. `unread` is how many test files could not be read at all.
+pub fn summarize_audit(files: [FileAudit], unread: u64, train_structures: u64) -> AuditSummary {
+    let s = AuditSummary { test_structures: files.len, structures_with_sites: 0, sites: 0, leaked_sites: 0, fully_matched_sites: 0, leaked_structures: 0, same_id_sites: 0, incomplete_sites: 0, sites_left_out: 0, unread_files: unread, train_structures }
+    for f in files {
+        if f.sites.len() > 0 { s.structures_with_sites += 1 }
+        s.sites_left_out += f.left_out.len()
+        let any = false
+        for site in f.sites {
+            s.sites += 1
+            if !site.leaked {
+                if site.incomplete { s.incomplete_sites += 1 }
+                continue
+            }
+            any = true
+            s.leaked_sites += 1
+            if site.matched == site.residues.len() { s.fully_matched_sites += 1 }
+            if site.same_id { s.same_id_sites += 1 }
+        }
+        if any { s.leaked_structures += 1 }
+    }
+    s
+}
+
+/// `part` of `whole` as a percentage with one decimal; `0.0` of nothing.
+pub fn percent_text(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.0" }
+    fixed(100.0 * part.to_f64() / whole.to_f64(), 1)
+}
+
+/// A whole audit, as JSON.
+@derive(std.Json)
+pub struct AuditJson {
+    pub summary: AuditSummary,
+    /// The share of a site that had to match, the fewest residues that count as a match, and
+    /// the RMSD limit in Å.
+    pub coverage: f64,
+    pub min_matched: u64,
+    pub max_rmsd: f64,
+    /// Every audited site, in the order of the test structures.
+    pub sites: Vec<SiteAudit>,
+    /// One line per site or file that was not audited.
+    pub left_out: Vec<str>,
+    /// True when `sites` was cut short; the summary still counts every site.
+    pub truncated: bool,
+}
+
+/// The audit of `files` as the value `--json` and the MCP tool give. At most `max_sites` site
+/// rows are listed, leaked ones first.
+pub fn audit_json(files: [FileAudit], unread: [str], train_structures: u64, plan: AuditPlan, max_sites: u64) -> AuditJson {
+    let summary = summarize_audit(files, unread.len, train_structures)
+    let sites: Vec<SiteAudit> = []
+    let left_out: Vec<str> = [line.clone() for line in unread]
+    let truncated = false
+    for leaked in [true, false] {
+        for f in files {
+            for site in f.sites {
+                if site.leaked != leaked { continue }
+                if sites.len() >= max_sites {
+                    truncated = true
+                    continue
+                }
+                sites.push(SiteAudit { structure: site.structure.clone(), site: site.site.clone(), residues: [r.clone() for r in site.residues], leaked: site.leaked, train: site.train.clone(), matched: site.matched, rmsd: site.rmsd, seq_identity: site.seq_identity, train_hits: site.train_hits, same_id: site.same_id, incomplete: site.incomplete })
+            }
+        }
+    }
+    for f in files {
+        for line in f.left_out { left_out.push(line.clone()) }
+    }
+    AuditJson { summary, coverage: plan.search.coverage, min_matched: plan.min_matched, max_rmsd: plan.search.max_rmsd, sites, left_out, truncated }
+}
+
+/// The audit as one line of JSON.
+pub fn render_audit_json(audit: AuditJson) -> str {
+    let out = std.json.encode(audit)
+    out.push_byte('\n')
+    out
+}
+
+/// The audit as text: the summary, then one row per audited site, leaked ones first.
+pub fn render_audit_text(audit: AuditJson) -> str {
+    let s = audit.summary
+    let out: str = "audit-split: ${s.sites} sites of ${s.structures_with_sites} test structures (${s.test_structures} read) against ${s.train_structures} training structures\n"
+    out.push("  leaked sites: ${s.leaked_sites} of ${s.sites} (${percent_text(s.leaked_sites, s.sites)}%): a training structure holds at least ${fixed(audit.coverage * 100.0, 0)}% of the site's residues (and at least ${audit.min_matched}) in the same arrangement, within ${fixed(audit.max_rmsd, 2)} Å\n")
+    out.push("  matched residue for residue: ${s.fully_matched_sites}\n")
+    out.push("  test structures with a leaked site: ${s.leaked_structures} of ${s.structures_with_sites} (${percent_text(s.leaked_structures, s.structures_with_sites)}%)\n")
+    out.push("  sites matched by a training structure of the same id: ${s.same_id_sites}\n")
+    if s.incomplete_sites > 0 {
+        out.push("  searches cut short at the seed limit that found nothing: ${s.incomplete_sites} (not known to be clean)\n")
+    }
+    if s.sites_left_out > 0 || s.unread_files > 0 {
+        out.push("  not audited: ${s.sites_left_out} sites, ${s.unread_files} files (listed below)\n")
+    }
+    if audit.sites.len() > 0 {
+        let wide: u64 = 9
+        let site_wide: u64 = 4
+        for row in audit.sites {
+            if row.structure.len() > wide { wide = row.structure.len() }
+            if row.site.len() > site_wide { site_wide = row.site.len() }
+        }
+        out.push("\n${pad_end("structure", wide)}  ${pad_end("site", site_wide)}  residues  leaked  matched    rmsd  train_hits  best training structure\n")
+        for row in audit.sites {
+            let matched: str = if row.leaked { "${row.matched}/${row.residues.len()}" } else { "-" }
+            let rmsd: str = if row.leaked { fixed(row.rmsd, 2) } else { "-" }
+            let train: str = if !row.leaked { if row.incomplete { "- (search cut short)" } else { "-" } } else if row.same_id { "${row.train} (same id in training)" } else { row.train.clone() }
+            out.push("${pad_end(row.structure, wide)}  ${pad_end(row.site, site_wide)}  ${pad_start("${row.residues.len()}", 8)}  ${pad_end(if row.leaked { "yes" } else { "no" }, 6)}  ${pad_start(matched, 7)}  ${pad_start(rmsd, 6)}  ${pad_start("${row.train_hits}", 10)}  $train\n")
+        }
+        if audit.truncated { out.push("(more sites than shown; the summary counts all of them)\n") }
+    }
+    for line in audit.left_out { out.push("not audited: $line\n") }
+    out
+}

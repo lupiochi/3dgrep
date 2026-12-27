@@ -2,7 +2,7 @@
 
 Written by `python3 -I bench/run_benchmark.py`; do not edit outside the last section, the next run replaces everything else. Raw numbers: `bench/results.json` (not tracked).
 
-- date: 2026-12-26
+- date: 2026-12-27
 - machine: Darwin 27.2.0 arm64, Apple M4 Pro, 12 logical CPUs; Python 3.12.2
 - 3dgrep 0.1.0, built in release mode with blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)
 - corpus: 256 structures from the RCSB PDB, pinned by SHA-256 in `bench/manifest.json`: serine_pa 13, serine_sb 12, hydrolase_sc 8, zinc_finger 25, kinase 20, decoy 178
@@ -11,20 +11,21 @@ Written by `python3 -I bench/run_benchmark.py`; do not edit outside the last sec
 
 |  | result |
 | --- | --- |
-| index, default | 249.5 MiB (0.97 MiB / structure), built in 6.24 s, peak RSS 1529.6 MiB |
-| index, `--groups` | 406.7 MiB (1.59 MiB / structure), built in 13.55 s, peak RSS 2636.2 MiB |
-| serine triad (1SGT) | PA clan 13/13, SB clan (convergent) 12/12; 6 false positives, precision 81%, recall 100%, F1 0.89, sensitivity up to the 1st false positive 0.96; search p50 1.08 ms, p95 1.23 ms; whole process p50 6.12 ms, p95 6.32 ms |
-| zinc finger, 4 residues (1G2F) | 25/25 found, 0 other structures; precision 100%, recall 100%; search p50 7.67 ms, p95 7.72 ms; whole process p50 13.26 ms, p95 13.49 ms |
-| zinc finger, 3 residues (1G2F) | 25/25 found, 1 other structures; precision 96%, recall 100%; search p50 3.11 ms, p95 3.16 ms; whole process p50 8.64 ms, p95 8.85 ms |
-| kinase pocket, 1IEP + STI, exact | 14/20 kinases, 0 other structures; precision 100%, recall 70%; precision@20 of the ranking 0.95; search p50 225.2 ms, p95 237.6 ms; whole process p50 232.3 ms, p95 244.4 ms |
-| kinase pocket, 1IEP + STI, `--group` | 19/20 kinases, 1 other structures; precision 95%, recall 95%; precision@20 of the ranking 0.95; search p50 1035.9 ms, p95 1059.5 ms; whole process p50 1044.1 ms, p95 1067.8 ms |
-| kinase pocket, 1ATP + ATP, exact | 11/20 kinases, 0 other structures; precision 100%, recall 55%; precision@20 of the ranking 1.00; search p50 246.2 ms, p95 255.8 ms; whole process p50 252.8 ms, p95 262.4 ms |
-| kinase pocket, 1ATP + ATP, `--group` | 10/20 kinases, 3 other structures; precision 77%, recall 50%; precision@20 of the ranking 0.60; search p50 960.6 ms, p95 972.4 ms; whole process p50 968.2 ms, p95 979.9 ms |
+| index, default | 70.5 MiB (0.28 MiB / structure), built in 0.25 s, peak RSS 524.7 MiB |
+| index, `--groups` | 92.1 MiB (0.36 MiB / structure), built in 0.34 s, peak RSS 744.6 MiB |
+| serine triad (1SGT) | PA clan 13/13, SB clan (convergent) 12/12; 2 false positives, precision 93%, recall 100%, F1 0.96, sensitivity up to the 1st false positive 1.00; search p50 1.47 ms, p95 1.49 ms; whole process p50 5.17 ms, p95 5.36 ms |
+| zinc finger, 4 residues (1G2F) | 25/25 found, 0 other structures; precision 100%, recall 100%; search p50 5.86 ms, p95 5.96 ms; whole process p50 9.88 ms, p95 10.54 ms |
+| zinc finger, 3 residues (1G2F) | 25/25 found, 0 other structures; precision 100%, recall 100%; search p50 3.57 ms, p95 3.65 ms; whole process p50 7.48 ms, p95 7.90 ms |
+| kinase pocket, 1IEP + STI, exact | 14/20 kinases, 0 other structures; precision 100%, recall 70%; precision@20 of the ranking 0.95; search p50 167.7 ms, p95 168.5 ms; whole process p50 172.3 ms, p95 173.3 ms |
+| kinase pocket, 1IEP + STI, `--group` | 19/20 kinases, 1 other structures; precision 95%, recall 95%; precision@20 of the ranking 0.95; search p50 2552.9 ms, p95 2568.6 ms; whole process p50 2558.5 ms, p95 2574.1 ms |
+| kinase pocket, 1ATP + ATP, exact | 11/20 kinases, 0 other structures; precision 100%, recall 55%; precision@20 of the ranking 1.00; search p50 176.4 ms, p95 178.2 ms; whole process p50 180.6 ms, p95 182.5 ms |
+| kinase pocket, 1ATP + ATP, `--group` | 9/20 kinases, 1 other structures; precision 90%, recall 45%; precision@20 of the ranking 0.55; search p50 2113.9 ms, p95 2125.2 ms; whole process p50 2119.3 ms, p95 2130.4 ms |
 
 ## How to read the numbers
 
 - **Truth** is annotation, not 3dgrep: a structure belongs to a set when its CATH superfamily or Pfam family says so (`bench/fetch_benchmark.py`). The best hit of a structure stands for it (*structure level*; the rules are in `bench/scoring.py`). Precision = positives found / all structures with a hit; recall = positives found / positives. A control structure with a hit is a false positive, and so is a positive structure whose best hit is beside its known site (known for the serine proteases only).
 - **Sensitivity up to the 1st false positive** is the share of the positives ranked ahead of the first false positive, in 3dgrep's order (lowest RMSD first; for `--ligand`, most residues matched first).
+- **RMSD** is what `--atoms` says: by default (`func`) the weighted RMSD over the CA, the CB and the functional tip of each matched residue pair (the tip is the reactive end of the side chain: Ser OG, the centre of the His ring, the centre of a carboxylate; it takes a fifth of the pair's weight); with `--atoms cacb`, the plain RMSD over CA and CB of earlier versions. The index and the candidates are the same in both; only the superposition and the cut-off value differ.
 - Each query's own structure is in the corpus and is one of its positives; the column "recall without the query's own structure" leaves it out.
 - **precision@K** ranks structures by their first hit in 3dgrep's order and takes K = the number of positives.
 - **process** time is the whole `3dgrep query` process, measured from outside: it includes starting up, mapping the index file and parsing the query structure. **search** time is 3dgrep's own timer around the search. The index is memory-mapped, so the **first** run of a command also pays for reading the index pages it touches from disk, as far as they are not in the operating system's file cache; that cache was not emptied (it needs root), so "first" is a lower bound of a cold start, not a measurement of one.
@@ -36,8 +37,8 @@ Written by `python3 -I bench/run_benchmark.py`; do not edit outside the last sec
 
 | index | structures | residues | triplets | `.3dg` size | MiB / structure | wall time | peak RSS |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| default | 256 | 74,128 | 11,590,763 | 249.5 MiB | 0.97 | 6.24 s | 1529.6 MiB |
-| `--groups` | 256 | 74,128 | 23,181,526 | 406.7 MiB | 1.59 | 13.55 s | 2636.2 MiB |
+| default | 256 | 74,128 | 11,590,559 | 70.5 MiB | 0.28 | 0.25 s | 524.7 MiB |
+| `--groups` | 256 | 74,128 | 23,181,118 | 92.1 MiB | 0.36 | 0.34 s | 744.6 MiB |
 
     3dgrep index bench/data/structures --out bench/bench.3dg
 
@@ -47,43 +48,53 @@ Written by `python3 -I bench/run_benchmark.py`; do not edit outside the last sec
 
 | query | variant | residues | first: process ms | first: search ms | warm process mean | p50 | p95 | warm search p50 | p95 | probes | seeds | structures voted | alignments scored | hits |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `serine_triad` | default options | 3 | 7.99 | 1.51 | 6.11 | 6.12 | 6.32 | 1.08 | 1.23 | 128 | 44 | 34 | 35 | 35 |
-| `serine_triad` | `--max-rmsd 1.0` | 3 | 6.99 | 1.06 | 6.50 | 6.50 | 6.74 | 1.05 | 1.10 | 128 | 44 | 34 | 35 | 29 |
-| `serine_triad` | `--group` (physicochemical groups: Asp and Glu are one class) | 3 | 10.81 | 5.37 | - | - | - | - | - | 256 | 355 | 143 | 204 | 204 |
-| `zinc_finger_4` | default options | 4 | 13.31 | 7.81 | 13.23 | 13.26 | 13.49 | 7.67 | 7.72 | 1,024 | 835 | 32 | 130 | 107 |
-| `zinc_finger_3` | default options | 3 | 8.88 | 3.15 | 8.67 | 8.64 | 8.85 | 3.11 | 3.16 | 256 | 202 | 26 | 187 | 185 |
-| `kinase_imatinib` | exact residue types, default coverage (0.3) | 28 | 231.5 | 225.5 | 235.6 | 232.3 | 244.4 | 225.2 | 237.6 | 47,104 | 22,386 | 255 | 5,014 | 26 |
-| `kinase_imatinib` | `--group`, default coverage (0.3) | 28 | 1038.6 | 1030.9 | 1046.2 | 1044.1 | 1067.8 | 1035.9 | 1059.5 | 99,072 | 2,091,251 | 256 | 6,144 | 33 |
-| `kinase_imatinib` | exact, `--coverage 0.1`: every candidate, for the ranking | 28 | 261.8 | 244.3 | - | - | - | - | - | 47,104 | 22,386 | 255 | 5,014 | 4840 |
-| `kinase_imatinib` | `--group --coverage 0.1`: every candidate, for the ranking | 28 | 1101.1 | 1080.5 | - | - | - | - | - | 99,072 | 2,091,251 | 256 | 6,144 | 5770 |
-| `kinase_imatinib` | exact, `--coverage 1`: the whole pocket must match | 28 | 349.3 | 341.3 | - | - | - | - | - | 47,104 | 22,386 | 255 | 11 | 11 |
-| `kinase_imatinib` | `--group --coverage 1`: the whole pocket must match | 28 | 20662.2 | 20653.1 | - | - | - | - | - | 99,072 | 2,091,251 | 256 | 11 | 11 |
-| `kinase_atp` | exact residue types, default coverage (0.3) | 29 | 259.2 | 251.1 | 253.5 | 252.8 | 262.4 | 246.2 | 255.8 | 79,360 | 25,910 | 256 | 5,138 | 13 |
-| `kinase_atp` | `--group`, default coverage (0.3) | 29 | 976.7 | 968.9 | 968.8 | 968.2 | 979.9 | 960.6 | 972.4 | 118,016 | 1,895,422 | 256 | 6,144 | 16 |
-| `kinase_atp` | exact, `--coverage 0.1`: every candidate, for the ranking | 29 | 271.3 | 254.8 | - | - | - | - | - | 79,360 | 25,910 | 256 | 5,138 | 4897 |
-| `kinase_atp` | `--group --coverage 0.1`: every candidate, for the ranking | 29 | 1022.0 | 1003.2 | - | - | - | - | - | 118,016 | 1,895,422 | 256 | 6,144 | 5713 |
-| `kinase_atp` | exact, `--coverage 1`: the whole pocket must match | 29 | 240.2 | 232.9 | - | - | - | - | - | 79,360 | 25,910 | 256 | 1 | 1 |
-| `kinase_atp` | `--group --coverage 1`: the whole pocket must match | 29 | 15898.8 | 15890.6 | - | - | - | - | - | 118,016 | 1,895,422 | 256 | 1 | 1 |
+| `serine_triad` | default options (`--atoms func`) | 3 | 6.75 | 1.69 | 5.14 | 5.17 | 5.36 | 1.47 | 1.49 | 128 | 44 | 34 | 35 | 31 |
+| `serine_triad` | `--atoms cacb` (CA+CB alignment, no functional tips) | 3 | 4.71 | 1.24 | 4.90 | 4.91 | 5.73 | 1.24 | 1.36 | 128 | 44 | 34 | 35 | 35 |
+| `serine_triad` | `--max-rmsd 1.0` | 3 | 7.00 | 1.66 | 5.86 | 5.88 | 6.85 | 1.47 | 1.56 | 128 | 44 | 34 | 35 | 28 |
+| `serine_triad` | `--group` (physicochemical groups: Asp and Glu are one class) | 3 | 11.17 | 7.69 | - | - | - | - | - | 256 | 356 | 143 | 205 | 77 |
+| `zinc_finger_4` | default options (`--atoms func`) | 4 | 9.92 | 6.35 | 9.98 | 9.88 | 10.54 | 5.86 | 5.96 | 1,024 | 835 | 32 | 130 | 107 |
+| `zinc_finger_4` | `--atoms cacb` (CA+CB alignment, no functional tips) | 4 | 8.89 | 4.78 | 8.80 | 8.83 | 9.03 | 4.80 | 4.83 | 1,024 | 835 | 32 | 130 | 107 |
+| `zinc_finger_3` | default options (`--atoms func`) | 3 | 7.02 | 3.60 | 7.45 | 7.48 | 7.90 | 3.57 | 3.65 | 256 | 202 | 26 | 187 | 184 |
+| `zinc_finger_3` | `--atoms cacb` (CA+CB alignment, no functional tips) | 3 | 6.13 | 2.18 | 6.22 | 6.22 | 6.36 | 2.17 | 2.35 | 256 | 202 | 26 | 187 | 185 |
+| `kinase_imatinib` | exact residue types, default coverage (0.3) | 28 | 172.3 | 168.0 | 171.4 | 172.3 | 173.3 | 167.7 | 168.5 | 47,104 | 22,389 | 255 | 5,016 | 26 |
+| `kinase_imatinib` | exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 28 | 165.9 | 160.8 | 171.0 | 172.4 | 173.3 | 167.6 | 168.2 | 47,104 | 22,389 | 255 | 5,016 | 26 |
+| `kinase_imatinib` | `--group`, default coverage (0.3) | 28 | 2562.9 | 2558.1 | 2560.2 | 2558.5 | 2574.1 | 2552.9 | 2568.6 | 99,072 | 2,091,078 | 256 | 6,144 | 33 |
+| `kinase_imatinib` | exact, `--coverage 0.1`: every candidate, for the ranking | 28 | 217.3 | 207.2 | - | - | - | - | - | 47,104 | 22,389 | 255 | 5,016 | 3133 |
+| `kinase_imatinib` | `--group --coverage 0.1`: every candidate, for the ranking | 28 | 2669.1 | 2656.1 | - | - | - | - | - | 99,072 | 2,091,078 | 256 | 6,144 | 4892 |
+| `kinase_imatinib` | exact, `--coverage 1`: the whole pocket must match | 28 | 236.6 | 231.0 | - | - | - | - | - | 47,104 | 22,389 | 255 | 11 | 11 |
+| `kinase_imatinib` | `--group --coverage 1`: the whole pocket must match | 28 | 14258.0 | 14252.8 | - | - | - | - | - | 99,072 | 2,091,078 | 256 | 11 | 11 |
+| `kinase_atp` | exact residue types, default coverage (0.3) | 29 | 181.9 | 176.7 | 179.9 | 180.6 | 182.5 | 176.4 | 178.2 | 79,360 | 25,926 | 256 | 5,144 | 13 |
+| `kinase_atp` | exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 29 | 180.7 | 176.3 | 181.2 | 181.3 | 182.8 | 176.8 | 178.0 | 79,360 | 25,926 | 256 | 5,140 | 13 |
+| `kinase_atp` | `--group`, default coverage (0.3) | 29 | 2109.3 | 2104.5 | 2120.7 | 2119.3 | 2130.4 | 2113.9 | 2125.2 | 118,016 | 1,895,324 | 256 | 6,144 | 11 |
+| `kinase_atp` | exact, `--coverage 0.1`: every candidate, for the ranking | 29 | 226.6 | 216.9 | - | - | - | - | - | 79,360 | 25,926 | 256 | 5,144 | 2825 |
+| `kinase_atp` | `--group --coverage 0.1`: every candidate, for the ranking | 29 | 2219.0 | 2206.5 | - | - | - | - | - | 118,016 | 1,895,324 | 256 | 6,144 | 4778 |
+| `kinase_atp` | exact, `--coverage 1`: the whole pocket must match | 29 | 173.2 | 167.8 | - | - | - | - | - | 79,360 | 25,926 | 256 | 1 | 1 |
+| `kinase_atp` | `--group --coverage 1`: the whole pocket must match | 29 | 10935.3 | 10930.0 | - | - | - | - | - | 118,016 | 1,895,324 | 256 | 1 | 1 |
 
 ## Retrieval accuracy
 
 | query | variant | positives found | false positives (structures) | precision | recall | recall without the query's own structure | F1 | precision@K | average precision | sensitivity up to the 1st false positive |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `serine_triad` | default options | 25/25 | 6 | 81% | 100% | 100% | 0.89 | 0.96 (K=25) | 1.00 | 0.96 (24/25; then 1LPB at 0.849 Å) |
-| `serine_triad` | `--max-rmsd 1.0` | 25/25 | 1 | 96% | 100% | 100% | 0.98 | 0.96 (K=25) | 1.00 | 0.96 (24/25; then 1LPB at 0.849 Å) |
-| `serine_triad` | `--group` (physicochemical groups: Asp and Glu are one class) | 24/25 | 79 | 23% | 96% | 96% | 0.38 | 0.52 (K=25) | 0.69 | 0.48 (12/25; then 2GLI at 0.534 Å) |
-| `zinc_finger_4` | default options | 25/25 | 0 | 100% | 100% | 100% | 1.00 | 1.00 (K=25) | 1.00 | 1.00 (25/25; no false positive) |
-| `zinc_finger_3` | default options | 25/25 | 1 | 96% | 100% | 100% | 0.98 | 1.00 (K=25) | 1.00 | 1.00 (25/25; then 5YZP at 0.805 Å) |
+| `serine_triad` | default options (`--atoms func`) | 25/25 | 2 | 93% | 100% | 100% | 0.96 | 1.00 (K=25) | 1.00 | 1.00 (25/25; then 1LPB at 1.271 Å) |
+| `serine_triad` | `--atoms cacb` (CA+CB alignment, no functional tips) | 25/25 | 6 | 81% | 100% | 100% | 0.89 | 0.96 (K=25) | 1.00 | 0.96 (24/25; then 1LPB at 0.850 Å) |
+| `serine_triad` | `--max-rmsd 1.0` | 25/25 | 0 | 100% | 100% | 100% | 1.00 | 1.00 (K=25) | 1.00 | 1.00 (25/25; no false positive) |
+| `serine_triad` | `--group` (physicochemical groups: Asp and Glu are one class) | 25/25 | 26 | 49% | 100% | 100% | 0.66 | 0.96 (K=25) | 1.00 | 0.88 (22/25; then 3FDH at 0.844 Å) |
+| `zinc_finger_4` | default options (`--atoms func`) | 25/25 | 0 | 100% | 100% | 100% | 1.00 | 1.00 (K=25) | 1.00 | 1.00 (25/25; no false positive) |
+| `zinc_finger_4` | `--atoms cacb` (CA+CB alignment, no functional tips) | 25/25 | 0 | 100% | 100% | 100% | 1.00 | 1.00 (K=25) | 1.00 | 1.00 (25/25; no false positive) |
+| `zinc_finger_3` | default options (`--atoms func`) | 25/25 | 0 | 100% | 100% | 100% | 1.00 | 1.00 (K=25) | 1.00 | 1.00 (25/25; no false positive) |
+| `zinc_finger_3` | `--atoms cacb` (CA+CB alignment, no functional tips) | 25/25 | 1 | 96% | 100% | 100% | 0.98 | 1.00 (K=25) | 1.00 | 1.00 (25/25; then 5YZP at 0.805 Å) |
 | `kinase_imatinib` | exact residue types, default coverage (0.3) | 14/20 | 0 | 100% | 70% | 68% | 0.82 | 0.70 (K=20) | 0.70 | 0.70 (14/20; no false positive) |
-| `kinase_imatinib` | `--group`, default coverage (0.3) | 19/20 | 1 | 95% | 95% | 95% | 0.95 | 0.95 (K=20) | 0.95 | 0.95 (19/20; then 5TC6 at 0.969 Å) |
-| `kinase_imatinib` | exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 231 | 8% | 100% | 100% | 0.15 | 0.95 (K=20) | 0.97 | 0.95 (19/20; then 3H05 at 0.970 Å) |
-| `kinase_imatinib` | `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 100% | 0.14 | 0.95 (K=20) | 1.00 | 0.95 (19/20; then 5TC6 at 0.969 Å) |
+| `kinase_imatinib` | exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 14/20 | 0 | 100% | 70% | 68% | 0.82 | 0.70 (K=20) | 0.70 | 0.70 (14/20; no false positive) |
+| `kinase_imatinib` | `--group`, default coverage (0.3) | 19/20 | 1 | 95% | 95% | 95% | 0.95 | 0.95 (K=20) | 0.95 | 0.95 (19/20; then 5TC6 at 1.455 Å) |
+| `kinase_imatinib` | exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 224 | 8% | 100% | 100% | 0.15 | 0.95 (K=20) | 0.96 | 0.95 (19/20; then 1HCG at 1.214 Å) |
+| `kinase_imatinib` | `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 100% | 0.14 | 0.95 (K=20) | 1.00 | 0.95 (19/20; then 5TC6 at 1.455 Å) |
 | `kinase_imatinib` | exact, `--coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 16% | 0.33 | 0.20 (K=20) | 0.20 | 0.20 (4/20; no false positive) |
 | `kinase_imatinib` | `--group --coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 16% | 0.33 | 0.20 (K=20) | 0.20 | 0.20 (4/20; no false positive) |
 | `kinase_atp` | exact residue types, default coverage (0.3) | 11/20 | 0 | 100% | 55% | 53% | 0.71 | 0.55 (K=20) | 0.55 | 0.55 (11/20; no false positive) |
-| `kinase_atp` | `--group`, default coverage (0.3) | 10/20 | 3 | 77% | 50% | 47% | 0.61 | 0.50 (K=20) | 0.50 | 0.50 (10/20; then 4CDP at 1.009 Å) |
-| `kinase_atp` | exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 100% | 0.14 | 1.00 (K=20) | 1.00 | 1.00 (20/20; then 3EST at 1.254 Å) |
-| `kinase_atp` | `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 100% | 0.14 | 0.60 (K=20) | 0.66 | 0.50 (10/20; then 4CDP at 1.009 Å) |
+| `kinase_atp` | exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 11/20 | 0 | 100% | 55% | 53% | 0.71 | 0.55 (K=20) | 0.55 | 0.55 (11/20; no false positive) |
+| `kinase_atp` | `--group`, default coverage (0.3) | 9/20 | 1 | 90% | 45% | 42% | 0.60 | 0.45 (K=20) | 0.45 | 0.45 (9/20; then 4CDP at 1.211 Å) |
+| `kinase_atp` | exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 225 | 8% | 100% | 100% | 0.15 | 1.00 (K=20) | 1.00 | 1.00 (20/20; then 3B9W at 1.301 Å) |
+| `kinase_atp` | `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 100% | 0.14 | 0.55 (K=20) | 0.59 | 0.45 (9/20; then 4CDP at 1.211 Å) |
 | `kinase_atp` | exact, `--coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0% | 0.10 | 0.05 (K=20) | 0.05 | 0.05 (1/20; no false positive) |
 | `kinase_atp` | `--group --coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0% | 0.10 | 0.05 (K=20) | 0.05 | 0.05 (1/20; no false positive) |
 
@@ -93,17 +104,19 @@ Written by `python3 -I bench/run_benchmark.py`; do not edit outside the last sec
 
 | options | PA clan found | SB clan found (convergent) | PA RMSD Å min / median / max | SB RMSD Å min / median / max | false positives (structures) | precision | recall | F1 | precision@25 | sensitivity up to the 1st false positive | lowest-RMSD false positive |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| default (`--max-rmsd 1.5`) | 13/13 | 12/12 | 0.000 / 0.178 / 0.591 | 0.770 / 0.796 / 0.886 | 6 | 81% | 100% | 0.89 | 0.96 | 0.96 (24/25; then 1LPB at 0.849 Å) | 1LPB at 0.849 Å (B:HIS75 B:ASP105 B:SER110) |
-| `--max-rmsd 1.0` | 13/13 | 12/12 | 0.000 / 0.178 / 0.591 | 0.770 / 0.796 / 0.886 | 1 | 96% | 100% | 0.98 | 0.96 | 0.96 (24/25; then 1LPB at 0.849 Å) | 1LPB at 0.849 Å (B:HIS75 B:ASP105 B:SER110) |
-| `--group` | 13/13 | 11/12 | 0.000 / 0.178 / 0.591 | 0.770 / 0.794 / 0.886 | 79 | 23% | 96% | 0.38 | 0.52 | 0.48 (12/25; then 2GLI at 0.534 Å) | 2GLI at 0.534 Å (A:HIS220 A:ASP216 A:CYS202) |
+| default (`--atoms func`, `--max-rmsd 1.5`) | 13/13 | 12/12 | 0.000 / 0.221 / 0.946 | 0.792 / 0.825 / 0.854 | 2 | 93% | 100% | 0.96 | 1.00 | 1.00 (25/25; then 1LPB at 1.271 Å) | 1LPB at 1.271 Å (B:HIS75 B:ASP105 B:SER110) |
+| `--atoms cacb` | 13/13 | 12/12 | 0.000 / 0.178 / 0.592 | 0.770 / 0.796 / 0.886 | 6 | 81% | 100% | 0.89 | 0.96 | 0.96 (24/25; then 1LPB at 0.850 Å) | 1LPB at 0.850 Å (B:HIS75 B:ASP105 B:SER110) |
+| `--max-rmsd 1.0` | 13/13 | 12/12 | 0.000 / 0.221 / 0.946 | 0.792 / 0.825 / 0.854 | 0 | 100% | 100% | 1.00 | 1.00 | 1.00 (25/25; no false positive) | none |
+| `--group` | 13/13 | 12/12 | 0.000 / 0.221 / 0.946 | 0.792 / 0.825 / 0.854 | 26 | 49% | 100% | 0.66 | 0.96 | 0.88 (22/25; then 3FDH at 0.844 Å) | 3FDH at 0.844 Å (A:SER322 A:ASP320 A:SER314) |
 
 Match level (every hit counted; a homodimer whose two chains both match gives two hits):
 
 | options | hits | on a positive structure | of those, further hits of a structure already found | false: beside the known site of a positive | false: on a control structure | false: on any other structure | neutral | precision over hits | true hits ahead of the first false one |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| default (`--max-rmsd 1.5`) | 35 | 28 | 3 | 0 | 2 | 5 | 0 | 80% | 27 |
-| `--max-rmsd 1.0` | 29 | 28 | 3 | 0 | 1 | 0 | 0 | 97% | 27 |
-| `--group` | 204 | 28 | 3 | 28 | 9 | 139 | 0 | 14% | 15 |
+| default (`--atoms func`, `--max-rmsd 1.5`) | 31 | 28 | 3 | 0 | 2 | 1 | 0 | 90% | 28 |
+| `--atoms cacb` | 35 | 28 | 3 | 0 | 2 | 5 | 0 | 80% | 27 |
+| `--max-rmsd 1.0` | 28 | 28 | 3 | 0 | 0 | 0 | 0 | 100% | 28 |
+| `--group` | 77 | 28 | 3 | 8 | 4 | 37 | 0 | 36% | 25 |
 
 No hydrogen-bonded triad was found in 1TON (see the table below), so hits on it are judged by the structure alone.
 
@@ -111,54 +124,50 @@ Best hit of each positive structure (default options):
 
 | structure | set | RMSD Å | hits | residues matched |
 | --- | --- | --- | --- | --- |
-| 1ARB | serine_pa | 0.094 | 1 | A:HIS57 A:ASP113 A:SER194 |
-| 1HCG | serine_pa | 0.393 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 1HNE | serine_pa | 0.361 | 1 | E:HIS57 E:ASP102 E:SER195 |
-| 1PPB | serine_pa | 0.334 | 1 | H:HIS57 H:ASP102 H:SER195 |
+| 1ARB | serine_pa | 0.107 | 1 | A:HIS57 A:ASP113 A:SER194 |
+| 1HCG | serine_pa | 0.447 | 1 | A:HIS57 A:ASP102 A:SER195 |
+| 1HNE | serine_pa | 0.407 | 1 | E:HIS57 E:ASP102 E:SER195 |
+| 1PPB | serine_pa | 0.412 | 1 | H:HIS57 H:ASP102 H:SER195 |
 | 1SGT | serine_pa | 0.000 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 1TON | serine_pa | 0.591 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 1TRN | serine_pa | 0.155 | 2 | B:HIS57 B:ASP102 B:SER195 |
-| 2ALP | serine_pa | 0.204 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 2PTN | serine_pa | 0.137 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 3EST | serine_pa | 0.223 | 1 | A:HIS57 A:ASP102 A:SER195 |
-| 3RP2 | serine_pa | 0.141 | 2 | B:HIS57 B:ASP102 B:SER195 |
-| 3SGB | serine_pa | 0.149 | 1 | E:HIS57 E:ASP102 E:SER195 |
-| 4CHA | serine_pa | 0.178 | 2 | B:HIS57 B:ASP102 C:SER195 |
-| 1BH6 | serine_sb | 0.782 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1CSE | serine_sb | 0.842 | 1 | E:HIS64 E:ASP32 E:SER221 |
-| 1GCI | serine_sb | 0.794 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1IC6 | serine_sb | 0.802 | 1 | A:HIS69 A:ASP39 A:SER224 |
-| 1MEE | serine_sb | 0.827 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1SBT | serine_sb | 0.886 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1SCA | serine_sb | 0.790 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1ST3 | serine_sb | 0.819 | 1 | A:HIS62 A:ASP32 A:SER215 |
-| 1SVN | serine_sb | 0.799 | 1 | A:HIS64 A:ASP32 A:SER221 |
-| 1THM | serine_sb | 0.772 | 1 | A:HIS71 A:ASP38 A:SER225 |
-| 2PRK | serine_sb | 0.773 | 1 | A:HIS69 A:ASP39 A:SER224 |
-| 2TEC | serine_sb | 0.770 | 1 | E:HIS71 E:ASP38 E:SER225 |
+| 1TON | serine_pa | 0.946 | 1 | A:HIS57 A:ASP102 A:SER195 |
+| 1TRN | serine_pa | 0.221 | 2 | B:HIS57 B:ASP102 B:SER195 |
+| 2ALP | serine_pa | 0.260 | 1 | A:HIS57 A:ASP102 A:SER195 |
+| 2PTN | serine_pa | 0.150 | 1 | A:HIS57 A:ASP102 A:SER195 |
+| 3EST | serine_pa | 0.264 | 1 | A:HIS57 A:ASP102 A:SER195 |
+| 3RP2 | serine_pa | 0.212 | 2 | B:HIS57 B:ASP102 B:SER195 |
+| 3SGB | serine_pa | 0.212 | 1 | E:HIS57 E:ASP102 E:SER195 |
+| 4CHA | serine_pa | 0.190 | 2 | B:HIS57 B:ASP102 C:SER195 |
+| 1BH6 | serine_sb | 0.808 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1CSE | serine_sb | 0.849 | 1 | E:HIS64 E:ASP32 E:SER221 |
+| 1GCI | serine_sb | 0.824 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1IC6 | serine_sb | 0.843 | 1 | A:HIS69 A:ASP39 A:SER224 |
+| 1MEE | serine_sb | 0.854 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1SBT | serine_sb | 0.830 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1SCA | serine_sb | 0.826 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1ST3 | serine_sb | 0.836 | 1 | A:HIS62 A:ASP32 A:SER215 |
+| 1SVN | serine_sb | 0.813 | 1 | A:HIS64 A:ASP32 A:SER221 |
+| 1THM | serine_sb | 0.792 | 1 | A:HIS71 A:ASP38 A:SER225 |
+| 2PRK | serine_sb | 0.810 | 1 | A:HIS69 A:ASP39 A:SER224 |
+| 2TEC | serine_sb | 0.798 | 1 | E:HIS71 E:ASP38 E:SER225 |
 
 False positives at structure level (default options), in rank order:
 
 | structure | set | why | RMSD Å | residues matched |
 | --- | --- | --- | --- | --- |
-| 1LPB | hydrolase_sc | control | 0.849 | B:HIS75 B:ASP105 B:SER110 |
-| 1RK6 | decoy | other | 1.066 | A:HIS67 A:ASP366 A:SER249 |
-| 4EXJ | decoy | other | 1.123 | A:HIS81 A:ASP78 A:SER86 |
-| 2GTI | decoy | other | 1.168 | A:HIS66 A:ASP155 A:SER62 |
-| 3NZT | decoy | other | 1.213 | A:HIS82 A:ASP84 A:SER29 |
-| 4U5U | decoy | other | 1.268 | A:HIS262 A:ASP264 A:SER271 |
+| 1LPB | hydrolase_sc | control | 1.271 | B:HIS75 B:ASP105 B:SER110 |
+| 3NZT | decoy | other | 1.422 | A:HIS82 A:ASP84 A:SER29 |
 
 ### The α/β-hydrolase control and the handedness of the triad
 
-The catalytic triad of each structure was found again without 3dgrep, from side-chain hydrogen bonds (Ser OG and an Asp/Glu carboxylate oxygen within 4 Å of the two ring nitrogens of one His), and its six CA and CB atoms were superposed on the query's in this script: once as they are (*proper*: rotation and translation only, what 3dgrep allows) and once after mirroring them (*mirror*). The last two columns say whether 3dgrep reported exactly that triad and at what RMSD.
+The catalytic triad of each structure was found again without 3dgrep, from side-chain hydrogen bonds (Ser OG and an Asp/Glu carboxylate oxygen within 4 Å of the two ring nitrogens of one His), and its six CA and CB atoms were superposed on the query's in this script: once as they are (*proper*: rotation and translation only, what 3dgrep allows) and once after mirroring them (*mirror*). The last two columns say whether 3dgrep reported exactly that triad and at what CA+CB RMSD (the `cacb_rmsd` of the hit: the default order is by the RMSD that also weighs the functional tips, which this script does not recompute).
 
 The table also recomputes what 3dgrep's hash key is made of: the *volume* whose sign is the key's handedness bit, and how far the His-acid distances are from the query's (CA-CA 6.57 Å, CB-CB 5.93 Å in 1SGT).
 
 | structure | set | triad (His, acid, Ser) | Ser-His / acid-His H-bond Å | proper RMSD Å | mirror RMSD Å | handedness volume Å³ | His-acid CA-CA / CB-CB vs query Å | 3dgrep exact | 3dgrep `--group` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1ARB | serine_pa | A:HIS57 A:ASP113 A:SER194 | 2.84 / 2.79 | 0.094 | 1.106 | -62.0 | -0.14 / -0.15 | 0.094 | 0.094 |
-| 1HCG | serine_pa | A:HIS57 A:ASP102 A:SER195 | 3.01 / 2.63 | 0.393 | 1.176 | -61.1 | -0.21 / +0.03 | 0.393 | 0.393 |
-| 1HNE | serine_pa | E:HIS57 E:ASP102 E:SER195 | 2.99 / 2.71 | 0.361 | 1.158 | -61.6 | -0.19 / -0.25 | 0.361 | 0.361 |
+| 1HCG | serine_pa | A:HIS57 A:ASP102 A:SER195 | 3.01 / 2.63 | 0.393 | 1.176 | -61.1 | -0.21 / +0.03 | 0.392 | 0.392 |
+| 1HNE | serine_pa | E:HIS57 E:ASP102 E:SER195 | 2.99 / 2.71 | 0.361 | 1.158 | -61.6 | -0.19 / -0.25 | 0.360 | 0.360 |
 | 1PPB | serine_pa | H:HIS57 H:ASP102 H:SER195 | 2.95 / 2.71 | 0.334 | 1.142 | -58.6 | +0.02 / -0.13 | 0.334 | 0.334 |
 | 1SGT | serine_pa | A:HIS57 A:ASP102 A:SER195 | 3.05 / 2.83 | 0.000 | 1.080 | -59.7 | +0.00 / +0.00 | 0.000 | 0.000 |
 | 1TON | serine_pa | no hydrogen-bonded triad found | - | - | - | - | - | - | - |
@@ -194,80 +203,80 @@ The table also recomputes what 3dgrep's hash key is made of: the *volume* whose 
 - `serine_pa` (12 triads): proper RMSD 0.00-0.39 Å (median 0.18), mirror RMSD 1.08-1.18 Å (median 1.10); the mirror image fits better in 0 of 12. Handedness volume -62.6 to -56.5 Å³: the same sign as the query in 12 of 12. His-acid CA-CA distance -0.35 to +0.03 Å from the query's.
 - `serine_sb` (12 triads): proper RMSD 0.77-0.89 Å (median 0.80), mirror RMSD 0.91-1.07 Å (median 0.94); the mirror image fits better in 0 of 12. Handedness volume +44.8 to +76.0 Å³: the same sign as the query in 0 of 12. His-acid CA-CA distance +0.57 to +1.08 Å from the query's.
 - `hydrolase_sc` (8 triads): proper RMSD 1.16-1.93 Å (median 1.20), mirror RMSD 0.88-1.84 Å (median 1.00); the mirror image fits better in 8 of 8. Handedness volume -41.9 to +0.7 Å³: the same sign as the query in 7 of 8. His-acid CA-CA distance -2.10 to -0.20 Å from the query's.
-- Where 3dgrep reported the same triad (24 structures), its RMSD and the one computed here differ by at most 0.0000 Å.
-- Control structures with any hit at default options: 1 of 8; 1LPB: 2 hit(s), best 0.849 Å on B:HIS75 B:ASP105 B:SER110, not its catalytic triad: **counted as a false positive**.
+- Where 3dgrep reported the same triad (24 structures), its CA+CB RMSD and the one computed here differ by at most 0.0003 Å.
+- Control structures with any hit at default options: 1 of 8; 1LPB: 2 hit(s), best 1.271 Å on B:HIS75 B:ASP105 B:SER110, not its catalytic triad: **counted as a false positive**.
 
 ## Cys2His2 zinc finger
 
 ### `zinc_finger_4`: `-s 1G2F.cif -r F:207,F:212,F:225,F:229` (CYS CYS HIS HIS)
 
 - zinc-finger structures found: **25/25**; other structures hit: 0; precision 100%, recall 100%, F1 1.00; sensitivity up to the 1st false positive 1.00 (25/25; no false positive)
-- best-hit RMSD of the positives (min / median / max): 0.000 / 0.281 / 0.640 Å
+- best-hit RMSD of the positives (min / median / max): 0.001 / 0.278 / 0.581 Å
 - lowest-RMSD hit outside the positives: none
 - missed: none
 
 | structure | sites found | best RMSD Å |
 | --- | --- | --- |
-| 1A1F | 3 | 0.287 |
-| 1AAY | 2 | 0.220 |
-| 1F2I | 12 | 0.193 |
-| 1G2D | 6 | 0.101 |
-| 1G2F | 6 | 0.000 |
-| 1JK1 | 2 | 0.193 |
-| 1LLM | 3 | 0.486 |
-| 1MEY | 6 | 0.471 |
-| 1P47 | 4 | 0.182 |
-| 1UBD | 4 | 0.429 |
-| 1ZAA | 1 | 0.281 |
-| 2DRP | 4 | 0.484 |
-| 2GLI | 5 | 0.300 |
-| 2I13 | 9 | 0.454 |
-| 2J7J | 3 | 0.258 |
-| 2WBS | 3 | 0.175 |
-| 3UK3 | 3 | 0.495 |
-| 3W5K | 2 | 0.461 |
-| 4GZN | 1 | 0.640 |
-| 4M9E | 3 | 0.279 |
-| 4R2A | 3 | 0.180 |
-| 4R2Q | 3 | 0.220 |
-| 4X9J | 2 | 0.210 |
-| 5EI9 | 7 | 0.448 |
-| 5KKQ | 10 | 0.456 |
+| 1A1F | 3 | 0.327 |
+| 1AAY | 2 | 0.219 |
+| 1F2I | 12 | 0.204 |
+| 1G2D | 6 | 0.113 |
+| 1G2F | 6 | 0.001 |
+| 1JK1 | 2 | 0.190 |
+| 1LLM | 3 | 0.444 |
+| 1MEY | 6 | 0.426 |
+| 1P47 | 4 | 0.232 |
+| 1UBD | 4 | 0.410 |
+| 1ZAA | 1 | 0.273 |
+| 2DRP | 4 | 0.441 |
+| 2GLI | 5 | 0.377 |
+| 2I13 | 9 | 0.424 |
+| 2J7J | 3 | 0.256 |
+| 2WBS | 3 | 0.192 |
+| 3UK3 | 3 | 0.463 |
+| 3W5K | 2 | 0.438 |
+| 4GZN | 1 | 0.581 |
+| 4M9E | 3 | 0.278 |
+| 4R2A | 3 | 0.185 |
+| 4R2Q | 3 | 0.226 |
+| 4X9J | 2 | 0.219 |
+| 5EI9 | 7 | 0.416 |
+| 5KKQ | 10 | 0.421 |
 
 ### `zinc_finger_3`: `-s 1G2F.cif -r F:207,F:225,F:229` (CYS HIS HIS)
 
-- zinc-finger structures found: **25/25**; other structures hit: 1; precision 96%, recall 100%, F1 0.98; sensitivity up to the 1st false positive 1.00 (25/25; then 5YZP at 0.805 Å)
-- best-hit RMSD of the positives (min / median / max): 0.000 / 0.151 / 0.316 Å
-- lowest-RMSD hit outside the positives: 5YZP at 0.805 Å (A:CYS390 A:HIS254 A:HIS265)
+- zinc-finger structures found: **25/25**; other structures hit: 0; precision 100%, recall 100%, F1 1.00; sensitivity up to the 1st false positive 1.00 (25/25; no false positive)
+- best-hit RMSD of the positives (min / median / max): 0.001 / 0.181 / 0.329 Å
+- lowest-RMSD hit outside the positives: none
 - missed: none
 
 | structure | sites found | best RMSD Å |
 | --- | --- | --- |
-| 1A1F | 5 | 0.163 |
-| 1AAY | 5 | 0.151 |
-| 1F2I | 16 | 0.107 |
-| 1G2D | 8 | 0.058 |
-| 1G2F | 9 | 0.000 |
-| 1JK1 | 5 | 0.162 |
-| 1LLM | 8 | 0.165 |
-| 1MEY | 13 | 0.119 |
-| 1P47 | 8 | 0.098 |
-| 1UBD | 4 | 0.189 |
-| 1ZAA | 6 | 0.206 |
-| 2DRP | 7 | 0.133 |
-| 2GLI | 7 | 0.277 |
-| 2I13 | 20 | 0.151 |
-| 2J7J | 2 | 0.220 |
-| 2WBS | 4 | 0.136 |
-| 3UK3 | 6 | 0.210 |
-| 3W5K | 4 | 0.205 |
-| 4GZN | 2 | 0.316 |
-| 4M9E | 4 | 0.142 |
-| 4R2A | 5 | 0.111 |
-| 4R2Q | 4 | 0.151 |
-| 4X9J | 5 | 0.114 |
-| 5EI9 | 14 | 0.195 |
-| 5KKQ | 13 | 0.145 |
+| 1A1F | 5 | 0.213 |
+| 1AAY | 5 | 0.198 |
+| 1F2I | 16 | 0.135 |
+| 1G2D | 8 | 0.089 |
+| 1G2F | 9 | 0.001 |
+| 1JK1 | 5 | 0.157 |
+| 1LLM | 8 | 0.187 |
+| 1MEY | 13 | 0.125 |
+| 1P47 | 8 | 0.124 |
+| 1UBD | 4 | 0.183 |
+| 1ZAA | 6 | 0.229 |
+| 2DRP | 7 | 0.158 |
+| 2GLI | 7 | 0.303 |
+| 2I13 | 20 | 0.193 |
+| 2J7J | 2 | 0.224 |
+| 2WBS | 4 | 0.181 |
+| 3UK3 | 6 | 0.237 |
+| 3W5K | 4 | 0.253 |
+| 4GZN | 2 | 0.329 |
+| 4M9E | 4 | 0.165 |
+| 4R2A | 5 | 0.129 |
+| 4R2Q | 4 | 0.176 |
+| 4X9J | 5 | 0.165 |
+| 5EI9 | 14 | 0.214 |
+| 5KKQ | 13 | 0.155 |
 
 ## Kinase ligand pockets
 
@@ -277,37 +286,39 @@ The table also recomputes what 3dgrep's hash key is made of: the *volume* whose 
 
 | variant | kinases found | other structures hit | precision | recall | F1 | precision@20 | average precision | most residues matched by a non-kinase | search ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| exact residue types, default coverage (0.3) | 14/20 | 0 | 100% | 70% | 0.82 | 0.70 | 0.70 | 0 | 225.2 |
-| `--group`, default coverage (0.3) | 19/20 | 1 | 95% | 95% | 0.95 | 0.95 | 0.95 | 10 | 1035.9 |
-| exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 231 | 8% | 100% | 0.15 | 0.95 | 0.97 | 6 | 244.3 |
-| `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 0.14 | 0.95 | 1.00 | 10 | 1080.5 |
-| exact, `--coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 0.33 | 0.20 | 0.20 | 0 | 341.3 |
-| `--group --coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 0.33 | 0.20 | 0.20 | 0 | 20653.1 |
+| exact residue types, default coverage (0.3) | 14/20 | 0 | 100% | 70% | 0.82 | 0.70 | 0.70 | 0 | 167.7 |
+| exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 14/20 | 0 | 100% | 70% | 0.82 | 0.70 | 0.70 | 0 | 167.6 |
+| `--group`, default coverage (0.3) | 19/20 | 1 | 95% | 95% | 0.95 | 0.95 | 0.95 | 10 | 2552.9 |
+| exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 224 | 8% | 100% | 0.15 | 0.95 | 0.96 | 6 | 207.2 |
+| `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 0.14 | 0.95 | 1.00 | 10 | 2656.1 |
+| exact, `--coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 0.33 | 0.20 | 0.20 | 0 | 231.0 |
+| `--group --coverage 1`: the whole pocket must match | 4/20 | 0 | 100% | 20% | 0.33 | 0.20 | 0.20 | 0 | 14252.8 |
 
 Residues matched by the best hit of each kinase (from the `--coverage 0.1` runs), against the non-kinases:
 
 | types | kinases: residues matched | non-kinase structures by residues matched |
 | --- | --- | --- |
-| exact | 1IEP 28, 1OPJ 28, 2HYY 28, 3CS9 28, 2GQG 24, 3LCK 16, 4ASD 16, 1FGK 15, 1IR3 12, 1FIN 11, 1M17 11, 2SRC 11, 1QMZ 10, 1XKK 9, 1HCK 8, 3PP0 8, 1ATP 7, 1A06 6, 1JNK 6, 1CSN 5 | 3 residues: 33, 4 residues: 131, 5 residues: 58, 6 residues: 9 |
-| `--group` | 1IEP 28, 1OPJ 28, 2HYY 28, 3CS9 28, 2GQG 24, 1FGK 21, 3LCK 21, 4ASD 20, 1FIN 19, 1QMZ 17, 2SRC 15, 1ATP 14, 1M17 14, 1HCK 13, 1IR3 13, 1XKK 13, 1JNK 12, 1CSN 11, 3PP0 11, 1A06 8 | 4 residues: 1, 5 residues: 51, 6 residues: 122, 7 residues: 52, 8 residues: 9, 10 residues: 1 |
+| exact | 1IEP 28, 1OPJ 28, 2HYY 28, 3CS9 28, 2GQG 24, 3LCK 16, 4ASD 16, 1FGK 15, 1IR3 12, 1FIN 11, 1M17 11, 2SRC 11, 1QMZ 10, 1XKK 9, 1HCK 8, 3PP0 8, 1ATP 7, 1A06 6, 1JNK 6, 1CSN 3 | 3 residues: 77, 4 residues: 127, 5 residues: 19, 6 residues: 1 |
+| `--group` | 1IEP 28, 1OPJ 28, 2HYY 28, 3CS9 28, 2GQG 24, 1FGK 21, 3LCK 21, 4ASD 20, 1FIN 19, 1QMZ 17, 2SRC 15, 1ATP 14, 1M17 14, 1HCK 13, 1IR3 13, 1XKK 13, 1JNK 12, 1CSN 11, 3PP0 11, 1A06 8 | 4 residues: 28, 5 residues: 102, 6 residues: 76, 7 residues: 24, 8 residues: 5, 10 residues: 1 |
 
 ### `kinase_atp`: `-s 1ATP.cif --ligand ATP` (29 residues)
 
 | variant | kinases found | other structures hit | precision | recall | F1 | precision@20 | average precision | most residues matched by a non-kinase | search ms |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| exact residue types, default coverage (0.3) | 11/20 | 0 | 100% | 55% | 0.71 | 0.55 | 0.55 | 0 | 246.2 |
-| `--group`, default coverage (0.3) | 10/20 | 3 | 77% | 50% | 0.61 | 0.50 | 0.50 | 9 | 960.6 |
-| exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 0.14 | 1.00 | 1.00 | 6 | 254.8 |
-| `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 0.14 | 0.60 | 0.66 | 9 | 1003.2 |
-| exact, `--coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0.10 | 0.05 | 0.05 | 0 | 232.9 |
-| `--group --coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0.10 | 0.05 | 0.05 | 0 | 15890.6 |
+| exact residue types, default coverage (0.3) | 11/20 | 0 | 100% | 55% | 0.71 | 0.55 | 0.55 | 0 | 176.4 |
+| exact, `--atoms cacb` (CA+CB alignment, no functional tips) | 11/20 | 0 | 100% | 55% | 0.71 | 0.55 | 0.55 | 0 | 176.8 |
+| `--group`, default coverage (0.3) | 9/20 | 1 | 90% | 45% | 0.60 | 0.45 | 0.45 | 9 | 2113.9 |
+| exact, `--coverage 0.1`: every candidate, for the ranking | 20/20 | 225 | 8% | 100% | 0.15 | 1.00 | 1.00 | 6 | 216.9 |
+| `--group --coverage 0.1`: every candidate, for the ranking | 20/20 | 236 | 8% | 100% | 0.14 | 0.55 | 0.59 | 9 | 2206.5 |
+| exact, `--coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0.10 | 0.05 | 0.05 | 0 | 167.8 |
+| `--group --coverage 1`: the whole pocket must match | 1/20 | 0 | 100% | 5% | 0.10 | 0.05 | 0.05 | 0 | 10930.0 |
 
 Residues matched by the best hit of each kinase (from the `--coverage 0.1` runs), against the non-kinases:
 
 | types | kinases: residues matched | non-kinase structures by residues matched |
 | --- | --- | --- |
-| exact | 1ATP 29, 1CSN 11, 1HCK 11, 1IR3 11, 1QMZ 11, 1FGK 10, 1JNK 10, 2SRC 10, 3PP0 10, 1FIN 9, 2GQG 9, 1XKK 8, 3LCK 8, 4ASD 8, 1A06 7, 1M17 7, 2HYY 7, 3CS9 7, 1IEP 6, 1OPJ 6 | 3 residues: 31, 4 residues: 139, 5 residues: 64, 6 residues: 2 |
-| `--group` | 1ATP 29, 1CSN 16, 1HCK 15, 1JNK 14, 1IR3 13, 1FGK 12, 2SRC 12, 3PP0 11, 2GQG 10, 4ASD 10, 1A06 8, 1XKK 8, 1IEP 7, 1OPJ 7, 2HYY 7, 1FIN 6, 1M17 6, 1QMZ 6, 3CS9 5, 3LCK 5 | 4 residues: 13, 5 residues: 61, 6 residues: 111, 7 residues: 40, 8 residues: 8, 9 residues: 3 |
+| exact | 1ATP 29, 1CSN 11, 1HCK 11, 1IR3 11, 1QMZ 11, 1FGK 10, 1JNK 10, 2SRC 10, 3PP0 10, 1FIN 9, 2GQG 9, 1XKK 8, 3LCK 8, 4ASD 8, 1A06 7, 1M17 7, 2HYY 7, 3CS9 7, 1IEP 6, 1OPJ 6 | 3 residues: 71, 4 residues: 140, 5 residues: 12, 6 residues: 2 |
+| `--group` | 1ATP 29, 1CSN 16, 1HCK 15, 1JNK 14, 1IR3 13, 1FGK 12, 2SRC 12, 3PP0 11, 4ASD 10, 1A06 8, 1XKK 8, 1IEP 6, 2HYY 6, 1FIN 5, 1M17 5, 1OPJ 5, 1QMZ 5, 2GQG 5, 3LCK 5, 3CS9 4 | 3 residues: 10, 4 residues: 32, 5 residues: 113, 6 residues: 55, 7 residues: 20, 8 residues: 5, 9 residues: 1 |
 
 ## Distance window against index size
 
@@ -315,9 +326,9 @@ Residues matched by the best hit of each kinase (from the `--coverage 0.1` runs)
 
 | `--max-dist` Å | triplets | index size | build | peak RSS | `serine_triad`: positives found (+ others), search | `zinc_finger_4`: positives found (+ others), search | `zinc_finger_3`: positives found (+ others), search | `kinase_imatinib`: positives found (+ others), search | `kinase_atp`: positives found (+ others), search |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 10 | 4,879,805 | 108.2 MiB | 2.10 s | 721.6 MiB | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | 14/20 (+0), 163.2 ms | 11/20 (+0), 161.3 ms |
-| **12 (default)** | 11,590,763 | 249.5 MiB | 6.24 s | 1529.6 MiB | 25/25 (+6), 1.08 ms | 25/25 (+0), 7.67 ms | 25/25 (+1), 3.11 ms | 14/20 (+0), 225.2 ms | 11/20 (+0), 246.2 ms |
-| 14 | 24,427,772 | 508.8 MiB | 14.80 s | 2794.3 MiB | 25/25 (+6), 1.56 ms | 25/25 (+0), 8.06 ms | 25/25 (+1), 3.40 ms | 14/20 (+0), 280.9 ms | 12/20 (+0), 282.9 ms |
+| 10 | 4,879,757 | 30.8 MiB | 0.11 s | 273.7 MiB | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | refused: no three query residues lie within the index's CA-CA window of 3.0-10.0 Å | 14/20 (+0), 113.0 ms | 11/20 (+0), 111.2 ms |
+| **12 (default)** | 11,590,559 | 70.5 MiB | 0.25 s | 524.7 MiB | 25/25 (+2), 1.47 ms | 25/25 (+0), 5.86 ms | 25/25 (+0), 3.57 ms | 14/20 (+0), 167.7 ms | 11/20 (+0), 176.4 ms |
+| 14 | 24,427,789 | 140.7 MiB | 0.37 s | 934.5 MiB | 25/25 (+2), 2.06 ms | 25/25 (+0), 6.94 ms | 25/25 (+0), 4.02 ms | 14/20 (+0), 228.2 ms | 12/20 (+0), 228.6 ms |
 
 ## Folddisco and Foldseek
 
@@ -437,5 +448,29 @@ No threshold or default was changed in response: the numbers above are what the 
 ### 9. The tables above were re-timed on battery; the timings quoted in findings 1 to 6 were not
 
 The tables in this file were measured again for Milestone 8 with the laptop on battery, where its setting is macOS Low Power Mode. The index build reads 6.24 s there; it read 4.17 s when findings 1 to 6 were written (earlier binary, power state not recorded), and the other times quoted in those findings (build times in finding 2 and 6, alignment-budget timings in finding 1) are from that earlier measurement too. Whether the difference is the power mode or the binary was not separated. Sizes, peak memory, counts and every accuracy figure are unaffected and agree between the two.
+
+### 10. Milestone 9: new index format, functional tips; what the tables above now show
+
+The tables above were measured again for Milestone 9 on mains power with Low Power Mode off. The binary changed in three ways since findings 1 to 9 were written: the index format (`3DGIDX04`: postings name structures only, split over 256 shards, with a 24-byte record per residue in the file), the default alignment (`--atoms func`: CA, CB and a functional-tip point per residue; `--atoms cacb` is the alignment the earlier findings describe), and an optional calibrated partial mode (`--partial auto`, not used by any row of this file). The pocket default (coverage 0.3) and the distance window were not touched. How the tip weight was chosen, on which data, and the comparison with Folddisco and Foldseek are in `bench/FOLDDISCO_COMPARISON.md`; the tip weight was chosen on this corpus together with six enzyme families, so the rows here are development data for it, not a test.
+
+| on this corpus (256 structures) | before (finding 9's tables, battery) | now (mains) |
+| --- | --- | --- |
+| index, default: size, build, peak RSS | 249.5 MiB, 6.24 s, 1530 MiB | 70.5 MiB, 0.25 s, 525 MiB |
+| index, `--groups` | 406.7 MiB, 13.55 s, 2636 MiB | 92.1 MiB, 0.34 s, 745 MiB |
+| index at `--max-dist 14` | 508.8 MiB, 14.80 s, 2794 MiB | 140.7 MiB, 0.37 s, 935 MiB |
+| serine triad, default | 25/25 (+6), first false positive 1LPB at 0.849 Å, 24 of 25 ahead of it | 25/25 (+2), first false positive 1LPB at 1.271 Å, 25 of 25 ahead of it |
+| serine triad, `--max-rmsd 1.0` | 25/25 (+1) | 25/25 (+0) |
+| serine triad, `--group` | 24/25 found at the site (+79), 0.48 ahead of the first false positive | 25/25 (+26), 0.88 |
+| zinc finger, 4 and 3 residues | 25/25 (+0), 25/25 (+1) | 25/25 (+0), 25/25 (+0) |
+| 1IEP + STI: exact; `--group` | 14/20 (+0); 19/20 (+1) | 14/20 (+0); 19/20 (+1) |
+| 1ATP + ATP: exact; `--group` | 11/20 (+0); 10/20 (+3) | 11/20 (+0); 9/20 (+1) |
+| pocket search p50, exact: STI, ATP | 225 ms, 246 ms | 168 ms, 176 ms |
+| pocket search p50, `--group`: STI, ATP | 1036 ms, 961 ms | 2553 ms, 2114 ms |
+
+**What the tips changed here.** They act on the false positives of the short motifs and leave recall where it was. The control 1LPB, which sat inside the range of the true triads on CA and CB (finding 4), is now at 1.271 Å, above the worst true positive (0.946 Å), and four of the five decoys of finding 4 are gone at the default cut-off (3NZT stays, at 1.422 Å); the 3-residue zinc finger loses its one false positive. The kinase pockets are unchanged with exact types. With `--group` the ATP pocket loses one kinase and two other structures. The `--atoms cacb` rows of the tables reproduce the earlier numbers on the new index (triad +6, 3-residue zinc finger +1).
+
+**What the new index changed here.** The file is 3.5 times smaller and the build 25 times faster in the tables above, but the two columns were not timed in the same power state; the like-for-like figure, both binaries in one session, is in section 6 of the comparison (22 times on 12 threads, 4.1 times on one, for these 256 structures). Finding 6's first two points no longer hold: the build now scales with threads and its peak memory is 7.4 times the file, with the file 3.5 times smaller (525 MiB against 1530). The triplet count is 204 lower than before (11,590,559 against 11,590,763) because triangles are now enumerated from the stored coordinates, which are rounded to a grid, and a few at the edge of the distance window fall on the other side.
+
+**What got slower.** Pocket queries with `--group`: 2.55 s against 1.04 s for the imatinib pocket, in spite of the better power state. Such a query seeds about two million triangles, and a posting no longer says where in the structure a triangle is, so each is found again from the residue table. The exact pocket queries and the short motifs are at the earlier times or below them in these tables, which the power state may explain; measured in one session on the 1,000-structure corpus, every query type is slower than on the old format (section 6 of the comparison).
 
 <!-- findings:end -->

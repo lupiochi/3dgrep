@@ -82,6 +82,13 @@ priv fn plain_decimal(d: [u8]) -> Option<f64> {
     if negative { .Some(0.0 - value) } else { .Some(value) }
 }
 
+/// A temperature factor: a plain non-negative decimal, or none for a placeholder or anything
+/// else. Never an error: no search depends on this column being there.
+priv fn temperature(d: [u8]) -> Option<f64> {
+    let .Some(v) = plain_decimal(trim_blank(d)) else { return .None }
+    if v >= 0.0 { .Some(v) } else { .None }
+}
+
 /// A finite coordinate, or a `ParseError` naming the column.
 priv fn coord(d: [u8], line: u64, what: str) -> f64 fails { ParseError } {
     if plain_decimal(d) is .Some(v) { return v }
@@ -149,6 +156,7 @@ priv struct AtomColumns {
     y: Option<u64> = .None,
     z: Option<u64> = .None,
     model: Option<u64> = .None,
+    b_iso: Option<u64> = .None,
 }
 
 priv fn note_column(mut cols: AtomColumns, name: [u8]) {
@@ -168,6 +176,7 @@ priv fn note_column(mut cols: AtomColumns, name: [u8]) {
     if std.bytes.eq(name, b"Cartn_y") { cols.y = .Some(at) }
     if std.bytes.eq(name, b"Cartn_z") { cols.z = .Some(at) }
     if std.bytes.eq(name, b"pdbx_PDB_model_num") { cols.model = .Some(at) }
+    if std.bytes.eq(name, b"B_iso_or_equiv") { cols.b_iso = .Some(at) }
     cols.count += 1
 }
 
@@ -334,6 +343,7 @@ pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
                 res_seq: seq_number(field(row, spans, c_seq), line)?,
                 ins_code: ins,
                 pos: Vec3.new(x, y, z),
+                b_iso: if cols.b_iso is .Some(c_b) { temperature(field(row, spans, c_b)) } else { .None },
             })
         }
     }
@@ -386,6 +396,7 @@ pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
             res_seq: seq_number(rec[22..26], line)?,
             ins_code: if is_space(rec[26]) { ' ' } else { rec[26] },
             pos: Vec3.new(x, y, z),
+            b_iso: if rec.len >= 66 { temperature(rec[60..66]) } else { .None },
         })
     }
     if atoms.len() == 0 {
@@ -400,9 +411,92 @@ priv fn same_residue(a: AtomRecord, b: AtomRecord) -> bool {
     a.res_seq == b.res_seq && a.ins_code == b.ins_code && a.chain == b.chain && a.res_name == b.res_name
 }
 
+/// The first atom called `name` in one residue's records.
+priv fn atom_named(atoms: [AtomRecord], name: str) -> Option<Vec3> {
+    for a in atoms {
+        if a.name == name { return .Some(a.pos) }
+    }
+    .None
+}
+
+/// The side-chain atoms whose centroid is the functional tip of amino acid `aa`. Every set is
+/// closed under the label swaps a 180 degree flip of a ring, carboxylate, amide or guanidinium
+/// makes (`OD1`/`OD2`, `CD1`/`CD2` with `CE1`/`CE2`, `NH1`/`NH2`, ...), so its centroid does not
+/// depend on which way round the depositor named them.
+priv fn tip_atom_names(aa: u8) -> Vec<str> {
+    let names: Vec<str> = match aa {
+        0 => ["CB"],
+        1 => ["SG"],
+        2 => ["CG", "OD1", "OD2"],
+        3 => ["CD", "OE1", "OE2"],
+        4 => ["CG", "CD1", "CD2", "CE1", "CE2", "CZ"],
+        6 => ["CG", "ND1", "CD2", "CE1", "NE2"],
+        7 => ["CB", "CG1", "CG2", "CD1"],
+        8 => ["NZ"],
+        9 => ["CG", "CD1", "CD2"],
+        10 => ["SD"],
+        11 => ["CG", "OD1", "ND2"],
+        12 => ["CB", "CG", "CD"],
+        13 => ["CD", "OE1", "NE2"],
+        14 => ["CZ", "NH1", "NH2"],
+        15 => ["OG"],
+        16 => ["OG1"],
+        17 => ["CB", "CG1", "CG2"],
+        18 => ["CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
+        19 => ["OH"],
+        _ => [],
+    }
+    names
+}
+
+/// The functional tip `F` of one residue of type `aa`, from its atom records: one point where
+/// the side chain's chemistry sits. None for glycine, for an unknown residue type and for a
+/// residue deposited without the atoms the tip is built from; such a residue is aligned on CA
+/// and CB alone.
+///
+/// ```text
+/// Ser OG    Thr OG1    Cys SG (SE in selenocysteine)    Met SD (SE in selenomethionine)
+/// Tyr OH    Lys NZ     Ala CB
+/// Asp (CG, OD1, OD2), or (OD1, OD2) without CG      Glu (CD, OE1, OE2)
+/// Asn (CG, OD1, ND2)                                Gln (CD, OE1, NE2)
+/// Arg (CZ, NH1, NH2), or CZ alone                   His ring (CG, ND1, CD2, CE1, NE2)
+/// Phe ring (CG, CD1, CD2, CE1, CE2, CZ)             Trp indole, nine atoms
+/// Pro (CB, CG, CD)   Leu (CG, CD1, CD2)   Ile (CB, CG1, CG2, CD1)   Val (CB, CG1, CG2)
+/// ```
+///
+/// A histidine ring with atoms missing still gives a tip from the ones present when at least
+/// three are; every other set must be complete.
+pub fn functional_tip(aa: u8, atoms: [AtomRecord]) -> Option<Vec3> {
+    let names = tip_atom_names(aa)
+    if names.len() == 0 { return .None }
+    let sum = Vec3.zero()
+    let found: u64 = 0
+    for name in names {
+        if atom_named(atoms, name) is .Some(p) {
+            sum = sum.add(p)
+            found += 1
+        }
+    }
+    if found == names.len() || (aa == 6 && found >= 3) {
+        return .Some(sum.scale(1.0 / found.to_f64()))
+    }
+    // The fallbacks: a selenium in place of the sulfur, a carboxylate without its CG, a
+    // guanidinium reduced to its CZ.
+    if aa == 1 || aa == 10 { return atom_named(atoms, "SE") }
+    if aa == 2 {
+        if atom_named(atoms, "OD1") is .Some(a) && atom_named(atoms, "OD2") is .Some(b) {
+            return .Some(a.add(b).scale(0.5))
+        }
+        return .None
+    }
+    if aa == 14 { return atom_named(atoms, "CZ") }
+    .None
+}
+
 /// Residue frames of every residue that has a full `N`, `CA`, `C` backbone, in file order.
 /// A missing `O` falls back to the `C` position; a missing `CB` (always for glycine) becomes a
-/// virtual CB.
+/// virtual CB. Each frame carries its functional tip (`functional_tip`) and the CA atom's
+/// temperature factor as a pLDDT.
 pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
     let out: Vec<ResidueFrame> = []
     let from: u64 = 0
@@ -414,9 +508,11 @@ pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
         let c: Option<Vec3> = .None
         let o: Option<Vec3> = .None
         let cb: Option<Vec3> = .None
+        let ca_b: Option<f64> = .None
         for i in from..to {
             let name = atoms[i].name
             let pos = atoms[i].pos
+            if name == "CA" && ca is .None { ca_b = atoms[i].b_iso }
             // The first atom of each name wins, so a repeated record cannot move the frame.
             if name == "N" && n is .None { n = .Some(pos) }
             if name == "CA" && ca is .None { ca = .Some(pos) }
@@ -432,6 +528,9 @@ pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
                 .Some(p) => (p, false),
                 .None => (virtual_cb(pn, pca, pc), true),
             }
+            // A tip built from the CB needs a real one.
+            let tip: Option<Vec3> = if aa == 5 || (aa == 0 && is_virtual) { .None } else { functional_tip(aa, atoms[from..to]) }
+            let b = ca_b ?? 100.0
             out.push(ResidueFrame {
                 chain: first.chain.clone(),
                 res_seq: first.res_seq,
@@ -444,6 +543,9 @@ pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
                 o: o ?? pc,
                 cb: cb_pos,
                 virtual_cb: is_virtual,
+                tip: tip ?? cb_pos,
+                has_tip: tip is .Some(_),
+                plddt: if b > 100.0 { 100.0 } else { b },
             })
         }
         from = to

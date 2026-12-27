@@ -1,13 +1,18 @@
 namespace grep3d
 
+/// The keys looked up for query vertices `a`, `b`, `c` in this vertex order, appended to `out`.
+priv fn probe_keys(mode: MatchMode, a: Site, b: Site, c: Site, tolerance: f64, mut out: Vec<TripletKey>) {
+    probe_plan(mode, a, b, c, tolerance).keys(mode, mut out)
+}
+
 priv fn sites_of(pocket: Vec<ResidueFrame>) -> Vec<Site> { [Site.of(r) for r in pocket] }
 
 /// Reads the handedness bit back out of a key. Searching never decodes a key, it only compares
 /// them, so the layout is read here, by the tests that pin it down.
-priv fn key_right_handed(k: TripletKey) -> bool { (k.bits >> 14) & 1 == 1 }
+priv fn key_right_handed(k: TripletKey) -> bool { (k.bits >> 1) & 1 == 1 }
 
-/// True for a key built from physicochemical groups: its top bit.
-priv fn key_is_group(k: TripletKey) -> bool { (k.bits >> 63) == 1 }
+/// True for a key built from physicochemical groups: bit 26.
+priv fn key_is_group(k: TripletKey) -> bool { (k.bits >> 26) & 1 == 1 }
 
 /// `pocket` with every CA and CB pushed up to `amount` Å in its own random direction.
 priv fn jittered_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>, amount: f64) -> Vec<ResidueFrame> {
@@ -15,19 +20,8 @@ priv fn jittered_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>, amount: f64)
     for r in pocket {
         let ca_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
         let cb_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
-        out.push(ResidueFrame {
-            chain: r.chain.clone(),
-            res_seq: r.res_seq,
-            ins_code: r.ins_code,
-            res_name: r.res_name.clone(),
-            aa: r.aa,
-            n: r.n,
-            ca: r.ca.add(ca_step),
-            c: r.c,
-            o: r.o,
-            cb: r.cb.add(cb_step),
-            virtual_cb: r.virtual_cb,
-        })
+        let tip_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        out.push(ResidueFrame { ca: r.ca.add(ca_step), cb: r.cb.add(cb_step), tip: r.tip.add(tip_step), ..r.clone() })
     }
     out
 }
@@ -56,19 +50,7 @@ priv fn with_distinct_types(pocket: Vec<ResidueFrame>, first: u64) -> Vec<Residu
     for i in 0..pocket.len() {
         let r = pocket[i]
         let aa = ((first + i) % 20).to_u8()
-        out.push(ResidueFrame {
-            chain: r.chain.clone(),
-            res_seq: r.res_seq,
-            ins_code: r.ins_code,
-            res_name: aa_name(aa),
-            aa,
-            n: r.n,
-            ca: r.ca,
-            c: r.c,
-            o: r.o,
-            cb: r.cb,
-            virtual_cb: r.virtual_cb,
-        })
+        out.push(ResidueFrame { res_name: aa_name(aa), aa, ..r.clone() })
     }
     out
 }
@@ -87,30 +69,47 @@ priv fn shuffled_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>) -> Vec<Resid
     [pocket[k].clone() for k in order]
 }
 
-test "key: fields land in their own bits" {
-    let k = pack_key(.Group, 6, 5, 4, 31, 0, 17, 63, 0, 33, true)
+test "key: fields land in their own bits, in 40 of them, and the shard is the low byte of the type rank" {
+    let k = pack_key(.Group, 4, 5, 6, 15, 0, 9, 13, 0, 7, true)
     assert key_is_group(k)
     assert key_right_handed(k)
     assert !key_right_handed(k.mirrored())
     assert k.mirrored().mirrored() == k
-    assert (k.bits >> 58) & 31 == 6
-    assert (k.bits >> 53) & 31 == 5
-    assert (k.bits >> 48) & 31 == 4
-    assert (k.bits >> 43) & 31 == 31
-    assert (k.bits >> 38) & 31 == 0
-    assert (k.bits >> 33) & 31 == 17
-    assert (k.bits >> 27) & 63 == 63
-    assert (k.bits >> 21) & 63 == 0
-    assert (k.bits >> 15) & 63 == 33
-    assert k.bits & 0x3fff == 0
-    let e = pack_key(.Exact, 20, 0, 0, 0, 0, 0, 0, 0, 0, false)
-    assert !key_is_group(e) && !key_right_handed(e)
-    // Exact keys sort before group keys, and by type before geometry.
-    assert e < k
+    let rank = type_rank(4, 5, 6)
+    assert k.shard() == rank & 255 && (k.bits >> 32) == k.shard()
+    assert (k.bits >> 27) & 31 == rank >> 8
+    assert (k.bits >> 22) & 15 == 15
+    assert (k.bits >> 18) & 15 == 0
+    assert (k.bits >> 14) & 15 == 9
+    assert (k.bits >> 10) & 15 == 13
+    assert (k.bits >> 6) & 15 == 0
+    assert (k.bits >> 2) & 15 == 7
+    assert k.bits & 1 == 0
+    assert k.local().to_u64() == k.bits & 0xffff_ffff
+    let e = pack_key(.Exact, 20, 20, 20, 15, 15, 15, 15, 15, 15, true)
+    assert !key_is_group(e) && key_right_handed(e)
+    // The largest key there is still fits 40 bits.
+    assert e.bits < (1 << 40) && e.shard() < KEY_SHARDS
+    // Every ascending type triple has its own rank, so no two share both a shard and the rank
+    // bits kept inside it.
+    let seen: Vec<bool> = [false for _ in 0..1771]
+    for c in 0..21 {
+        for b in 0..(c + 1) {
+            for a in 0..(b + 1) {
+                let r = type_rank(a.to_u8(), b.to_u8(), c.to_u8())
+                assert r < 1771 && !seen[r]
+                seen[r] = true
+                let key = pack_key(.Exact, a.to_u8(), b.to_u8(), c.to_u8(), 0, 0, 0, 0, 0, 0, false)
+                assert key.shard() == r & 255 && (key.bits >> 27) & 31 == r >> 8
+            }
+        }
+    }
     // CA bins are 1.5 Å wide and start at 2 Å; CB bins are 1.25 Å wide and start at 0.
     assert ca_bin(7.99) == 3 && ca_bin(8.0) == 4 && ca_bin(2.0) == 0 && ca_bin(3.49) == 0 && ca_bin(3.5) == 1
-    assert ca_bin(-1.0) == 0 && ca_bin(0.0 / 0.0) == 0 && ca_bin(1.0e12) == 31
-    assert cb_bin(6.24) == 4 && cb_bin(6.25) == 5 && cb_bin(0.0) == 0 && cb_bin(-3.0) == 0 && cb_bin(1.0e12) == 63
+    // Both axes end at bin 15: 24.5 Å between CA atoms, 18.75 Å between CB atoms, far past
+    // anything an index holds.
+    assert ca_bin(-1.0) == 0 && ca_bin(0.0 / 0.0) == 0 && ca_bin(1.0e12) == 15
+    assert cb_bin(6.24) == 4 && cb_bin(6.25) == 5 && cb_bin(0.0) == 0 && cb_bin(-3.0) == 0 && cb_bin(1.0e12) == 15
 }
 
 test "key: a distance on a bin boundary needs the multi-probe" {
@@ -146,7 +145,7 @@ test "probe: one neighbour per axis, the nearer one, and only within tolerance" 
     let b = Site { aa: 6, ca: Vec3.new(7.1, 0.0, 0.0), cb: Vec3.new(7.1, 0.0, 0.0).add(cb_up) }
     let c = Site { aa: 15, ca: Vec3.new(3.55, 6.0, 0.0), cb: Vec3.new(3.55, 6.0, 0.0).add(cb_up) }
     let own = triplet_key(.Exact, a, b, c)
-    assert (own.bits >> 43) & 31 == 3
+    assert (own.bits >> 22) & 15 == 3
 
     // The CB sides equal the CA sides, in bin 5 = [6.25, 7.5): the nearest edge of all six is
     // 0.40 Å away. Below that no neighbour is in reach: one key.
@@ -161,7 +160,7 @@ test "probe: one neighbour per axis, the nearer one, and only within tolerance" 
     assert wide.len() == 64 || wide.len() == 128
     let lower = false
     for k in wide {
-        let bin = (k.bits >> 43) & 31
+        let bin = (k.bits >> 22) & 15
         assert bin == 3 || bin == 2
         if bin == 2 { lower = true }
     }
@@ -242,7 +241,8 @@ test "keys do not change under rotation, translation or residue order" (seed: u6
     assert grouped.len() == base.len()
     for tr in grouped {
         assert key_is_group(tr.key)
-        assert (tr.key.bits >> 58) & 31 == aa_group(q[tr.a.to_u64()].aa).to_u64()
+        let rank = type_rank(aa_group(q[tr.a.to_u64()].aa), aa_group(q[tr.b.to_u64()].aa), aa_group(q[tr.c.to_u64()].aa))
+        assert tr.key.shard() == rank & 255
     }
 }
 

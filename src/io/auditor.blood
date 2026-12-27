@@ -1,0 +1,162 @@
+/// Running an audit over files: `3dgrep audit-split` and the MCP tool `audit_dataset_split`.
+///
+/// Capability invariant: reading needs `std.sys.Fs`, and the command line's parallel run adds
+/// the task pool. Nothing here can reach a network, start a process or read the environment.
+namespace grep3d
+
+/// One test file's worth of work for a worker: everything it needs, nothing shared but the
+/// mapped index.
+pub struct AuditJob {
+    pub id: str,
+    pub path: str,
+    pub data: Vec<u8>,
+}
+
+/// What a worker made of one test file.
+pub enum AuditOutcome {
+    Audited { found: FileAudit },
+    /// The file was not audited; `why` says what was wrong with it.
+    Unread { path: str, why: str },
+}
+
+/// Parses one test file and audits its sites against the index image `index`. Pure: this is
+/// the function the workers run.
+pub fn run_audit_job(job: AuditJob, index: [u8], plan: AuditPlan) -> AuditOutcome {
+    let view = match try IndexView.open(index) {
+        .Ok(v) => v,
+        .Err(e) => return .Unread { path: job.path.clone(), why: e.why },
+    }
+    match try parse_structure(job.id, job.data) {
+        .Err(e) => .Unread { path: job.path.clone(), why: "line ${e.line}: ${e.why}" },
+        .Ok(structure) => .Audited { found: audit_structure(view, structure, plan) },
+    }
+}
+
+/// How many test files are read before the workers get them.
+priv const AUDIT_BATCH_FILES: u64 = 64
+
+/// A finished audit: one entry per test file that was read, in path order, and one line per
+/// file that was not.
+pub struct AuditRun {
+    pub files: Vec<FileAudit>,
+    pub unread: Vec<str>,
+    /// Structures in the training index.
+    pub train_structures: u64,
+}
+
+/// Checks `plan` against the index it will be searched in, before any file is read: a wrong
+/// option is one error, not one per site.
+priv fn check_audit_plan(index: IndexView, plan: AuditPlan) fails { QueryError } {
+    if plan.search.mode is .Group && !index.groups {
+        fail QueryError { why: "matching by physicochemical group needs a training index built with --groups" }
+    }
+    if !(plan.search.coverage > 0.0) || plan.search.coverage > 1.0 {
+        fail QueryError { why: "the share of a site that must match is above 0 and at most 1" }
+    }
+    if !(plan.search.max_rmsd > 0.0) {
+        fail QueryError { why: "the RMSD limit must be above 0" }
+    }
+    if PocketRadius.check(plan.radius) is .None {
+        fail QueryError { why: "radius must be above 0 and at most 30 Å" }
+    }
+    if plan.min_residues < 3 {
+        fail QueryError { why: "a site has at least 3 residues" }
+    }
+    if plan.min_matched < 3 {
+        fail QueryError { why: "a match has at least 3 residues" }
+    }
+}
+
+/// Audits every structure file below `test_dir` against the index at `index_path`, test files
+/// in parallel. For paths the operator typed.
+pub fn audit_directory(index_path: str, test_dir: str, plan: AuditPlan) -> AuditRun needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError, IndexError, QueryError } {
+    let file = open_index(index_path)?
+    defer { IndexFile.close(move file) }
+    let index = file.bytes()
+    let view = IndexView.open(index)?
+    check_audit_plan(view, plan)?
+    let paths = list_structure_files(test_dir)?
+    if paths.len() == 0 {
+        fail StoreError { path: test_dir.clone(), why: "no structure file (.cif, .pdb) in the test folder" }
+    }
+    let ids = structure_ids_below(test_dir, paths)
+    let run = AuditRun { files: [], unread: [], train_structures: view.n_structures }
+    let next: u64 = 0
+    while next < paths.len() {
+        let end = if next + AUDIT_BATCH_FILES < paths.len() { next + AUDIT_BATCH_FILES } else { paths.len() }
+        let jobs: Vec<AuditJob> = []
+        for i in next..end {
+            match try read_file(paths[i]) {
+                .Ok(data) => jobs.push(AuditJob { id: ids[i].clone(), path: paths[i].clone(), data }),
+                .Err(e) => run.unread.push("${e.path}: ${e.why}"),
+            }
+        }
+        let outcomes = std.tasks.par_map_dynamic(jobs, 1) { job => run_audit_job(job, index, plan) }
+        for outcome in move outcomes {
+            match move outcome {
+                .Audited { found } => run.files.push(found),
+                .Unread { path, why } => run.unread.push("$path: $why"),
+            }
+        }
+        next = end
+    }
+    run
+}
+
+/// The structure files directly below and inside the folder `asked`, which must sit inside
+/// `root` when there is one: the path is checked as text (`steps_inside`), every step of it is
+/// looked at without following a link, and the walk below it follows none either. The files
+/// themselves are read later, each through `read_file_inside`.
+pub fn list_structure_files_guarded(root: Option<str>, asked: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let .Some(folder) = root else { return list_structure_files(asked)? }
+    let base = try { std.sys.Fs.resolve(folder)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: folder.clone(), why: "the folder this server may read: $kind" },
+    }
+    let steps = steps_inside(folder, base, asked)?
+    let path: str = if base == "/" { "" } else { base.clone() }
+    for step in steps {
+        path = "$path/$step"
+        let st = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { kind, path: _ } => fail StoreError { path: asked.clone(), why: "$kind" },
+        }
+        if st.kind is .Symlink {
+            fail StoreError { path: asked.clone(), why: "$path is a symbolic link, and links are not followed here" }
+        }
+        if !(st.kind is .Dir) { fail StoreError { path: asked.clone(), why: "$path is not a folder" } }
+    }
+    list_structure_files(path)?
+}
+
+/// `audit_directory` for a folder named by someone other than the operator (an MCP tool call):
+/// one file at a time, with the file system as the only capability, at most `max_files` test
+/// files, and with a `root` nothing outside that folder and no symbolic link.
+pub fn audit_directory_guarded(index_path: str, root: Option<str>, test_dir: str, plan: AuditPlan, max_files: u64) -> AuditRun needs { std.sys.Fs } fails { StoreError, IndexError, QueryError } {
+    let file = open_index(index_path)?
+    defer { IndexFile.close(move file) }
+    let view = IndexView.open(file.bytes())?
+    check_audit_plan(view, plan)?
+    let paths = list_structure_files_guarded(root, test_dir)?
+    if paths.len() == 0 {
+        fail StoreError { path: test_dir.clone(), why: "no structure file (.cif, .pdb) in the test folder" }
+    }
+    if paths.len() > max_files {
+        fail StoreError { path: test_dir.clone(), why: "${paths.len()} structure files, more than the $max_files one call may audit" }
+    }
+    let run = AuditRun { files: [], unread: [], train_structures: view.n_structures }
+    for path in paths {
+        match try read_structure_guarded(root, path) {
+            .Ok(structure) => run.files.push(audit_structure(view, structure, plan)),
+            .Err(e) => run.unread.push("${e.path}: ${e.why}"),
+        }
+    }
+    run
+}
+
+/// Reads a sites file (`parse_sites`). For a path the operator typed.
+pub fn load_sites(path: str) -> Vec<NamedSite> needs { std.sys.Fs } fails { StoreError, QueryError } {
+    let data = read_file(path)?
+    let text = try { std.text.from_utf8_slice(data)? } catch {
+        _ => fail StoreError { path: path.clone(), why: "the sites file is not valid UTF-8" },
+    }
+    parse_sites(text)?
+}

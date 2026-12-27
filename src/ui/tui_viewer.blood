@@ -974,13 +974,14 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                         v.on_click(.Pick { at })
                     }
                     let open = s.hits[s.selected]
-                    v.text("    query      hit        CA    CB  (Å)", .{ dim: true })
+                    v.text("    query      hit        CA    CB   tip  (Å)", .{ dim: true })
                     for m in open.matches {
                         let line: str = "    "
                         line.push(pad_end(m.query_label, 11))
                         line.push(pad_end(m.hit_label, 9))
                         line.push(pad_start(fixed(m.query_ca.dist(m.hit_ca), 2), 6))
                         line.push(pad_start(fixed(m.query_cb.dist(m.hit_cb), 2), 6))
+                        line.push(pad_start(if m.tip_dev is .Some(dev) { fixed(dev, 2) } else { "-" }, 6))
                         v.text_untrusted(line)
                     }
                 }
@@ -990,7 +991,7 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                     v.text("nothing to show")
                 } else {
                     let open = s.hits[s.selected]
-                    v.text_untrusted("${open.structure_id}  rmsd ${fixed(open.rmsd, 3)} Å  max ${fixed(open.max_dist_dev, 3)} Å  zoom ${fixed(s.zoom, 2)}", .{ bold: true })
+                    v.text_untrusted("${open.structure_id}  rmsd ${fixed(open.rmsd, 3)} Å  cacb ${fixed(open.cacb_rmsd, 3)} Å  ${open.matches.len()}/${open.query_residues}  max ${fixed(open.max_dist_dev, 3)} Å  zoom ${fixed(s.zoom, 2)}", .{ bold: true })
                     v.rich { mut v =>
                         v.span("⣿ query ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
                         v.span("⣿ hit", .{ foreground: ink_color(INK_HIT, DEPTH_MID) })

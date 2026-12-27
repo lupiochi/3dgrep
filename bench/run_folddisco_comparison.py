@@ -9,15 +9,20 @@ bench/mcsa_manifest.json. Writes bench/FOLDDISCO_COMPARISON.md.
 Four experiments, after Kim et al., "Folddisco" (the figure each one follows is named in the
 report):
 
+    tune   3dgrep's tip weight and miss penalty, tried on development data only (Tier 1 and
+           the six development families); run before anything else, and the values it led to
+           are the defaults compiled into ./3dgrep
     exp1   a three-residue catalytic triad and a four- and three-residue zinc finger, on the
            256-structure corpus (Tier 1) and the 1,000-structure one (Tier 2)
+    probe  Folddisco's distance and angle tolerances on the triad query of exp1 (Tier 1), and
+           the hash features of the triad in both clans
     exp2   twelve catalytic sites from M-CSA, each searched in Tier 2
     exp3   the DFG-out and DFG-in kinase switch motifs, and a ligand pocket of a family the
            pocket defaults were never tuned on
     exp4   index time, memory and size, query latency, binary size and source size
-    ablation   3dgrep alone: its two hit orders (`--sort rmsd`, `--sort score`) with and
-           without partial matches, on the twelve families split into a development half
-           and a held-out half, and on the queries of exp1
+    ablation   3dgrep alone: CA+CB against CA+CB+tip, and every residue against calibrated and
+           fixed partial matches, on the twelve families split into a development half and a
+           held-out half
 
 The tools are the binaries in bench/bin/ (Folddisco, Foldseek) and ./3dgrep. Every method is
 judged by bench/scoring.py from the tool's own output order. Raw results go to
@@ -67,6 +72,9 @@ RAW = os.path.join(HERE, "comparison.json")
 WORK = os.path.join(HERE, "index")
 SOURCES = os.path.join(HERE, "tmp", "src")
 GREP3D = os.path.join(ROOT, "3dgrep")
+# The release binary of the previous milestone (index format 3DGIDX03), kept to time the old
+# index and search beside the new ones in the same session. Optional.
+GREP3D_M8 = os.path.join(HERE, "bin", "3dgrep_m8")
 FOLDDISCO = os.path.join(HERE, "bin", "folddisco", "bin", "folddisco")
 FOLDSEEK = os.path.join(HERE, "bin", "foldseek", "bin", "foldseek")
 
@@ -78,9 +86,13 @@ RSS_UNIT = 1 if sys.platform == "darwin" else 1024
 MIB = 1024.0 * 1024.0
 
 # (key, tool, what it is, extra arguments). `{n}` is the number of query residues.
+CACB = ["--atoms", "cacb", "--partial", "strict"]
+FUNC = ["--atoms", "func", "--partial", "strict"]
+AUTO = ["--atoms", "func", "--partial", "auto"]
 METHODS = [
-    ("g15", "3dgrep", "3dgrep, default (`--max-rmsd 1.5`)", []),
-    ("g10", "3dgrep", "3dgrep `--max-rmsd 1.0`", ["--max-rmsd", "1.0"]),
+    ("g_cacb", "3dgrep", "3dgrep `--atoms cacb`, every residue (the previous method)", CACB),
+    ("g_func", "3dgrep", "3dgrep `--atoms func`, every residue (the default)", FUNC),
+    ("g_auto", "3dgrep", "3dgrep `--atoms func --partial auto`", AUTO),
     ("fd", "folddisco", "Folddisco, default", []),
     ("fd_paper", "folddisco", "Folddisco `-d 0.5 -a 5`", ["-d", "0.5", "-a", "5"]),
     ("fd_conf", "folddisco", "Folddisco `--confident`", ["--confident"]),
@@ -175,6 +187,8 @@ def id_of(name):
 def index_paths(tier, threads=THREADS):
     base = os.path.join(WORK, f"t{tier}_{threads}")
     return {"3dgrep": os.path.join(base, "grep3d.3dg"),
+            "3dgrep_m8": os.path.join(WORK, "m8", f"t{tier}_{threads}.3dg"),
+            "3dgrep_m8_groups": os.path.join(WORK, "m8", f"t{tier}_{threads}_groups.3dg"),
             "3dgrep_groups": os.path.join(base, "grep3d_groups.3dg"),
             "folddisco": os.path.join(base, "folddisco", "index"),
             "foldseek": os.path.join(base, "foldseek", "db")}
@@ -186,12 +200,13 @@ def folder_bytes(folder):
 
 def build(tool, flat, out, threads):
     """Builds one index from scratch and measures it."""
-    if tool in ("3dgrep", "3dgrep_groups"):
+    if tool.startswith("3dgrep"):
         os.makedirs(os.path.dirname(out), exist_ok=True)
         if os.path.exists(out):
             os.remove(out)
         env = {"BLOOD_THREADS": str(threads)}
-        cmd = [GREP3D, "index", flat, "--out", out] + (["--groups"] if tool == "3dgrep_groups" else [])
+        binary = GREP3D_M8 if tool.startswith("3dgrep_m8") else GREP3D
+        cmd = [binary, "index", flat, "--out", out] + (["--groups"] if tool.endswith("_groups") else [])
         done = run(cmd, env)
         size = os.path.getsize(out) if os.path.exists(out) else 0
     else:
@@ -208,7 +223,29 @@ def build(tool, flat, out, threads):
     if done["code"] != 0:
         sys.exit(f"{tool} index failed: {shown(cmd, env)}\n{done['stdout'][-2000:]}{done['stderr'][-2000:]}")
     return {"command": shown(cmd, env), "wall_s": done["wall_s"], "peak_rss": done["peak_rss"], "bytes": size,
-            "summary": B.first_line(done["stdout"]) if tool.startswith("3dgrep") else ""}
+            "summary": B.first_line(done["stdout"]) if tool.startswith("3dgrep") else "",
+            "parts": index_parts(done["stdout"]) if tool.startswith("3dgrep") else {}}
+
+
+INDEX_PARTS = [
+    ("keys", re.compile(r"(\d+) distinct keys")), ("postings", re.compile(r"(\d+) postings")),
+    ("triplets", re.compile(r"(\d+) triplets")), ("residues", re.compile(r"(\d+) residues")),
+    ("residue_table_mib", re.compile(r"residue table ([\d.]+) MiB")),
+    ("directory_mib", re.compile(r"key directory ([\d.]+) MiB")),
+    ("postings_mib", re.compile(r"postings ([\d.]+) MiB")),
+    ("hash_ms", re.compile(r"parse and hash ([\d.]+) ms")), ("shard_ms", re.compile(r"encode shards ([\d.]+) ms")),
+    ("write_ms", re.compile(r"write ([\d.]+) ms")),
+]
+
+
+def index_parts(text):
+    """What `3dgrep index` says about what it wrote: counts, section sizes, time per phase."""
+    out = {}
+    for name, pattern in INDEX_PARTS:
+        found = pattern.search(text)
+        if found:
+            out[name] = float(found.group(1))
+    return out
 
 
 def ensure_indexes(corpus, tier, log, groups=False):
@@ -257,18 +294,20 @@ def from_folddisco(token):
     return f"{found.group(1)}:{number}"
 
 
-def grep3d_query(index, structure, residues=None, ligand=None, extra=(), threads=THREADS):
-    cmd = [GREP3D, "query", index, "--structure", structure]
+def grep3d_query(index, structure, residues=None, ligand=None, extra=(), threads=THREADS, binary=GREP3D):
+    cmd = [binary, "query", index, "--structure", structure]
     cmd += ["--ligand", ligand] if ligand else ["--residues", residues]
     cmd += list(extra) + ["--max-hits", "1000000", "--json"]
     env = {"BLOOD_THREADS": str(threads)}
     done = run(cmd, env)
-    out = {"command": shown(cmd, env), "code": done["code"], "wall_s": done["wall_s"], "matches": []}
+    out = {"command": shown(cmd, env), "code": done["code"], "wall_s": done["wall_s"],
+           "peak_rss": done["peak_rss"], "matches": []}
     if done["code"] not in (0, 1):
         out["error"] = B.first_line(done["stderr"])
         return out
     report = json.loads(done["stdout"])
     out["elapsed_ms"] = report["elapsed_ms"]
+    out["truncated"] = bool(report.get("truncated", False))
     out["query_residues"] = report["residues"]
     position = {label: i for i, label in enumerate(report["residues"])}
     for hit in report["hits"]:
@@ -277,6 +316,7 @@ def grep3d_query(index, structure, residues=None, ligand=None, extra=(), threads
             chain, number = selector_parts(pair["hit"])
             residues_hit[position[pair["query"]]] = f"{chain}:{number}"
         out["matches"].append({"id": B.structure_of(hit), "residues": residues_hit, "rmsd": hit["rmsd"],
+                               "cacb_rmsd": hit.get("cacb_rmsd", hit["rmsd"]),
                                "matched": hit["matched"], "idf": hit["idf"], "score": hit["score"],
                                "target_residues": hit["target_residues"]})
     return out
@@ -289,7 +329,8 @@ def folddisco_query(index, structure, residues, extra=(), threads=THREADS, per_s
     cmd = [FOLDDISCO, "query", "-p", structure, "-q", residues, "-i", index, "-t", str(threads)]
     cmd += list(extra) + (["--per-structure"] if per_structure else []) + ["--header"]
     done = run(cmd)
-    out = {"command": shown(cmd), "code": done["code"], "wall_s": done["wall_s"], "matches": []}
+    out = {"command": shown(cmd), "code": done["code"], "wall_s": done["wall_s"],
+           "peak_rss": done["peak_rss"], "matches": []}
     if done["code"] != 0:
         out["error"] = last_lines(done["stderr"], 1)
         return out
@@ -334,7 +375,7 @@ def foldseek_query(db, structure, extra=(), threads=THREADS, chains=None):
            "--threads", str(threads), "-v", "1"] + list(extra)
     done = run(cmd)
     out = {"command": shown(cmd).replace(os.path.relpath(scratch, ROOT), "bench/tmp/foldseek_run"),
-           "code": done["code"], "wall_s": done["wall_s"], "matches": []}
+           "code": done["code"], "wall_s": done["wall_s"], "peak_rss": done["peak_rss"], "matches": []}
     if done["code"] != 0 or not os.path.exists(table):
         out["error"] = last_lines(done["stderr"] or done["stdout"], 1)
     else:
@@ -545,6 +586,152 @@ def same_output(a, b):
            [(m["id"], m["residues"], m["rmsd"]) for m in b["matches"]]
 
 
+# ── Folddisco's tolerances on the triad query ────────────────────────────────────────────────
+
+# (key, what it is, extra arguments). `-d` and `-a` widen how far a distance or an angle of a
+# residue pair may be from the query's; `--expand-radius` is how many of a pair's features may
+# sit in a neighbouring bin at once (1 by default).
+PROBE_SETTINGS = [
+    ("default", "default (`-d 0.5 -a 5`)", []),
+    ("d15", "`-d 1.5 -a 5` (wide distance)", ["-d", "1.5", "-a", "5"]),
+    ("d15_r7", "`-d 1.5 -a 5 --expand-radius 7` (wide distance, every feature may move at once)",
+     ["-d", "1.5", "-a", "5", "--expand-radius", "7"]),
+    ("a180", "`-d 0.5 -a 180` (angles unconstrained)", ["-d", "0.5", "-a", "180"]),
+    ("d15_a180", "`-d 1.5 -a 180` (wide distance, angles unconstrained)", ["-d", "1.5", "-a", "180"]),
+    ("d15_a180_r2", "`-d 1.5 -a 180 --expand-radius 2`", ["-d", "1.5", "-a", "180", "--expand-radius", "2"]),
+    ("a180_r5", "`-d 0.5 -a 180 --expand-radius 5`", ["-d", "0.5", "-a", "180", "--expand-radius", "5"]),
+    ("d15_a180_r7", "`-d 1.5 -a 180 --expand-radius 7`", ["-d", "1.5", "-a", "180", "--expand-radius", "7"]),
+]
+PROBE_REFERENCE = [("g_cacb", CACB), ("g_func", FUNC)]
+# The five geometric features of Folddisco's default hash of a residue pair (1, 2), as its source
+# computes them (`get_pdb_tr_feature`), and the three pairs of a triad.
+FD_FEATURES = ["CA-CA distance", "CB-CB distance", "angle between CA1→CB1 and CA2→CB2",
+               "torsion N1-CA1-CB1-CB2", "torsion CB1-CB2-CA2-N2"]
+FD_PAIRS = [("his", "acid"), ("his", "ser"), ("acid", "ser")]
+
+
+def unit(v):
+    size = math.sqrt(B.dot(v, v))
+    return [x / size for x in v]
+
+
+def torsion(a, b, c, d):
+    """Folddisco's `calc_torsion_radian`."""
+    v1, v2, v3 = B.minus(b, a), B.minus(c, b), B.minus(d, c)
+    r, s = unit(B.cross(v1, v2)), unit(B.cross(v2, v3))
+    t = unit(B.cross(r, unit(v2)))
+    return -math.atan2(B.dot(s, t), B.dot(r, s))
+
+
+def fd_features(a, b):
+    """The values of FD_FEATURES for residues `a` and `b` ({atom name: xyz}); angles in radians."""
+    u, v = unit(B.minus(a["CB"], a["CA"])), unit(B.minus(b["CB"], b["CA"]))
+    return [B.distance(a["CA"], b["CA"]), B.distance(a["CB"], b["CB"]),
+            math.acos(max(-1.0, min(1.0, B.dot(u, v)))),
+            torsion(a["N"], a["CA"], a["CB"], b["CB"]), torsion(a["CB"], b["CB"], b["CA"], b["N"])]
+
+
+def fd_bins(features):
+    """The bins Folddisco's default hash puts those values in: a distance in the nearest of 16
+    steps of 1.2 Å from 2 Å, an angle as its sine and its cosine, each in the nearest of 4 steps
+    of 2/3 from -1."""
+    def step(value):
+        return max(0, int((value - 2.0) / (18.0 / 15.0) + 0.5))
+
+    def part(value):
+        return max(0, int((value + 1.0) / (2.0 / 3.0) + 0.5))
+
+    return [step(features[0]), step(features[1])] + [(part(math.sin(t)), part(math.cos(t))) for t in features[2:]]
+
+
+def typical(values, angle):
+    """The median of distances; the circular mean of angles, in degrees."""
+    if not angle:
+        return statistics.median(values)
+    return math.degrees(math.atan2(statistics.fmean(math.sin(v) for v in values),
+                                   statistics.fmean(math.cos(v) for v in values)))
+
+
+def probe_features(corpus, query, groups):
+    """Folddisco's pair features of the catalytic triad of the query and of every triad
+    bench/run_benchmark.py finds in the two clans, and how often each lands in the query's bin."""
+    def triad_features(residues):
+        if not all(name in atoms for atoms in residues.values() for name in ("N", "CA", "CB")):
+            return None
+        return [fd_features(residues[first], residues[second]) for first, second in FD_PAIRS]
+
+    atoms = B.read_atoms(corpus.path[query["structure"]])
+    place = {(key[0], key[1]): value for key, value in atoms.items()}
+    his, acid, ser = [place[tuple(selector.split(":"))] for selector in query["residues"].split(",")]
+    wanted = triad_features({"his": his, "acid": acid, "ser": ser})
+    wanted_bins = [fd_bins(features) for features in wanted]
+    out = {"pairs": [f"{a}-{b}" for a, b in FD_PAIRS], "features": FD_FEATURES,
+           "query": {"values": wanted, "bins": wanted_bins}, "clans": {}}
+    for clan, members in groups.items():
+        triads = []
+        for sid in sorted(members):
+            residues = B.read_atoms(corpus.path[sid])
+            for triad in B.catalytic_triads(residues).values():
+                features = triad_features({name: residues[triad[name]] for name in ("his", "acid", "ser")})
+                if features is not None:
+                    triads.append((sid, features))
+        cell = {"triads": len(triads), "structures": len({sid for sid, _ in triads}), "typical": [], "same_bin": [],
+                "same_hash": [], "pairs_same": []}
+        for pair in range(len(FD_PAIRS)):
+            bins = [fd_bins(features[pair]) for _, features in triads]
+            cell["typical"].append([typical([features[pair][f] for _, features in triads], f >= 2)
+                                    for f in range(len(FD_FEATURES))])
+            cell["same_bin"].append([sum(1 for b in bins if b[f] == wanted_bins[pair][f]) for f in range(len(FD_FEATURES))])
+            cell["same_hash"].append(sum(1 for b in bins if b == wanted_bins[pair]))
+        for _, features in triads:
+            cell["pairs_same"].append(sum(1 for pair in range(len(FD_PAIRS)) if fd_bins(features[pair]) == wanted_bins[pair]))
+        out["clans"][clan] = cell
+    return out
+
+
+def probe(corpus, log):
+    """The triad query of experiment 1 on Tier 1 under Folddisco's tolerance options: does a
+    wider distance tolerance, or an unconstrained angle tolerance, bring back the subtilisin
+    clan, and what does it cost."""
+    paths = ensure_indexes(corpus, 1, log)
+    known = corpus.tier_ids[1]
+    query = EXP1_QUERIES[0]
+    selectors = query["residues"].split(",")
+    truth, groups = exp1_truth(corpus, 1, query, exp1_sites(corpus))
+    structure = corpus.path[query["structure"]]
+    out = {"query": query, "positives": len(truth["positives"]), "warm": WARM_RUNS, "settings": {}, "reference": {}}
+
+    def measured(call):
+        results = [call() for _ in range(WARM_RUNS + 1)]
+        scored = score(results[-1], truth, known, groups)
+        cell = slim(scored)
+        seen = {match["id"] for match in results[-1]["matches"]}
+        cell.update({"rows": len(seen & known), "wall_ms": statistics.median(r["wall_s"] for r in results[1:]) * 1000.0,
+                     "sb_found": sorted(set(scored["found"]) & groups["SB clan"]),
+                     "sb_reported": sorted(seen & groups["SB clan"]),
+                     "has_1cse": "1CSE" in scored["found"]})
+        if "elapsed_ms" in results[-1]:
+            cell["search_ms"] = statistics.median(r["elapsed_ms"] for r in results[1:])
+        return cell
+
+    for key, _, extra in PROBE_SETTINGS:
+        cell = measured(lambda: folddisco_query(paths["folddisco"], structure, folddisco_residues(selectors), extra))
+        out["settings"][key] = cell
+        log(f"  folddisco [{key}]: PA {cell['groups']['PA clan'][0]}/{cell['groups']['PA clan'][1]}, SB "
+            f"{cell['groups']['SB clan'][0]}/{cell['groups']['SB clan'][1]}, 1CSE {'yes' if cell['has_1cse'] else 'no'}, "
+            f"{cell['fp']} false, ROC1 {cell['roc1']:.2f}, {cell['rows']} structures, {cell['wall_ms']:.0f} ms"
+            + (f"  ERROR {cell['error']}" if cell["error"] else ""))
+    for key, extra in PROBE_REFERENCE:
+        cell = measured(lambda: grep3d_query(paths["3dgrep"], structure, residues=query["residues"], extra=extra))
+        out["reference"][key] = cell
+        log(f"  3dgrep [{key}]: SB {cell['groups']['SB clan'][0]}/{cell['groups']['SB clan'][1]}, {cell['fp']} false, "
+            f"{cell['wall_ms']:.0f} ms")
+    out["features"] = probe_features(corpus, query, groups)
+    for clan, cell in out["features"]["clans"].items():
+        log(f"  features, {clan}: {cell['triads']} triads; pairs with the query's whole hash, per pair: {cell['same_hash']}")
+    return out
+
+
 # ── experiment 2 ─────────────────────────────────────────────────────────────────────────────
 
 def family_truth(corpus, family):
@@ -583,11 +770,12 @@ def exp2(corpus, log):
 
 # ── experiment 3 ─────────────────────────────────────────────────────────────────────────────
 
-EXP3_METHODS = [
-    ("g15", "3dgrep", "3dgrep, default (`--max-rmsd 1.5`)", []),
-    ("g10", "3dgrep", "3dgrep `--max-rmsd 1.0`", ["--max-rmsd", "1.0"]),
-    ("g30", "3dgrep", "3dgrep `--max-rmsd 3.0` (every candidate, to see the RMSD of both states)", ["--max-rmsd", "3.0"]),
-    ("g_c75", "3dgrep", "3dgrep `--coverage 0.75` (one of the five residues may be left out)", ["--coverage", "0.75"]),
+EXP3_METHODS = METHODS[:3] + [
+    ("g30_cacb", "3dgrep", "3dgrep `--atoms cacb --max-rmsd 3.0` (every candidate, to see the RMSD of both states)",
+     CACB + ["--max-rmsd", "3.0"]),
+    ("g30", "3dgrep", "3dgrep `--atoms func --max-rmsd 3.0` (the same, with tips)", FUNC + ["--max-rmsd", "3.0"]),
+    ("g_c75", "3dgrep", "3dgrep `--atoms func --coverage 0.75` (one of the five residues may be left out)",
+     ["--atoms", "func", "--coverage", "0.75"]),
     ("fd", "folddisco", "Folddisco, default", []),
     ("fd_conf", "folddisco", "Folddisco `--confident`", ["--confident"]),
     ("fd_sens", "folddisco", "Folddisco `--sensitive --max-node N`", ["--sensitive", "--max-node", "{n}"]),
@@ -595,8 +783,10 @@ EXP3_METHODS = [
 ]
 LABEL.update({key: label for key, _, label, _ in EXP3_METHODS})
 LABEL.update({
-    "g_pocket": "3dgrep `--ligand`, default (exact types, coverage 0.3)",
-    "g_pocket_group": "3dgrep `--ligand --group` (coverage 0.3)",
+    "g_pocket_cacb": "3dgrep `--ligand --atoms cacb` (exact types, coverage 0.3)",
+    "g_pocket": "3dgrep `--ligand`, default (`--atoms func`, exact types, coverage 0.3)",
+    "g_pocket_group_cacb": "3dgrep `--ligand --group --atoms cacb` (coverage 0.3)",
+    "g_pocket_group": "3dgrep `--ligand --group` (`--atoms func`, coverage 0.3)",
     "fd_pocket": "Folddisco, default, the same residues",
     "fd_pocket_conf": "Folddisco `--confident`, the same residues",
     "fs_pocket": "Foldseek, default (whole structure)",
@@ -656,7 +846,9 @@ def exp3(corpus, log):
     truth = {"positives": positives, "controls": set(), "neutral": set(), "sites": {}}
     structure = corpus.path[holdout["structure"]]
     cell = {"holdout": holdout, "positives": len(positives), "methods": {}}
-    runs = [("g_pocket", paths["3dgrep"], []), ("g_pocket_group", paths["3dgrep_groups"], ["--group"])]
+    runs = [("g_pocket_cacb", paths["3dgrep"], ["--atoms", "cacb"]), ("g_pocket", paths["3dgrep"], []),
+            ("g_pocket_group_cacb", paths["3dgrep_groups"], ["--group", "--atoms", "cacb"]),
+            ("g_pocket_group", paths["3dgrep_groups"], ["--group"])]
     pocket = None
     for key, index, extra in runs:
         result = grep3d_query(index, structure, ligand=holdout["ligand"], extra=extra)
@@ -692,30 +884,17 @@ def matched_summary(result, positives):
     return {"positives": good, "others_max": rest[0] if rest else 0, "others": len(rest)}
 
 
-# ── ablation: the specificity score and partial matches ──────────────────────────────────────
+# ── ablation: functional tips and partial matches ────────────────────────────────────────────
 
-# (key, what it is, extra arguments, coverage as the report names it)
+# (key, what it is, extra arguments)
 ABLATION_ARMS = [
-    ("full_rmsd", "every residue, RMSD order (the default)", [], "1.0"),
-    ("full_score", "every residue, `--sort score`", ["--sort", "score"], "1.0"),
-    ("c75_rmsd", "`--coverage 0.75`, RMSD order", ["--coverage", "0.75"], "0.75"),
-    ("c75_score", "`--coverage 0.75 --sort score`", ["--coverage", "0.75", "--sort", "score"], "0.75"),
-    ("c60_rmsd", "`--coverage 0.6`, RMSD order", ["--coverage", "0.6"], "0.6"),
-    ("c60_score", "`--coverage 0.6 --sort score`", ["--coverage", "0.6", "--sort", "score"], "0.6"),
-]
-# The score and what is left of it when a term is taken out, each as an order of the hits of the
-# RMSD-ordered run (computed here from the `idf`, `target_residues` and `rmsd` of every hit).
-SCORE_PARTS = [
-    ("A", "idf / (√L · (1 + rmsd)): the score", lambda m: -m["idf"] / (math.sqrt(max(m["target_residues"], 1)) * (1.0 + m["rmsd"]))),
-    ("B", "idf / (1 + rmsd): no length term", lambda m: -m["idf"] / (1.0 + m["rmsd"])),
-    ("C", "idf / √L: no RMSD term", lambda m: -m["idf"] / math.sqrt(max(m["target_residues"], 1))),
-    ("D", "idf alone", lambda m: -m["idf"]),
-]
-ABLATION_EXP1 = [
-    ("g15_rmsd", "`--max-rmsd 1.5`, RMSD order (the default)", []),
-    ("g15_score", "`--max-rmsd 1.5 --sort score`", ["--sort", "score"]),
-    ("g10_rmsd", "`--max-rmsd 1.0`, RMSD order", ["--max-rmsd", "1.0"]),
-    ("g10_score", "`--max-rmsd 1.0 --sort score`", ["--max-rmsd", "1.0", "--sort", "score"]),
+    ("cacb_strict", "`--atoms cacb`, every residue (the previous method)", CACB),
+    ("func_strict", "`--atoms func`, every residue (the default)", FUNC),
+    ("cacb_auto", "`--atoms cacb --partial auto`", ["--atoms", "cacb", "--partial", "auto"]),
+    ("func_auto", "`--atoms func --partial auto` (the full method)", AUTO),
+    ("cacb_c75", "`--atoms cacb --coverage 0.75`", ["--atoms", "cacb", "--coverage", "0.75"]),
+    ("func_c75", "`--atoms func --coverage 0.75`", ["--atoms", "func", "--coverage", "0.75"]),
+    ("func_auto_score", "`--atoms func --partial auto --sort score`", AUTO + ["--sort", "score"]),
 ]
 
 
@@ -733,52 +912,100 @@ def slim(scored):
     return {key: scored[key] for key in keep if key in scored}
 
 
-def ablation_family(corpus, family, index, known):
-    """Every arm of ABLATION_ARMS on one family's query, and the parts of the score as orders."""
-    truth = family_truth(corpus, family)
-    cell = {"family": family["name"], "title": family["title"], "positives": len(truth["positives"]),
-            "residues": len(family["query"].split(",")), "arms": {}, "parts": {}}
-    structure = corpus.path[family["reference"]]
-    for key, _, extra, coverage in ABLATION_ARMS:
-        result = grep3d_query(index, structure, residues=family["query"], extra=extra)
-        cell["arms"][key] = slim(score(result, truth, known))
-        if "--sort" in extra:
-            continue
-        parts = {}
-        for name, _, order in SCORE_PARTS:
-            ordered = dict(result)
-            ordered["matches"] = sorted(result["matches"], key=order)
-            parts[name] = slim(score(ordered, truth, known))
-        cell["parts"][coverage] = parts
-    return cell
+def partial_counts(result, scored, n):
+    """How many of the structures found, and of the false positives, are there through a match
+    that leaves a query residue out."""
+    first = {}
+    for match in result["matches"]:
+        first.setdefault(match["id"], match)
+    return {"found": sum(1 for sid in scored["found"] if first[sid]["matched"] < n),
+            "false": sum(1 for wrong in scored["wrong"] if first[wrong["id"]]["matched"] < n)}
 
 
 def ablation(corpus, log):
+    """Every arm of ABLATION_ARMS on the twelve family queries against Tier 2."""
     families = corpus.manifest["families"]
     development = development_families([f["name"] for f in families])
     out = {"development": sorted(development),
            "held_out": sorted(f["name"] for f in families if f["name"] not in development),
-           "families": {}, "exp1": {}}
+           "families": {}}
     paths = ensure_indexes(corpus, 2, log)
     known = corpus.tier_ids[2]
     for family in families:
-        cell = ablation_family(corpus, family, paths["3dgrep"], known)
-        cell["split"] = "development" if family["name"] in development else "held out"
+        truth = family_truth(corpus, family)
+        n = len(family["query"].split(","))
+        cell = {"family": family["name"], "title": family["title"], "positives": len(truth["positives"]),
+                "residues": n, "split": "development" if family["name"] in development else "held out", "arms": {}}
+        for key, _, extra in ABLATION_ARMS:
+            result = grep3d_query(paths["3dgrep"], corpus.path[family["reference"]], residues=family["query"], extra=extra)
+            scored = score(result, truth, known)
+            cell["arms"][key] = slim(scored)
+            cell["arms"][key]["partial"] = partial_counts(result, scored, n)
         out["families"][family["name"]] = cell
         log(f"  {family['name']} ({cell['split']}): " + ", ".join(
             f"{key} {m['tp']}/{m['positives']}+{m['fp']} roc1 {m['roc1']:.2f}" for key, m in cell["arms"].items()))
+    return out
+
+
+# ── parameter selection, on development data only ────────────────────────────────────────────
+
+# The tip's share of a residue pair's weight (`--tip-weight`; 0 is CA+CB alone) and the cost of
+# a missing residue in Å (`--miss-penalty`), as they are tried.
+TIP_WEIGHTS = ["0", "0.2", "0.3333", "0.5", "0.6667"]
+MISS_PENALTIES = ["0.25", "0.35", "0.5"]
+
+
+def tune_arms():
+    """(key, tip weight, matching, extra arguments) of every setting tried."""
+    arms = []
+    for weight in TIP_WEIGHTS:
+        atoms = ["--atoms", "cacb"] if weight == "0" else ["--atoms", "func", "--tip-weight", weight]
+        arms.append((f"w{weight}:strict", weight, "strict", atoms + ["--partial", "strict"]))
+        for cost in MISS_PENALTIES:
+            arms.append((f"w{weight}:auto{cost}", weight, f"auto, miss penalty {cost} Å",
+                         atoms + ["--partial", "auto", "--miss-penalty", cost]))
+        arms.append((f"w{weight}:c75", weight, "`--coverage 0.75`", atoms + ["--coverage", "0.75"]))
+    return arms
+
+
+def tune(corpus, log):
+    """Every setting of `tune_arms` on the data the settings may be chosen on, and on nothing
+    else: the three queries of experiment 1 against Tier 1, and the queries of the six
+    development families against Tier 1 plus the members of those six families (no structure
+    of a held-out family that is not in Tier 1, no Tier-2 decoy, no DFG-out kinase)."""
+    families = corpus.manifest["families"]
+    development = development_families([f["name"] for f in families])
+    dev_ids = set(corpus.tier_ids[1])
+    for name in development:
+        dev_ids |= corpus.members(name)
+    corpus.tier_ids["dev"] = dev_ids
+    out = {"development": sorted(development), "structures": len(dev_ids), "tip_weights": TIP_WEIGHTS,
+           "miss_penalties": MISS_PENALTIES, "arms": {}}
+    indexes = {}
+    for tier in (1, "dev"):
+        path = index_paths(tier)["3dgrep"]
+        if not os.path.exists(path):
+            build("3dgrep", corpus.flat(tier), path, THREADS)
+        indexes[tier] = path
     sites = exp1_sites(corpus)
-    for tier in (1, 2):
-        index = ensure_indexes(corpus, tier, log)["3dgrep"]
+    for key, weight, matching, extra in tune_arms():
+        arm = {"tip_weight": weight, "matching": matching, "extra": extra, "families": {}, "exp1": {}}
+        for family in families:
+            if family["name"] not in development:
+                continue
+            result = grep3d_query(indexes["dev"], corpus.path[family["reference"]], residues=family["query"], extra=extra)
+            arm["families"][family["name"]] = slim(score(result, family_truth(corpus, family), dev_ids))
         for query in EXP1_QUERIES:
-            truth, groups = exp1_truth(corpus, tier, query, sites)
-            cell = {"query": query, "positives": len(truth["positives"]), "arms": {}}
-            for key, _, extra in ABLATION_EXP1:
-                result = grep3d_query(index, corpus.path[query["structure"]], residues=query["residues"], extra=extra)
-                cell["arms"][key] = slim(score(result, truth, corpus.tier_ids[tier], groups))
-            out["exp1"][f"t{tier}:{query['name']}"] = cell
-            log(f"  tier {tier} {query['name']}: " + ", ".join(
-                f"{key} {m['tp']}/{m['positives']}+{m['fp']} roc1 {m['roc1']:.2f}" for key, m in cell["arms"].items()))
+            truth, groups = exp1_truth(corpus, 1, query, sites)
+            result = grep3d_query(indexes[1], corpus.path[query["structure"]], residues=query["residues"], extra=extra)
+            arm["exp1"][query["name"]] = slim(score(result, truth, corpus.tier_ids[1], groups))
+        out["arms"][key] = arm
+        cells = list(arm["families"].values()) + list(arm["exp1"].values())
+        log(f"  {key}: families roc1 {statistics.fmean(c['roc1'] for c in arm['families'].values()):.3f}, "
+            f"all nine roc1 {statistics.fmean(c['roc1'] for c in cells):.3f} ap "
+            f"{statistics.fmean(c['average_precision'] for c in cells):.3f}, found {sum(c['tp'] for c in cells)}"
+            f"/{sum(c['positives'] for c in cells)}, false {sum(c['fp'] for c in cells)}")
+    del corpus.tier_ids["dev"]
     return out
 
 
@@ -789,19 +1016,70 @@ def spread(values):
             "max": max(values), "mean": statistics.fmean(values)}
 
 
+def power_state():
+    """What the machine runs on while the timings are taken (macOS `pmset`)."""
+    out = {"source": "not read", "charge": None, "low_power_mode": None}
+    try:
+        battery = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=30).stdout
+        settings = subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    found = re.search(r"Now drawing from '([^']+)'", battery)
+    if found:
+        out["source"] = found.group(1)
+    found = re.search(r"(\d+)%", battery)
+    if found:
+        out["charge"] = int(found.group(1))
+    found = re.search(r"^\s*(?:powermode|lowpowermode)\s+(\d+)", settings, re.M)
+    if found:
+        out["low_power_mode"] = found.group(1) == "1"
+    return out
+
+
+INDEX_TOOLS = {"3dgrep": "3dgrep (`3DGIDX04`)", "3dgrep_m8": "3dgrep of the previous milestone (`3DGIDX03`)",
+               "folddisco": "Folddisco", "foldseek": "Foldseek (`createdb`)"}
+# (key, what it is, the index it reads, extra arguments)
+LATENCY_TOOLS = [
+    ("3dgrep", "3dgrep, default (`--atoms func`, every residue)", "3dgrep", []),
+    ("3dgrep_cacb", "3dgrep `--atoms cacb`", "3dgrep", ["--atoms", "cacb"]),
+    ("3dgrep_auto", "3dgrep `--partial auto`", "3dgrep", ["--partial", "auto"]),
+    ("3dgrep_m8", "3dgrep of the previous milestone", "3dgrep_m8", []),
+    ("folddisco", "Folddisco, default", "folddisco", []),
+    ("folddisco_conf", "Folddisco `--confident`", "folddisco", ["--confident"]),
+    ("foldseek", "Foldseek, default", "foldseek", []),
+]
+# (key, what it is, binary, index, extra arguments) of the pocket query
+POCKET_TOOLS = [
+    ("exact", "3dgrep `--ligand`, default", "new", "3dgrep", []),
+    ("exact_cacb", "3dgrep `--ligand --atoms cacb`", "new", "3dgrep", ["--atoms", "cacb"]),
+    ("exact_m8", "3dgrep of the previous milestone, `--ligand`", "old", "3dgrep_m8", []),
+    ("group", "3dgrep `--ligand --group`, default", "new", "3dgrep_groups", ["--group"]),
+    ("group_cacb", "3dgrep `--ligand --group --atoms cacb`", "new", "3dgrep_groups", ["--group", "--atoms", "cacb"]),
+    ("group_m8", "3dgrep of the previous milestone, `--ligand --group`", "old", "3dgrep_m8_groups", ["--group"]),
+]
+
+
 def exp4(corpus, log):
-    out = {"index": [], "latency": [], "threads": THREAD_SETTINGS, "repeats": INDEX_REPEATS, "warm": WARM_RUNS}
+    old = os.path.exists(GREP3D_M8)
+    out = {"index": [], "latency": [], "pocket": [], "threads": THREAD_SETTINGS, "repeats": INDEX_REPEATS,
+           "warm": WARM_RUNS, "power": power_state(), "previous": old}
+    log(f"  power: {out['power']}")
+    tools = [tool for tool in INDEX_TOOLS if old or tool != "3dgrep_m8"]
     for tier in (1, 2):
         flat = corpus.flat(tier)
         count = len(corpus.tier_ids[tier])
         for threads in THREAD_SETTINGS:
             paths = index_paths(tier, threads)
-            for tool in ("3dgrep", "folddisco", "foldseek"):
+            for tool in tools:
                 runs = [build(tool, flat, paths[tool], threads) for _ in range(INDEX_REPEATS)]
+                parts = dict(runs[-1]["parts"])
+                for name in ("hash_ms", "shard_ms", "write_ms"):
+                    if name in parts:
+                        parts[name] = statistics.median(r["parts"][name] for r in runs)
                 row = {"tier": tier, "structures": count, "threads": threads, "tool": tool,
                        "command": runs[0]["command"], "wall_s": statistics.median(r["wall_s"] for r in runs),
                        "wall_all": [r["wall_s"] for r in runs], "peak_rss": max(r["peak_rss"] for r in runs),
-                       "bytes": runs[-1]["bytes"], "summary": runs[-1]["summary"]}
+                       "bytes": runs[-1]["bytes"], "summary": runs[-1]["summary"], "parts": parts}
                 out["index"].append(row)
                 log(f"  index tier {tier}, {threads} thread(s), {tool}: {row['wall_s']:.2f} s, "
                     f"{row['peak_rss'] / MIB:.0f} MiB RSS, {row['bytes'] / MIB:.1f} MiB on disk")
@@ -809,36 +1087,61 @@ def exp4(corpus, log):
     for tier in (1, 2):
         for threads in THREAD_SETTINGS:
             paths = index_paths(tier, threads)
-            for tool in ("3dgrep", "folddisco", "foldseek"):
-                per_query, inner, example = [], [], ""
+            for key, label, index, extra in LATENCY_TOOLS:
+                if index == "3dgrep_m8" and not old:
+                    continue
+                per_query, inner, memory, example = [], [], [], ""
                 for family in families:
                     structure = corpus.path[family["reference"]]
                     selectors = family["query"].split(",")
                     walls, timers = [], []
                     for attempt in range(WARM_RUNS + 1):
-                        if tool == "3dgrep":
-                            result = grep3d_query(paths["3dgrep"], structure, residues=",".join(selectors), threads=threads)
-                        elif tool == "folddisco":
+                        if index.startswith("3dgrep"):
+                            result = grep3d_query(paths[index], structure, residues=",".join(selectors), extra=extra,
+                                                  threads=threads, binary=GREP3D_M8 if index == "3dgrep_m8" else GREP3D)
+                        elif index == "folddisco":
                             result = folddisco_query(paths["folddisco"], structure, folddisco_residues(selectors),
-                                                     threads=threads)
+                                                     extra, threads=threads)
                         else:
                             result = foldseek_query(paths["foldseek"], structure, threads=threads)
                         example = example or result["command"]
                         if attempt == 0:
                             continue  # the first run brings the index into the file cache
                         walls.append(result["wall_s"] * 1000.0)
+                        memory.append(result["peak_rss"])
                         if "elapsed_ms" in result:
                             timers.append(result["elapsed_ms"])
                     per_query.append(statistics.median(walls))
                     if timers:
                         inner.append(statistics.median(timers))
-                row = {"tier": tier, "threads": threads, "tool": tool, "example": example,
-                       "process_ms": spread(per_query), "per_query_ms": per_query}
+                row = {"tier": tier, "threads": threads, "tool": key, "example": example,
+                       "process_ms": spread(per_query), "per_query_ms": per_query, "peak_rss": max(memory)}
                 if inner:
                     row["search_ms"] = spread(inner)
                 out["latency"].append(row)
-                log(f"  latency tier {tier}, {threads} thread(s), {tool}: p50 {row['process_ms']['p50']:.1f} ms, "
+                log(f"  latency tier {tier}, {threads} thread(s), {key}: p50 {row['process_ms']['p50']:.1f} ms, "
                     f"p95 {row['process_ms']['p95']:.1f} ms")
+    holdout = corpus.manifest["pocket_holdout"]
+    paths = index_paths(2)
+    flat = corpus.flat(2)
+    for key, label, binary, index, extra in POCKET_TOOLS:
+        if binary == "old" and not old:
+            continue
+        if not os.path.exists(paths[index]):
+            build(index, flat, paths[index], THREADS)
+        results = [grep3d_query(paths[index], corpus.path[holdout["structure"]], ligand=holdout["ligand"], extra=extra,
+                                binary=GREP3D_M8 if binary == "old" else GREP3D) for _ in range(WARM_RUNS + 1)]
+        last = results[-1]
+        row = {"tool": key, "command": last["command"], "error": last.get("error"),
+               "pocket": len(last.get("query_residues", [])), "hits": len(last["matches"]),
+               "structures": len({match["id"] for match in last["matches"]}),
+               "process_ms": statistics.median(r["wall_s"] for r in results[1:]) * 1000.0,
+               "peak_rss": max(r["peak_rss"] for r in results[1:])}
+        if "elapsed_ms" in last:
+            row["search_ms"] = statistics.median(r["elapsed_ms"] for r in results[1:])
+        out["pocket"].append(row)
+        log(f"  pocket [{key}]: {row['process_ms']:.1f} ms, {row['hits']} hits"
+            + (f"  ERROR {row['error']}" if row["error"] else ""))
     out["footprint"] = footprint()
     return out
 
@@ -1025,6 +1328,9 @@ def order_table(cell):
     return table(["method", "same order as the query", "reversed order", "another order", "across chains"], rows)
 
 
+FIRST_FP_KEYS = ("g_cacb", "g_func", "g_auto", "fd", "fd_conf", "fs")
+
+
 def exp2_tables(data):
     keys = [m[0] for m in METHODS if m[0] != "fd_paper"] + [d[0] for d in DERIVED]
     families = list(data.values())
@@ -1033,8 +1339,12 @@ def exp2_tables(data):
     for cell in families:
         rows.append([f"{cell['title']} ({cell['reference']}: {' '.join(cell['residues'])})", cell["positives"]] +
                     [roc1_cell(cell["methods"][key]) for key in keys])
-    rows.append(["**mean of the 12**", ""] + [f"**{statistics.fmean(c['methods'][k]['roc1'] for c in families):.2f}**"
-                                              for k in keys])
+    development = development_families([c["family"] for c in families])
+    for name, cells in (("the 12", families),
+                        ("the 6 development families", [c for c in families if c["family"] in development]),
+                        ("the 6 held-out families", [c for c in families if c["family"] not in development])):
+        rows.append([f"**mean of {name}**", ""] +
+                    [f"**{statistics.fmean(c['methods'][k]['roc1'] for c in cells):.2f}**" for k in keys])
     rows.append(["queries with all members ahead of the first FP", ""] +
                 [sum(1 for c in families if c["methods"][k]["roc1"] == 1.0) for k in keys])
     out += table(["family (query structure: residues)", "members"] + [LABEL[k] for k in keys], rows)
@@ -1052,8 +1362,8 @@ def exp2_tables(data):
     out += ["", "First false positive of each query:", ""]
     rows = []
     for cell in families:
-        rows.append([cell["title"]] + [first_fp_text(cell["methods"][k]) for k in ("g15", "fd", "fd_conf", "fs")])
-    out += table(["family"] + [LABEL[k] for k in ("g15", "fd", "fd_conf", "fs")], rows)
+        rows.append([cell["title"]] + [first_fp_text(cell["methods"][k]) for k in FIRST_FP_KEYS])
+    out += table(["family"] + [LABEL[k] for k in FIRST_FP_KEYS], rows)
     return out
 
 
@@ -1105,28 +1415,84 @@ def exp3_tables(data):
     return out
 
 
+def power_text(power):
+    text = f"drawing from {power['source']}"
+    if power.get("charge") is not None:
+        text += f" ({power['charge']} % charge)"
+    if power.get("low_power_mode") is not None:
+        text += ", Low Power Mode " + ("on" if power["low_power_mode"] else "off")
+    return text
+
+
 def exp4_tables(data):
-    out = [f"Index build. Median wall time of {data['repeats']} builds, largest peak RSS of the three "
-           "(`ru_maxrss` of the one process).", ""]
+    on_mains = data["power"].get("source") == "AC Power" and not data["power"].get("low_power_mode")
+    out = [f"Power while these were timed: {power_text(data['power'])}. Every row of this section was measured in "
+           "the same session, the previous milestone's binary included, so rows compare with each other"
+           + ("." if on_mains else "; absolute times on mains power would be shorter."), "",
+           f"Index build. Median wall time of {data['repeats']} builds, largest peak RSS of the three "
+           "(`ru_maxrss` of the one process). *Speed-up* is the 1-thread time over this row's time.", ""]
+    single = {(row["tier"], row["tool"]): row["wall_s"] for row in data["index"] if row["threads"] == 1}
     rows = []
     for row in data["index"]:
-        rows.append([row["structures"], row["threads"], row["tool"], f"{row['wall_s']:.2f}",
+        base = single.get((row["tier"], row["tool"]))
+        rows.append([row["structures"], row["threads"], INDEX_TOOLS[row["tool"]], f"{row['wall_s']:.2f}",
+                     "-" if row["threads"] == 1 or not base else f"{base / row['wall_s']:.1f}x",
                      f"{row['peak_rss'] / MIB:.0f}", f"{row['bytes'] / MIB:.1f}",
                      f"{row['bytes'] / 1024.0 / row['structures']:.0f}"])
-    out += table(["structures", "threads", "tool", "wall s", "peak RSS MiB", "on disk MiB", "KiB / structure"], rows)
+    out += table(["structures", "threads", "tool", "wall s", "speed-up", "peak RSS MiB", "on disk MiB",
+                  "KiB / structure"], rows)
+    out += ["", "Where 3dgrep's build time goes (its own timers, median of the builds): files are parsed and "
+            "hashed in parallel, the 256 shards are sorted and encoded in parallel, and the file is written by "
+            "one thread.", ""]
+    rows = []
+    for row in data["index"]:
+        parts = row.get("parts", {})
+        if row["tool"] != "3dgrep" or "hash_ms" not in parts:
+            continue
+        rows.append([row["structures"], row["threads"], ms(parts["hash_ms"]), ms(parts["shard_ms"]), ms(parts["write_ms"])])
+    out += table(["structures", "threads", "parse and hash ms", "sort and encode shards ms", "write ms"], rows)
+    out += ["", "What is in a `.3dg` file (12-thread builds; the 1-thread files are byte-for-byte the same size):", ""]
+    rows = []
+    previous = {row["tier"]: row["bytes"] for row in data["index"] if row["tool"] == "3dgrep_m8" and row["threads"] == 12}
+    for row in data["index"]:
+        parts = row.get("parts", {})
+        if row["tool"] != "3dgrep" or row["threads"] != 12 or "keys" not in parts:
+            continue
+        total = row["bytes"] / MIB
+        before = previous.get(row["tier"])
+        rows.append([row["structures"], f"{parts['residues']:,.0f}", f"{parts['triplets']:,.0f}",
+                     f"{parts['residue_table_mib']:.1f} ({parts['residue_table_mib'] * MIB / parts['residues']:.0f} B / residue)",
+                     f"{parts['directory_mib']:.1f} ({parts['keys']:,.0f} keys, 8 B each)",
+                     f"{parts['postings_mib']:.1f} ({parts['postings']:,.0f} postings, "
+                     f"{parts['postings_mib'] * MIB / parts['postings']:.2f} B each)",
+                     f"{total:.1f}", f"{total / row['structures']:.3f}",
+                     "-" if not before else f"{before / MIB:.1f} ({before / row['bytes']:.1f}x larger)"])
+    out += table(["structures", "residues", "triangles hashed", "residue table MiB", "key directory MiB",
+                  "postings MiB", "file MiB", "MiB / structure", "previous format MiB"], rows)
     out += ["", f"Query latency over the 12 M-CSA queries: each query is run once unmeasured and then {data['warm']} "
             "times; the median of those is the query's time; the table gives the median (p50) and the 95th "
-            "percentile (nearest rank: the second slowest of 12 is not reached, so it is the slowest query) "
+            "percentile (nearest rank, which with 12 queries is the slowest query) "
             "over the 12 queries. *Process* is the whole command from outside, the same for the three tools; "
-            "*search* is 3dgrep's own timer.", ""]
+            "*search* is 3dgrep's own timer; *peak RSS* is the largest of all the runs.", ""]
     rows = []
     size_of = {row["tier"]: row["structures"] for row in data["index"]}
+    label = {key: text for key, text, _, _ in LATENCY_TOOLS}
     for row in data["latency"]:
-        p, s = row["process_ms"], row.get("search_ms")
-        rows.append([size_of[row["tier"]], row["threads"], row["tool"], ms(p["p50"]), ms(p["p95"]), ms(p["min"]), ms(p["max"]),
-                     ms(s["p50"]) if s else "-", ms(s["p95"]) if s else "-"])
+        p, inner = row["process_ms"], row.get("search_ms")
+        rows.append([size_of[row["tier"]], row["threads"], label[row["tool"]], ms(p["p50"]), ms(p["p95"]), ms(p["min"]),
+                     ms(p["max"]), ms(inner["p50"]) if inner else "-", ms(inner["p95"]) if inner else "-",
+                     f"{row['peak_rss'] / MIB:.0f}"])
     out += table(["structures", "threads", "tool", "process p50 ms", "process p95 ms", "fastest query", "slowest query",
-                  "search p50 ms", "search p95 ms"], rows)
+                  "search p50 ms", "search p95 ms", "peak RSS MiB"], rows)
+    if data.get("pocket"):
+        out += ["", f"The ligand-pocket query of experiment 3 on the 1,000 structures (12 threads, median of {data['warm']} "
+                "runs after one unmeasured):", ""]
+        label = {key: text for key, text, _, _, _ in POCKET_TOOLS}
+        rows = []
+        for row in data["pocket"]:
+            rows.append([label[row["tool"]], row["pocket"], row["hits"], row["structures"], ms(row["process_ms"]),
+                         ms(row["search_ms"]) if "search_ms" in row else "-", f"{row['peak_rss'] / MIB:.0f}"])
+        out += table(["query", "pocket residues", "hits", "structures hit", "process ms", "search ms", "peak RSS MiB"], rows)
     foot = data["footprint"]
     out += ["", "Binaries and source:", ""]
     rows = []
@@ -1164,7 +1530,7 @@ def ablation_tables(data, exp2_data):
     splits = [("development", [c for c in families if c["split"] == "development"]),
               ("held out", [c for c in families if c["split"] == "held out"]),
               ("all twelve", families)]
-    arms = [(key, label) for key, label, _, _ in ABLATION_ARMS]
+    arms = [(key, label) for key, label, _ in ABLATION_ARMS]
     out += ["Sensitivity up to the first false positive per family, with (members found / members, + false "
             "positives). The two Folddisco columns are those of experiment 2, for comparison.", ""]
     rows = []
@@ -1182,61 +1548,133 @@ def ablation_tables(data, exp2_data):
     out += table(["family", "split", "query residues"] + ["3dgrep " + label for _, label in arms] +
                  [LABEL["fd"], LABEL["fd_conf"]], rows)
     out += ["", "The same runs by split: mean sensitivity up to the 1st FP, mean average precision and mean F1 "
-            "over the families of the split, and members found and false positives summed over them.", ""]
-    rows = []
-    for key, label in arms:
-        cells_out = ["3dgrep " + label]
-        for _, cells in splits[:2]:
-            cells_out += [f"{mean_of(cells, lambda c: c['arms'][key]['roc1']):.3f}",
-                          f"{mean_of(cells, lambda c: c['arms'][key]['average_precision']):.3f}",
-                          f"{mean_of(cells, lambda c: c['arms'][key]['f1']):.3f}",
-                          f"{sum(c['arms'][key]['tp'] for c in cells)}/{sum(c['positives'] for c in cells)}",
-                          sum(c["arms"][key]["fp"] for c in cells)]
-        rows.append(cells_out)
-    for key in ("fd", "fd_conf"):
-        cells_out = [LABEL[key]]
-        for _, cells in splits[:2]:
+            "over the families of the split; members found and false positives summed over them, with the "
+            "pooled precision (members found over structures reported); and how many of each came from a match "
+            "that leaves a query residue out.", ""]
+    for name, cells in splits:
+        rows = []
+        for key, label in arms:
+            found = sum(c["arms"][key]["tp"] for c in cells)
+            false = sum(c["arms"][key]["fp"] for c in cells)
+            rows.append(["3dgrep " + label,
+                         f"{mean_of(cells, lambda c: c['arms'][key]['roc1']):.3f}",
+                         f"{mean_of(cells, lambda c: c['arms'][key]['average_precision']):.3f}",
+                         f"{mean_of(cells, lambda c: c['arms'][key]['f1']):.3f}",
+                         f"{found}/{sum(c['positives'] for c in cells)}", false,
+                         pct(found / (found + false)) if found + false else "-",
+                         sum(c["arms"][key]["partial"]["found"] for c in cells),
+                         sum(c["arms"][key]["partial"]["false"] for c in cells)])
+        for key in ("fd", "fd_conf"):
             methods = [exp2_data[c["family"]]["methods"][key] for c in cells]
-            cells_out += [f"{statistics.fmean(m['roc1'] for m in methods):.3f}",
-                          f"{statistics.fmean(m['average_precision'] for m in methods):.3f}",
-                          f"{statistics.fmean(m['f1'] for m in methods):.3f}",
-                          f"{sum(m['tp'] for m in methods)}/{sum(m['positives'] for m in methods)}",
-                          sum(m["fp"] for m in methods)]
-        rows.append(cells_out)
-    head = []
-    for name, _ in splits[:2]:
-        head += [f"{name}: sensitivity up to the 1st FP", f"{name}: average precision", f"{name}: F1",
-                 f"{name}: members found", f"{name}: false positives"]
-    out += table(["setting"] + head, rows)
-    out += ["", "What each term of the score does. The hits of the RMSD-ordered run at each coverage, put in "
-            "the order of the score (A) and of the score with a term taken out (B, C, D): mean sensitivity up "
-            "to the 1st FP / mean average precision.", ""]
+            found, false = sum(m["tp"] for m in methods), sum(m["fp"] for m in methods)
+            rows.append([LABEL[key], f"{statistics.fmean(m['roc1'] for m in methods):.3f}",
+                         f"{statistics.fmean(m['average_precision'] for m in methods):.3f}",
+                         f"{statistics.fmean(m['f1'] for m in methods):.3f}",
+                         f"{found}/{sum(m['positives'] for m in methods)}", false,
+                         pct(found / (found + false)) if found + false else "-", "-", "-"])
+        out += [f"**{name[0].upper() + name[1:]}** ({len(cells)} families):", ""]
+        out += table(["setting", "sensitivity up to the 1st FP", "average precision", "F1", "members found",
+                      "false positives", "pooled precision", "members found through a partial match",
+                      "false positives through a partial match"], rows)
+        out.append("")
+    return out[:-1]
+
+
+def tune_tables(data):
+    def cells_of(arm):
+        return list(arm["families"].values()), list(arm["families"].values()) + list(arm["exp1"].values())
+
+    out = [f"Every setting tried, on the development data and nothing else: the six development family queries "
+           f"against the {data['structures']} structures that are Tier 1 plus the members of those six families, "
+           "and the three queries of experiment 1 against Tier 1. Means of the sensitivity up to the 1st FP over "
+           "the six family queries and over all nine queries, mean average precision over the nine, and members "
+           "found and false positives summed over the nine. The rows in bold are the compiled defaults "
+           "(every residue) and the `--partial auto` mode.", ""]
     rows = []
-    for coverage, base in (("1.0", "full_rmsd"), ("0.75", "c75_rmsd"), ("0.6", "c60_rmsd")):
-        orders = [("residues matched, then RMSD (the default order)", lambda c: c["arms"][base])]
-        orders += [(f"{name}: {label}", (lambda c, name=name: c["parts"][coverage][name])) for name, label, _ in SCORE_PARTS]
-        for label, pick in orders:
-            rows.append([coverage, label] +
-                        [f"{mean_of(cells, lambda c: pick(c)['roc1']):.3f} / "
-                         f"{mean_of(cells, lambda c: pick(c)['average_precision']):.3f}" for _, cells in splits])
-    out += table(["`--coverage`", "order of the hits"] + [name for name, _ in splits], rows)
-    out += ["", "The queries of experiment 1 in both orders (structure level). These queries are not part of "
-            "the split: the triad on Tier 2 is the case that prompted the score.", ""]
+    for key, arm in data["arms"].items():
+        six, nine = cells_of(arm)
+        weight = "0 (`--atoms cacb`)" if arm["tip_weight"] == "0" else arm["tip_weight"]
+        row = [weight, arm["matching"].replace("strict", "every residue"),
+               f"{statistics.fmean(c['roc1'] for c in six):.3f}", f"{statistics.fmean(c['roc1'] for c in nine):.3f}",
+               f"{statistics.fmean(c['average_precision'] for c in nine):.3f}",
+               f"{sum(c['tp'] for c in nine)}/{sum(c['positives'] for c in nine)}", str(sum(c["fp"] for c in nine))]
+        if key in TUNE_CHOSEN:
+            row = [f"**{cell}**" for cell in row]
+        rows.append(row)
+    out += table(["tip weight", "matching", "six families: sensitivity up to the 1st FP",
+                  "nine queries: sensitivity up to the 1st FP", "nine queries: average precision",
+                  "members found", "false positives"], rows)
+    shown_arms = [("w0:strict", "CA+CB, every residue"), (TUNE_CHOSEN[0], "tip weight 0.2, every residue"),
+                  (TUNE_CHOSEN[1], "tip weight 0.2, `--partial auto`")]
+    out += ["", "The nine development queries under the previous method and the two chosen settings: sensitivity "
+            "up to the 1st FP (members found / members, + false positives), then the first false positive.", ""]
     rows = []
-    for name, cell in data["exp1"].items():
-        tier, query = name.split(":")
-        for key, label, _ in ABLATION_EXP1:
-            m = cell["arms"][key]
-            groups = m.get("groups", {})
-            clans = "-"
-            if "PA clan" in groups:
-                clans = f"{groups['PA clan'][0]}/{groups['PA clan'][1]}, {groups['SB clan'][0]}/{groups['SB clan'][1]}"
-            rows.append([f"Tier {tier[1:]}", query, label, f"{m['tp']}/{m['positives']}", m["fp"], clans,
-                         f"{m['roc1']:.2f} ({m['tp_before_first_fp']}/{m['positives']})",
-                         f"{m['average_precision']:.3f}", first_fp_text(m)])
-    out += table(["corpus", "query", "3dgrep setting", "positives found", "false positives",
-                  "PA clan, SB clan found", "sensitivity up to the 1st FP", "average precision",
-                  "first false positive"], rows)
+    first = data["arms"][shown_arms[0][0]]
+    for group, title in (("families", "family, on Tier 1 + development members"), ("exp1", "experiment 1, on Tier 1")):
+        for name in first[group]:
+            row = [name, title.split(",")[0]]
+            for key, _ in shown_arms:
+                m = data["arms"][key][group][name]
+                row.append(f"{m['roc1']:.2f} ({m['tp']}/{m['positives']}, +{m['fp']}); {first_fp_text(m)}")
+            rows.append(row)
+    out += table(["query", "kind"] + [label for _, label in shown_arms], rows)
+    return out
+
+
+TUNE_CHOSEN = ("w0.2:strict", "w0.2:auto0.35")
+
+
+def degrees_text(value, angle):
+    return f"{value:.0f}°" if angle else f"{value:.1f} Å"
+
+
+def probe_tables(data):
+    query = data["query"]
+    out = [f"`{query['structure']}` `{query['residues']}` against the Tier-1 Folddisco index, 12 threads. Structure "
+           "level, judged as in the triad table above; *structures reported* counts every structure with a match; "
+           f"the time is the whole command, median of {data['warm']} runs after one unmeasured.", ""]
+    rows = []
+    for key, label, _ in PROBE_SETTINGS:
+        m = data["settings"][key]
+        pa, sb = m["groups"]["PA clan"], m["groups"]["SB clan"]
+        rows.append(["Folddisco " + label, "refused" if m.get("error") else m["rows"], f"{pa[0]}/{pa[1]}",
+                     f"{sb[0]}/{sb[1]}", "yes" if m["has_1cse"] else "no", m["fp"], pct(m["precision"]),
+                     f"{m['roc1']:.2f} ({m['tp_before_first_fp']}/{m['positives']})", first_fp_text(m), ms(m["wall_ms"])])
+    for key, _ in PROBE_REFERENCE:
+        m = data["reference"][key]
+        pa, sb = m["groups"]["PA clan"], m["groups"]["SB clan"]
+        rows.append([LABEL[key], m["rows"], f"{pa[0]}/{pa[1]}", f"{sb[0]}/{sb[1]}", "yes" if m["has_1cse"] else "no",
+                     m["fp"], pct(m["precision"]), f"{m['roc1']:.2f} ({m['tp_before_first_fp']}/{m['positives']})",
+                     first_fp_text(m), ms(m["wall_ms"])])
+    out += table(["setting", "structures reported", "PA clan found", "SB clan found", "1CSE found", "false positives",
+                  "precision", "sensitivity up to the 1st FP", "first false positive", "process ms"], rows)
+    features = data["features"]
+    clans = features["clans"]
+    out += ["", "Why: the five geometric features Folddisco's default hash stores for a residue pair "
+            "(`get_pdb_tr_feature` and `pdb_tr.rs` of its source: both distances in steps of 1.2 Å, each angle "
+            "as a sine and a cosine in four steps), computed here from the mmCIF atoms for the catalytic triad "
+            "of the query and of every triad `bench/run_benchmark.py` finds in the two clans ("
+            + ", ".join(f"{name}: {cell['triads']} triads in {cell['structures']} structures" for name, cell in clans.items())
+            + "). Per pair of the triad and per feature: the query's value, then for each clan the typical value "
+            "(median distance, circular mean angle) and how many triads fall in the query's bin. A pair is found "
+            "by an exact probe only when all five features are in the query's bins.", ""]
+    rows = []
+    for p, pair in enumerate(features["pairs"]):
+        for f, name in enumerate(features["features"]):
+            angle = f >= 2
+            wanted = features["query"]["values"][p][f]
+            row = [pair if f == 0 else "", name, degrees_text(math.degrees(wanted) if angle else wanted, angle)]
+            for cell in clans.values():
+                row += [degrees_text(cell["typical"][p][f], angle), f"{cell['same_bin'][p][f]}/{cell['triads']}"]
+            rows.append(row)
+        row = ["", "**all five features**", ""]
+        for cell in clans.values():
+            row += ["", f"**{cell['same_hash'][p]}/{cell['triads']}**"]
+        rows.append(row)
+    head = ["pair", "feature", "query"]
+    for name in clans:
+        head += [f"{name}: typical", f"{name}: in the query's bin"]
+    out += table(head, rows)
     return out
 
 
@@ -1256,7 +1694,8 @@ def write_report(data, corpus):
              "written by hand and kept by the script. Raw numbers: `bench/comparison.json` (not tracked).", "",
              kept("summary"), "",
              "## 1. What was run", "",
-             f"- date {env['date']}; {env['machine']}, {env['cpus']} logical CPUs; Python {env['python']}",
+             f"- date {env['date']}; {env['machine']}, {env['cpus']} logical CPUs; Python {env['python']}; "
+             f"{power_text(data['exp4']['power'])} while the timings of section 6 were taken",
              f"- **3dgrep** {env['versions']['3dgrep']} (Blood, release build of this repository; {env['versions']['blood']})",
              f"- **Folddisco** `{env['versions']['folddisco']}` (official macOS universal binary, `bench/bin/folddisco/`)",
              f"- **Foldseek** `{env['versions']['foldseek']}` (official macOS universal binary, `bench/bin/foldseek/`)",
@@ -1272,7 +1711,9 @@ def write_report(data, corpus):
     lines += ["", "Query commands:", ""]
     lines += command_table(data)
     lines += ["", "3dgrep is always given `--max-hits 1000000` so that its default cap of 50 printed hits does not "
-              "cut a list; nothing else is changed from its defaults except where a row says so. "
+              "cut a list. Its three rows spell out `--atoms` and `--partial`: `--atoms func --partial strict` is "
+              "what the binary does with neither flag (the default), `--atoms cacb` is the alignment of the "
+              "previous milestone on the new index, and `--partial auto` adds calibrated partial matches. "
               "`Folddisco -d 0.5 -a 5` is the setting of the Folddisco paper's benchmark; in this build those are "
               "also the defaults, and the two rows gave "
               + ("the same matches in the same order for every query of experiments 1 and 2."
@@ -1294,12 +1735,32 @@ def write_report(data, corpus):
               "Where the triad of a positive structure is known, a match beside it is a false positive too.",
               "- **Sensitivity up to the 1st FP** (ROC1): the share of the positives ranked ahead of the first "
               "false positive. A method that reports no false positive at all gets its recall.",
-              "- 3dgrep orders hits by residues matched and then by CA+CB RMSD (`--sort rmsd`, the default: with "
-              "every residue matched, as in all runs outside section 6, that is RMSD order); Folddisco by its `structure_score` (matched residues squared, "
-              "times the square root of the length-penalised IDF, over 1 + RMSD); Foldseek by bit score.",
+              "- 3dgrep orders hits by RMSD when every residue is matched. Under `--atoms func` that is the "
+              "weighted RMSD over CA, CB and the functional tip of each residue pair (the tip takes "
+              f"{TUNE_CHOSEN[0].split(':')[0][1:]} of the pair's weight, CA and CB share the rest; a pair without a "
+              "tip on either side falls back to CA and CB); under `--atoms cacb` it is the CA+CB RMSD of the "
+              "previous milestone, which every hit also carries as `cacb_rmsd`. Under `--partial auto` the order "
+              "is `eff_rmsd`: the RMSD plus 0.35 Å for each query residue left out. With a fixed `--coverage` it "
+              "is residues matched, then RMSD. Folddisco orders by its `structure_score` (matched residues "
+              "squared, times the square root of the length-penalised IDF, over 1 + RMSD); Foldseek by bit score.",
               "- Each query's own structure is in the corpus and counts as one of its positives, for every tool.",
               ""]
-    lines += ["## 2. Experiment 1: discrete and partial motifs (Folddisco Fig. 1d)", ""]
+    tuned = data["tune"]
+    lines += ["## 2. How the tip weight, the miss penalty and the default mode were chosen", "",
+              "Two constants are new in this version: the share of a residue pair's alignment weight that goes "
+              "to the functional tip (`--tip-weight`), and what a missing query residue adds to the RMSD when "
+              "partial matches are ranked (`--miss-penalty`). A third choice is whether `--partial auto` is on "
+              "by default. All three were settled on development data only, before any run on the six held-out "
+              "families, on the DFG kinase set or on Tier 2:", "",
+              "- the twelve families were split in two by a rule that knows no result (the six names with the "
+              "smallest SHA-256 are the development half): **development** " + ", ".join(tuned["development"]) + ";",
+              f"- the development corpus is Tier 1 plus the members of those six families ({tuned['structures']} "
+              "structures): no Tier-2 decoy, no DFG-out kinase, and no member of a held-out family that is not "
+              "already in Tier 1;",
+              "- the rule: the highest mean sensitivity up to the 1st FP over the nine development queries, then "
+              "the highest average precision, then the fewest false positives.", ""]
+    lines += tune_tables(tuned)
+    lines += ["", "## 3. Experiment 1: discrete and partial motifs (Folddisco Fig. 1d)", ""]
     for tier in (1, 2):
         cell = data["exp1"][f"t{tier}:serine_triad"]
         q = cell["query"]
@@ -1321,35 +1782,33 @@ def write_report(data, corpus):
                       "in rising order):", ""]
             lines += order_table(cell)
             lines.append("")
-    lines += ["## 3. Experiment 2: twelve M-CSA catalytic sites (Folddisco Fig. 1g)", "",
+    lines += ["### Folddisco's distance and angle tolerances on the triad query", ""]
+    lines += probe_tables(data["probe"])
+    lines += ["", "## 4. Experiment 2: twelve M-CSA catalytic sites (Folddisco Fig. 1g)", "",
               f"Tier 2 ({len(corpus.tier_ids[2])} structures). Each query is the catalytic site of the M-CSA "
               "reference structure of one family; the positives are the structures carrying that family's Pfam "
               "accession. For the trypsin and subtilisin queries the other clan is neutral (the same triad in "
               "another fold is neither asked for nor wrong).", ""]
     lines += exp2_tables(data["exp2"])
-    lines += ["", "## 4. Experiment 3: conformational states and a held-out pocket (Folddisco Fig. 2b)", ""]
+    lines += ["", "## 5. Experiment 3: conformational states and a held-out pocket (Folddisco Fig. 2b)", ""]
     states = data["exp3"]["states"]
     lines += [f"Kinases in Tier 2 by KLIFS state: {len(states['in'])} DFG-in ({', '.join(states['in'])}), "
               f"{len(states['out'])} DFG-out ({', '.join(states['out'])}), {len(states['other'])} without a state "
               f"({', '.join(states['other'])}). The motif is the β3 lysine, the αC glutamate and Asp-Phe-Gly.", ""]
     lines += exp3_tables(data["exp3"])
-    lines += ["", "## 5. Experiment 4: systems and scaling (Folddisco Fig. 1h)", ""]
+    lines += ["", "## 6. Experiment 4: systems and scaling (Folddisco Fig. 1h)", ""]
     lines += exp4_tables(data["exp4"])
     ab = data["ablation"]
-    lines += ["", "## 6. Ablation: the specificity score and partial matches (3dgrep only)", "",
-              "Every 3dgrep hit carries a `score`, and `--sort score` orders the hits by it instead of by "
-              "residues matched and then RMSD:", "",
-              "    idf(hit)   = sum over the query triplets the hit matched of ln((N + 1) / (df + 1))",
-              "    score(hit) = idf(hit) / (sqrt(L) * (1 + rmsd))", "",
-              "N is the number of structures in the index, df the number of structures in which the index "
-              "holds a triplet of the same residue types and distances as that query triplet, L the number of "
-              "residues the hit's structure has in the index, rmsd the CA+CB RMSD of the hit. The score never "
-              "decides which alignments are reported, only their order. `--coverage F` reports alignments that "
-              "leave out query residues (at least F of them matched, never fewer than three).", "",
-              "The twelve families were split in two by a rule that knows no result (the six names with the "
-              "smallest SHA-256 are the development half): **development** " + ", ".join(ab["development"]) +
-              "; **held out** " + ", ".join(ab["held_out"]) + ". Settings were looked at on the development "
-              "half only; the held-out half was run with the settings below once they were fixed.", ""]
+    lines += ["", "## 7. Ablation: functional tips and partial matches (3dgrep only)", "",
+              "The twelve family queries against Tier 2 under each combination of the two changes: CA+CB "
+              "alignment against CA+CB+tip, and every residue against calibrated partial matches "
+              "(`--partial auto`: a query of four or more residues may leave one out if the rest fit within "
+              "the RMSD limit times sqrt((m - 2) / (k - 2)), m of k residues matched) and against the fixed "
+              "`--coverage 0.75` of the previous milestone (any match with three quarters of the residues, "
+              "ordered by residues matched and then RMSD). The last arm orders the hits of the full method by "
+              "the specificity score instead of `eff_rmsd`. **Development**: " + ", ".join(ab["development"]) +
+              "; **held out**: " + ", ".join(ab["held_out"]) + ". The constants were fixed on the development "
+              "data of section 2; the held-out half was run once, with those constants.", ""]
     lines += ablation_tables(ab, data["exp2"])
     lines += ["", kept("analysis"), "",
               "## Reproducing this", "",
@@ -1370,8 +1829,8 @@ def write_report(data, corpus):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--only", default="exp1,exp2,exp3,exp4,ablation,report",
-                        help="comma-separated: exp1, exp2, exp3, exp4, ablation, report (default: all)")
+    parser.add_argument("--only", default="tune,exp1,probe,exp2,exp3,exp4,ablation,report",
+                        help="comma-separated: tune, exp1, probe, exp2, exp3, exp4, ablation, report (default: all)")
     args = parser.parse_args()
     wanted = set(args.only.split(","))
 
@@ -1401,7 +1860,8 @@ def main():
                      "folddisco": B.tool_version([FOLDDISCO, "version"]),
                      "foldseek": B.tool_version([FOLDSEEK, "version"])},
     }
-    for name, function in (("exp1", exp1), ("exp2", exp2), ("exp3", exp3), ("exp4", exp4), ("ablation", ablation)):
+    for name, function in (("tune", tune), ("exp1", exp1), ("probe", probe), ("exp2", exp2), ("exp3", exp3),
+                           ("exp4", exp4), ("ablation", ablation)):
         if name in wanted:
             log(f"{name} ...")
             started = time.time()
@@ -1411,7 +1871,7 @@ def main():
                 json.dump(data, handle, indent=1, default=sorted)
             os.replace(RAW + ".part", RAW)
     if "report" in wanted:
-        absent = [name for name in ("exp1", "exp2", "exp3", "exp4", "ablation") if name not in data]
+        absent = [name for name in ("tune", "exp1", "probe", "exp2", "exp3", "exp4", "ablation") if name not in data]
         if absent:
             sys.exit("no results yet for: " + ", ".join(absent))
         write_report(data, corpus)

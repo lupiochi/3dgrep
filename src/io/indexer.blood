@@ -1,8 +1,31 @@
 /// The indexing pipeline: read structure files, parse and hash them in parallel, write one index.
 ///
-/// Files are read in batches on the calling task; parsing and hashing, which is where the time
-/// goes, runs on every worker through `std.tasks.par_map`. The workers get bytes and return
-/// values, so they need no capability at all.
+/// Three phases, none of which takes a lock:
+///
+/// 1. Per file, in parallel. Files are read in batches on the calling task; parsing, quantizing
+///    and hashing, which is where the time goes, runs on every worker. A worker gets bytes and
+///    returns one structure's residue rows and its sorted, de-duplicated keys, so it needs no
+///    capability at all.
+/// 2. Per shard, in parallel. The 256 key shards share nothing: each worker gathers one shard's
+///    keys from every structure, sorts them and encodes that shard's directory and posting lists.
+/// 3. On the calling task: header, residue table and the 256 encoded shards, in order, to disk.
+///
+/// That holds every structure's keys in memory until phase 2, which is the fastest way to build
+/// an index of a few thousand structures and the wrong way to build one of a proteome. So the
+/// keys are counted as they arrive, and past `BuildLimits.spill_keys` of them the build changes
+/// gear: the keys hashed so far are written to a temporary run next to the output, grouped by
+/// shard, and dropped. Phase 2 then reads the runs back a few shards at a time, encodes those
+/// shards in parallel and appends them to the output, so what is in memory at once is the
+/// residue table, one stretch of keys and one group of shards, however many structures there
+/// are. The index is the same, byte for byte, whichever way it was built.
+///
+/// Shards are far from equal: with `--groups` every key falls in 84 of the 256, and on a
+/// proteome one such shard is gigabytes of keys. A shard is therefore never sorted in one piece
+/// once it is large. Its local keys are in order when their top 16 bits are, so the shard is
+/// cut into consecutive slices of that range, the slices are sorted and encoded side by side,
+/// and their images are laid end to end (`plan_slices`, `append_slice`). A shard that fits the
+/// group it is read with is cut in memory; one that does not is cut from the runs, a group of
+/// slices at a time (`encode_in_slices`).
 namespace grep3d
 
 /// One file's worth of work for a worker: everything it needs, nothing shared.
@@ -30,9 +53,14 @@ pub fn run_index_job(job: IndexJob) -> JobOutcome {
             if structure.residues.len() < 3 {
                 return .Skipped { path: job.path.clone(), why: "fewer than 3 amino-acid residues" }
             }
-            let part = hash_structure(structure.id, structure.residues.clone(), job.opts)
-            part.source = job.path.clone()
-            .Hashed { part }
+            let hashed = try hash_structure(structure.id, structure.residues, job.opts)
+            match move hashed {
+                .Err(e) => .Skipped { path: job.path.clone(), why: e.why },
+                .Ok(part) => {
+                    part.source = job.path.clone()
+                    .Hashed { part }
+                },
+            }
         },
     }
 }
@@ -41,33 +69,120 @@ pub fn run_index_job(job: IndexJob) -> JobOutcome {
 pub struct IndexStats {
     pub structures: u64,
     pub residues: u64,
+    /// Triangles hashed, before a structure's repeated keys were merged.
     pub triplets: u64,
-    /// Size of the index file in bytes.
+    /// Distinct keys in the index.
+    pub keys: u64,
+    /// Entries in the posting lists: one per key and structure that has it.
+    pub postings: u64,
+    /// Size of the index file in bytes, and of its three parts.
     pub bytes: u64,
+    pub layout: IndexLayout,
     /// One `path: reason` line per file that was left out.
     pub skipped: Vec<str>,
-    /// Wall time of the run in nanoseconds, by `std.sys.Clock`.
+    /// Temporary runs of keys written to keep memory bounded; 0 when the index was built in memory.
+    pub runs: u64,
+    /// Wall time of the run in nanoseconds, by `std.sys.Clock`, and of its three phases: reading,
+    /// parsing and hashing the files; encoding the shards; assembling and writing the index.
     pub elapsed_ns: u64,
+    pub hash_ns: u64,
+    pub shard_ns: u64,
+    pub write_ns: u64,
 }
 
-priv const INDEX_BATCH: u64 = 64
+/// How many files are read before the workers get them.
+pub const DEFAULT_BATCH_FILES: u64 = 256
+/// Keys held in memory before a build starts writing temporary runs: 512 MiB of them.
+pub const DEFAULT_SPILL_KEYS: u64 = 67_108_864
+/// Bytes of spilled keys read back and encoded at once: 512 MiB.
+pub const DEFAULT_GROUP_BYTES: u64 = 536_870_912
+
+/// How much an index build holds in memory.
+@derive(Copy, Show)
+pub struct BuildLimits {
+    /// How many files are read before the workers get them: bounds the file bytes held at once.
+    /// Never fewer than one.
+    pub batch_files: u64 = DEFAULT_BATCH_FILES,
+    /// How many keys (8 bytes each, one per structure that holds the key) may wait in memory.
+    /// When a batch of files takes the count past this and more files follow, the waiting keys
+    /// go to a temporary run. A build that never gets there never writes a temporary file.
+    pub spill_keys: u64 = DEFAULT_SPILL_KEYS,
+    /// How many bytes of spilled keys are read back and encoded at once: the shards are taken
+    /// in order, as many at a time as fit in this. A shard that alone is larger is read a part
+    /// of its key range at a time, so this bounds the keys in memory whatever the shards hold
+    /// (short of more keys than this sharing their top 16 bits).
+    pub group_bytes: u64 = DEFAULT_GROUP_BYTES,
+}
+
+/// The limits of a build that may hold `mib` MiB of keys in memory, and reads spilled keys back
+/// as many at a time: what `3dgrep index --key-memory` asks for.
+pub fn BuildLimits.for_key_memory(mib: u64) -> BuildLimits {
+    BuildLimits { spill_keys: mib * 131_072, group_bytes: mib * 1_048_576 }
+}
 
 /// Indexes every structure file inside `dir` and the folders below it, and writes the index to
 /// `out`. Hidden names and symbolic links are skipped (`list_structure_files`), and each
 /// structure's row records the file it came from.
 ///
 /// A file that cannot be parsed is skipped and reported, not fatal. The index bytes depend only
-/// on the files and `opts`, never on worker count or scheduling.
-pub fn index_directory(dir: str, out: str, opts: BuildOptions) -> IndexStats needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { StoreError, IndexError } {
+/// on the files and `opts`, never on worker count, scheduling or memory limits.
+///
+/// `limits` says how much the build may hold in memory. Its temporary files are named after
+/// `out` (`<out>.keys<N>.tmp`, `<out>.part.tmp`) and are gone when this returns, however it
+/// returns.
+pub fn index_directory(dir: str, out: str, opts: BuildOptions, limits: BuildLimits) -> IndexStats needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { StoreError, IndexError } {
     opts.validate()?
+    let runs: Vec<KeyRun> = []
+    let stats = try { index_files(dir, out, opts, limits, mut runs)? } catch {
+        StoreError { path, why } => {
+            discard_temporaries(out, runs)
+            fail StoreError { path, why }
+        },
+        IndexError { why } => {
+            discard_temporaries(out, runs)
+            fail IndexError { why }
+        },
+    }
+    discard_temporaries(out, runs)
+    stats
+}
+
+/// Where run `n` of the build that writes `out` keeps its keys.
+priv fn run_path(out: str, n: u64) -> str { "${out}.keys${n}.tmp" }
+
+/// Where the build that writes `out` assembles a spilled index before it takes the name `out`.
+priv fn partial_path(out: str) -> str { "${out}.part.tmp" }
+
+priv fn discard_temporaries(out: str, runs: [KeyRun]) needs { std.sys.Fs } {
+    if runs.len == 0 { return }
+    for run in runs { remove_quietly(run.path) }
+    remove_quietly(partial_path(out))
+}
+
+/// Writes the keys of `parts[from..]` to a new run and drops them from memory.
+priv fn spill_keys(out: str, mut parts: Vec<HashedStructure>, from: u64, mut runs: Vec<KeyRun>) needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError } {
+    let shard_ids: Vec<u64> = [s for s in 0..KEY_SHARDS]
+    let sections = std.tasks.par_map_dynamic(shard_ids, 1) { shard => spill_shard(parts, from, shard) }
+    runs.push(write_key_run(run_path(out, runs.len()), sections)?)
+    for i in from..parts.len() { parts[i].keys = [] }
+}
+
+priv fn index_files(dir: str, out: str, opts: BuildOptions, limits: BuildLimits, mut runs: Vec<KeyRun>) -> IndexStats needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { StoreError, IndexError } {
     let started = std.sys.Clock.now()
     let paths = list_structure_files(dir)?
     let ids = structure_ids_below(dir, paths)
-    let stats = IndexStats { structures: 0, residues: 0, triplets: 0, bytes: 0, skipped: [], elapsed_ns: 0 }
+    let stats = IndexStats { structures: 0, residues: 0, triplets: 0, keys: 0, postings: 0, bytes: 0, layout: IndexLayout { residue_table: 0, directory: 0, postings: 0 }, skipped: [], runs: 0, elapsed_ns: 0, hash_ns: 0, shard_ns: 0, write_ns: 0 }
+
+    // Phase 1: one structure per file, files in parallel, a worker per file as it comes free.
+    // `parts` is in the order the files were hashed in until it is sorted below.
     let parts: Vec<HashedStructure> = []
+    // The first part whose keys are still in memory, and how many keys wait there.
+    let held_from: u64 = 0
+    let held_keys: u64 = 0
+    let batch: u64 = if limits.batch_files > 0 { limits.batch_files } else { 1 }
     let next: u64 = 0
     while next < paths.len() {
-        let end = if next + INDEX_BATCH < paths.len() { next + INDEX_BATCH } else { paths.len() }
+        let end = if next + batch < paths.len() { next + batch } else { paths.len() }
         let jobs: Vec<IndexJob> = []
         for i in next..end {
             let read = try read_file(paths[i])
@@ -76,23 +191,274 @@ pub fn index_directory(dir: str, out: str, opts: BuildOptions) -> IndexStats nee
                 .Err(e) => stats.skipped.push("${e.path}: ${e.why}"),
             }
         }
-        let outcomes = std.tasks.par_map(jobs) { job => run_index_job(job) }
+        let outcomes = std.tasks.par_map_dynamic(jobs, 1) { job => run_index_job(job) }
         for outcome in move outcomes {
             match move outcome {
                 .Hashed { part } => {
                     stats.structures += 1
-                    stats.residues += part.residues.len()
-                    stats.triplets += part.triplets.len()
+                    stats.residues += part.residue_count()
+                    stats.triplets += part.triplets
+                    held_keys += part.keys.len()
                     parts.push(part)
                 },
                 .Skipped { path, why } => stats.skipped.push("$path: $why"),
             }
         }
         next = end
+        if held_keys >= limits.spill_keys && next < paths.len() {
+            spill_keys(out, mut parts, held_from, mut runs)?
+            held_from = parts.len()
+            held_keys = 0
+        }
     }
-    let image = encode_index(move parts, opts)?
-    stats.bytes = image.len()
-    save_index(out, move image)?
-    stats.elapsed_ns = std.sys.Clock.now() - started
+
+    if runs.len() == 0 {
+        // Everything fits: build the image in memory.
+        sort_parts(mut parts)?
+        let hashed = std.sys.Clock.now()
+        stats.hash_ns = hashed - started
+
+        // Phase 2: one shard per worker at a time; a shard reads every structure and writes
+        // only its own buffers.
+        let shard_ids: Vec<u64> = [s for s in 0..KEY_SHARDS]
+        let shards = std.tasks.par_map_dynamic(shard_ids, 1) { shard => encode_shard(parts, shard) }
+        let encoded = std.sys.Clock.now()
+        stats.shard_ns = encoded - hashed
+
+        // Phase 3: put the pieces in a row and write them.
+        let image = assemble_index(parts, shards, opts)?
+        stats.bytes = image.len()
+        let view = IndexView.open(image.view_of())?
+        stats.keys = view.n_keys
+        stats.postings = view.n_postings
+        stats.layout = view.layout()
+        save_index(out, move image)?
+        let done = std.sys.Clock.now()
+        stats.write_ns = done - encoded
+        stats.elapsed_ns = done - started
+        return stats
+    }
+
+    // Some keys are on disk already: the rest follow them, and the index is built from the runs.
+    if held_keys > 0 { spill_keys(out, mut parts, held_from, mut runs)? }
+    stats.runs = runs.len()
+    // The runs name a structure by the position it was hashed at; the index numbers structures
+    // by id. Sort, then say which number each position got.
+    let hashed_ids: Vec<str> = [p.id.clone() for p in parts]
+    sort_parts(mut parts)?
+    let number_by_id: Map<str, u64> = Map.new()
+    for i in 0..parts.len() { number_by_id.insert(parts[i].id.clone(), i) }
+    let number_of: Vec<u32> = []
+    for id in hashed_ids {
+        let number: u64 = if number_by_id.lookup(id) is .Some(k) { k } else { 0 }
+        number_of.push(number.to_u32())
+    }
+    let hashed = std.sys.Clock.now()
+    stats.hash_ns = hashed - started
+
+    let partial = partial_path(out)
+    try { write_spilled(partial, parts, runs, number_of, opts, limits, mut stats)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: partial.clone(), why: "$kind" },
+        _ => ?,
+    }
+    let encoded = std.sys.Clock.now()
+    stats.shard_ns = encoded - hashed
+    try { std.sys.Fs.rename(partial, out)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: out.clone(), why: "$kind" },
+    }
+    let done = std.sys.Clock.now()
+    stats.write_ns = done - encoded
+    stats.elapsed_ns = done - started
     stats
+}
+
+/// What a spilled build has written of the key shards so far.
+priv struct ShardsWritten {
+    sizes: Vec<ShardSize>,
+    keys: u64,
+    postings: u64,
+    bytes: u64,
+}
+
+/// Appends one finished shard to the index being written and counts it.
+priv fn put_shard(fd: std.os.Fd, directory: [u8], postings: [u8], listed: u64, mut done: ShardsWritten) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    if postings.len > MAX_SHARD_POSTINGS {
+        fail IndexError { why: "one key shard holds more than 4 GiB of postings" }
+    }
+    std.sys.Fs.write_all(fd, directory)?
+    std.sys.Fs.write_all(fd, postings)?
+    done.sizes.push(ShardSize { directory: directory.len, postings: postings.len })
+    done.keys += directory.len / 8
+    done.postings += listed
+    done.bytes += directory.len + postings.len
+}
+
+/// How many bytes of keys the runs hold for shard `shard`.
+priv fn spilled_bytes(runs: [KeyRun], shard: u64) -> u64 {
+    let n: u64 = 0
+    for run in runs { n += run.shard_bytes(shard) }
+    n
+}
+
+/// Bytes of a run read at a time when a shard is gone through in slices. A multiple of 8, so
+/// that no key is cut in two.
+priv const RUN_CHUNK_BYTES: u64 = 4_194_304
+
+/// How many slices a full group of keys is cut into: enough for every worker to have one.
+priv const SLICES_PER_GROUP: u64 = 16
+
+/// The most keys of one shard that are sorted in one piece under `limits`. A shard with more
+/// is cut into slices of its key range, so that it does not wait on a single worker.
+priv fn BuildLimits.slice_keys(l: BuildLimits) -> u64 {
+    let n = l.group_bytes / 8 / SLICES_PER_GROUP
+    if n > 0 { n } else { 1 }
+}
+
+/// Encodes a shard whose keys do not fit `limits.group_bytes`: the keys are counted by where
+/// they fall in the shard, cut into consecutive slices of the key range, and the slices that
+/// fit the limit together are picked out of the runs, encoded side by side and laid after the
+/// ones before. The runs are read once to count and once per group of slices. The shard lands
+/// in `directory` and `postings`; returns how many structure numbers its posting lists hold.
+priv fn encode_in_slices(runs: [KeyRun], shard: u64, number_of: [u32], limits: BuildLimits, mut directory: std.bytes.Bytes, mut postings: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError, IndexError } {
+    let counts: Vec<u64> = Vec.filled<u64>(SLICE_BUCKETS, 0)
+    for run in runs {
+        let len = run.shard_bytes(shard)
+        if len % 8 != 0 { fail IndexError { why: "a temporary run of keys is cut short" } }
+        let at: u64 = 0
+        while at < len {
+            let take = if len - at < RUN_CHUNK_BYTES { len - at } else { RUN_CHUNK_BYTES }
+            let chunk = read_key_run_part(run, shard, at, take)?
+            count_slices(chunk.view_of(), mut counts)
+            at += take
+        }
+    }
+    let ends = plan_slices(counts, limits.slice_keys())
+
+    let listed: u64 = 0
+    let slice: u64 = 0
+    while slice < ends.len() {
+        // The next slices whose keys fit the limit together, and at least one.
+        let group: Vec<std.bytes.Bytes> = []
+        let held: u64 = 0
+        while slice + group.len() < ends.len() {
+            let want = slice_entries(counts, ends, slice + group.len()) * 8
+            if group.len() > 0 && held + want > limits.group_bytes { break }
+            group.push(std.bytes.Bytes.with_capacity(want))
+            held += want
+        }
+        for run in runs {
+            let len = run.shard_bytes(shard)
+            let at: u64 = 0
+            while at < len {
+                let take = if len - at < RUN_CHUNK_BYTES { len - at } else { RUN_CHUNK_BYTES }
+                let chunk = read_key_run_part(run, shard, at, take)?
+                deal_slices(chunk.view_of(), ends, slice, mut group)
+                at += take
+            }
+        }
+        slice += group.len()
+        let images = std.tasks.par_map_dynamic(group, 1) { keys => encode_spilled(keys.view_of(), number_of) }
+        for image in move images {
+            match move image {
+                .Err(e) => fail e,
+                .Ok(made) => {
+                    listed += made.listed
+                    append_slice(mut directory, mut postings, made)
+                },
+            }
+        }
+    }
+    listed
+}
+
+/// Phases 2 and 3 of a spilled build: writes the index of `parts` (in `sort_parts` order) to
+/// `path` from the keys in `runs`, a group of shards at a time, and a shard that is larger
+/// than a group a slice of its keys at a time.
+///
+/// The header and the shard table say how large the shards are, which is known only once they
+/// are all encoded, and both sit before the shards in the file. So both are written twice: as
+/// placeholders of the right length first, and with the real numbers at the end.
+priv fn write_spilled(path: str, parts: [HashedStructure], runs: [KeyRun], number_of: [u32], opts: BuildOptions, limits: BuildLimits, mut stats: IndexStats) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, StoreError, IndexError } {
+    let head = assemble_head(parts)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let unknown: Vec<ShardSize> = Vec.filled<ShardSize>(KEY_SHARDS, ShardSize { directory: 0, postings: 0 })
+    std.sys.Fs.write_all(fd, head.header(opts, 0, 0, 0).view_of())?
+    std.sys.Fs.write_all(fd, head.body.view_of())?
+    std.sys.Fs.write_all(fd, shard_table(head.off_keys(), unknown).view_of())?
+
+    let done = ShardsWritten { sizes: [], keys: 0, postings: 0, bytes: 0 }
+    let shard: u64 = 0
+    while shard < KEY_SHARDS {
+        if spilled_bytes(runs, shard) > limits.group_bytes {
+            let directory = std.bytes.Bytes.new()
+            let postings = std.bytes.Bytes.new()
+            let listed = encode_in_slices(runs, shard, number_of, limits, mut directory, mut postings)?
+            put_shard(fd, directory.view_of(), postings.view_of(), listed, mut done)?
+            shard += 1
+            continue
+        }
+        // The next shards whose keys fit the limit together.
+        let group: Vec<Vec<u8>> = []
+        let held: u64 = 0
+        while shard < KEY_SHARDS {
+            let want = spilled_bytes(runs, shard)
+            if held + want > limits.group_bytes { break }
+            let keys = std.bytes.Bytes.with_capacity(want)
+            for run in runs { read_key_run(run, shard, mut keys)? }
+            held += want
+            group.push(std.bytes.Bytes.into_vec(move keys))
+            shard += 1
+        }
+        // What the workers get: a small shard whole, a larger one as slices of its key range.
+        let pieces: Vec<Vec<u8>> = []
+        let pieces_of: Vec<u64> = []
+        for keys in move group {
+            if keys.len() <= limits.slice_keys() * 8 {
+                pieces.push(move keys)
+                pieces_of.push(1)
+                continue
+            }
+            if keys.len() % 8 != 0 { fail IndexError { why: "a temporary run of keys is cut short" } }
+            let before = pieces.len()
+            cut_slices(keys, limits.slice_keys(), mut pieces)
+            pieces_of.push(pieces.len() - before)
+        }
+        let images = std.tasks.par_map_dynamic(pieces, 1) { keys => encode_spilled(keys, number_of) }
+        // The images come back in the order of the pieces: shard by shard, slices in key order.
+        let which: u64 = 0
+        let taken: u64 = 0
+        let listed: u64 = 0
+        let directory = std.bytes.Bytes.new()
+        let postings = std.bytes.Bytes.new()
+        for image in move images {
+            match move image {
+                .Err(e) => fail e,
+                .Ok(made) => {
+                    if pieces_of[which] == 1 {
+                        put_shard(fd, made.directory, made.postings, made.listed, mut done)?
+                        which += 1
+                        continue
+                    }
+                    listed += made.listed
+                    append_slice(mut directory, mut postings, made)
+                    taken += 1
+                    if taken == pieces_of[which] {
+                        put_shard(fd, directory.view_of(), postings.view_of(), listed, mut done)?
+                        directory.clear()
+                        postings.clear()
+                        listed = 0
+                        taken = 0
+                        which += 1
+                    }
+                },
+            }
+        }
+    }
+    let _header = std.sys.Fs.write_at(fd, 0, head.header(opts, done.keys, done.postings, done.bytes).view_of())?
+    let _table = std.sys.Fs.write_at(fd, head.off_shards(), shard_table(head.off_keys(), done.sizes).view_of())?
+    stats.keys = done.keys
+    stats.postings = done.postings
+    stats.bytes = head.off_keys() + done.bytes
+    stats.layout = IndexLayout { residue_table: head.body.len(), directory: SHARD_TABLE_BYTES + done.keys * 8, postings: done.bytes - done.keys * 8 }
 }

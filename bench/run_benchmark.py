@@ -229,6 +229,8 @@ def variants_of(query):
     if "ligand" in query:
         return [
             ("exact", "exact residue types, default coverage (0.3)", INDEX, [], True),
+            ("exact_cacb", "exact, `--atoms cacb` (CA+CB alignment, no functional tips)", INDEX,
+             ["--atoms", "cacb"], True),
             ("group", "`--group`, default coverage (0.3)", INDEX_GROUPS, ["--group"], True),
             ("exact_rank", "exact, `--coverage 0.1`: every candidate, for the ranking", INDEX,
              ["--coverage", "0.1"], False),
@@ -239,7 +241,8 @@ def variants_of(query):
             ("group_whole", "`--group --coverage 1`: the whole pocket must match", INDEX_GROUPS,
              ["--group", "--coverage", "1"], False),
         ]
-    out = [("exact", "default options", INDEX, [], True)]
+    out = [("exact", "default options (`--atoms func`)", INDEX, [], True),
+           ("cacb", "`--atoms cacb` (CA+CB alignment, no functional tips)", INDEX, ["--atoms", "cacb"], True)]
     if query["name"] == "serine_triad":
         out.append(("rmsd1", "`--max-rmsd 1.0`", INDEX, ["--max-rmsd", "1.0"], True))
         out.append(("group", "`--group` (physicochemical groups: Asp and Glu are one class)",
@@ -555,7 +558,7 @@ def mirror_check(query, structures, reports, set_of):
     reported = {}
     for variant, report in reports.items():
         for hit in report["hits"]:
-            reported.setdefault((variant, structure_of(hit), mapping_text(hit)), hit["rmsd"])
+            reported.setdefault((variant, structure_of(hit), mapping_text(hit)), hit.get("cacb_rmsd", hit["rmsd"]))
     rows = []
     for entry in structures:
         if entry["set"] not in wanted:
@@ -743,7 +746,8 @@ def triad_section(query, scored, mirror, set_title):
            "positive too. *Structure level*: the best hit of each structure stands for it.",
            ""]
     rows = []
-    for key, label in (("exact", "default (`--max-rmsd 1.5`)"), ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`")):
+    for key, label in (("exact", "default (`--atoms func`, `--max-rmsd 1.5`)"), ("cacb", "`--atoms cacb`"),
+                       ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`")):
         v = scored[key]
         pa, sb = v["by_set"]["serine_pa"], v["by_set"]["serine_sb"]
         rows.append([label, f"{pa['found']}/{pa['members']}", f"{sb['found']}/{sb['members']}",
@@ -756,7 +760,8 @@ def triad_section(query, scored, mirror, set_title):
                   "lowest-RMSD false positive"], rows)
     out += ["", "Match level (every hit counted; a homodimer whose two chains both match gives two hits):", ""]
     out += match_rows([(label, scored[key]) for key, label in
-                       (("exact", "default (`--max-rmsd 1.5`)"), ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`"))])
+                       (("exact", "default (`--atoms func`, `--max-rmsd 1.5`)"), ("cacb", "`--atoms cacb`"),
+                       ("rmsd1", "`--max-rmsd 1.0`"), ("group", "`--group`"))])
     unknown = [p["id"] for p in s["per_structure"] if not p["site_known"]]
     if unknown:
         out += ["", "No hydrogen-bonded triad was found in " + ", ".join(unknown) + " (see the table below), so "
@@ -776,7 +781,8 @@ def triad_section(query, scored, mirror, set_title):
             "nitrogens of one His), and its six CA and CB atoms were superposed on the query's in this "
             "script: once as they are (*proper*: rotation and translation only, what 3dgrep allows) and once "
             "after mirroring them (*mirror*). The last two columns say whether 3dgrep reported exactly that "
-            "triad and at what RMSD.", ""]
+            "triad and at what CA+CB RMSD (the `cacb_rmsd` of the hit: the default order is by the RMSD that "
+            "also weighs the functional tips, which this script does not recompute).", ""]
     asked = mirror["query"]
     out += ["The table also recomputes what 3dgrep's hash key is made of: the *volume* whose sign is the key's "
             "handedness bit, and how far the His-acid distances are from the query's "
@@ -829,7 +835,7 @@ def mirror_summary(mirror, scored):
     agree = [abs(m["proper"] - m["reported"]["exact"]) for m in mirror["rows"]
              if m["triad"] is not None and m["reported"].get("exact") is not None]
     if agree:
-        lines.append(f"- Where 3dgrep reported the same triad ({len(agree)} structures), its RMSD and the one "
+        lines.append(f"- Where 3dgrep reported the same triad ({len(agree)} structures), its CA+CB RMSD and the one "
                      f"computed here differ by at most {max(agree):.4f} Å.")
     controls = scored["controls"]
     hit = [c for c in controls if c["hits"]]
@@ -997,6 +1003,11 @@ def write_report(data):
               "- **Sensitivity up to the 1st false positive** is the share of the positives ranked ahead of the "
               "first false positive, in 3dgrep's order (lowest RMSD first; for `--ligand`, most residues "
               "matched first).",
+              "- **RMSD** is what `--atoms` says: by default (`func`) the weighted RMSD over the CA, the CB and "
+              "the functional tip of each matched residue pair (the tip is the reactive end of the side chain: "
+              "Ser OG, the centre of the His ring, the centre of a carboxylate; it takes a fifth of the pair's "
+              "weight); with `--atoms cacb`, the plain RMSD over CA and CB of earlier versions. The index and "
+              "the candidates are the same in both; only the superposition and the cut-off value differ.",
               "- Each query's own structure is in the corpus and is one of its positives; the column \"recall "
               "without the query's own structure\" leaves it out.",
               "- **precision@K** ranks structures by their first hit in 3dgrep's order and takes K = the number "

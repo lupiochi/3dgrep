@@ -26,6 +26,50 @@ pub fn default_coverage(pocket: bool) -> f64 {
     if pocket { POCKET_COVERAGE } else { 1.0 }
 }
 
+/// The atoms called `name`: `func` (CA, CB and functional tip) or `cacb` (CA and CB alone).
+pub fn atoms_named(name: str) -> AlignAtoms fails { QueryError } {
+    if name == "func" { return .Func }
+    if name == "cacb" { return .CaCb }
+    fail QueryError { why: "alignments use the atoms func (CA, CB and functional tip) or cacb, not \"$name\"" }
+}
+
+/// Whether a hand-picked motif is searched with calibrated partial matching when the query
+/// says nothing about partial matches. It is not: on development data (Tier 1 and the six
+/// development families of bench/FOLDDISCO_COMPARISON.md) `--partial auto` found more family
+/// members ahead of the first false positive and never fewer, but it also reported more false
+/// positives after them, so it is a mode to ask for and every residue stays the default.
+pub const PARTIAL_AUTO_BY_DEFAULT: bool = false
+
+/// Sets how many residues a hit may leave unmatched. `partial` is `strict` (every residue) or
+/// `auto` (calibrated: one residue of a motif of four or more may be missing, under a tighter
+/// RMSD limit); `coverage` is a fixed smallest share. One of the two at most. With neither, a
+/// ligand pocket matches `POCKET_COVERAGE` of its residues and a hand-picked motif follows
+/// `PARTIAL_AUTO_BY_DEFAULT`.
+pub fn set_partial(mut opts: SearchOptions, partial: Option<str>, coverage: Option<f64>, pocket: bool) fails { QueryError } {
+    match (partial, coverage) {
+        (.Some(_), .Some(_)) => fail QueryError { why: "give either --partial or a fixed --coverage, not both" },
+        (.None, .Some(share)) => {
+            opts.adaptive = false
+            opts.coverage = share
+        },
+        (.Some(how), .None) => {
+            if how == "auto" {
+                opts.adaptive = true
+                opts.coverage = 1.0
+            } else if how == "strict" {
+                opts.adaptive = false
+                opts.coverage = 1.0
+            } else {
+                fail QueryError { why: "partial matching is auto or strict, not \"$how\"" }
+            }
+        },
+        (.None, .None) => {
+            opts.adaptive = !pocket && PARTIAL_AUTO_BY_DEFAULT
+            opts.coverage = default_coverage(pocket)
+        },
+    }
+}
+
 /// The hit order called `name`: `rmsd` (residues matched, then RMSD) or `score` (specificity).
 pub fn sort_named(name: str) -> SortBy fails { QueryError } {
     if name == "rmsd" { return .Rmsd }
