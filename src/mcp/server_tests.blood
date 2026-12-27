@@ -242,7 +242,7 @@ test "mcp: audit_dataset_split audits a folder of test structures against the se
         assert mcp_number(summary, "sites")? == 2.0
         assert mcp_number(summary, "leaked_sites")? == 1.0
         assert mcp_number(summary, "same_id_sites")? == 0.0
-        assert mcp_number(audit, "coverage")? == 0.5 && mcp_number(audit, "min_matched")? == 4.0
+        assert mcp_number(audit, "coverage")? == 0.5 && mcp_number(audit, "min_matched")? == 6.0
         let rows = audit.get("sites")?
         assert rows.len() == 2
         let first = rows.at(0)?

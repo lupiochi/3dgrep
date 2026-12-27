@@ -612,9 +612,9 @@ The Milestone 9 reports are frozen in `bench/archive_m9/` (read-only).
   still leaks remote homologues (1.5% of pockets at six residues or more, 9 of 42 catalytic
   sites); a fold-disjoint split leaves only matches of four or five residues between
   unrelated structures (15.4% of pockets), which is the audit's background. `--min-matched 6`
-  takes that under 1%. The default stays 4 until the missing part of the task text says
-  otherwise; the option's help says what 4 lets through. Three-residue sites match by chance
-  at about 1 Å in unrelated folds and cannot be audited this way.
+  takes that under 1%. Three-residue sites match by chance at about 1 Å in unrelated folds and
+  cannot be audited this way. (Milestone 10B made 6 the default and replaced this first pass;
+  see below.)
 
 ### Language and tools
 
@@ -632,3 +632,82 @@ The Milestone 9 reports are frozen in `bench/archive_m9/` (read-only).
   `blood check` refuses a package that holds a symbolic link anywhere. The study keeps those
   folders outside the package (`tempfile.mkdtemp`).
 
+## Milestone 10B: audit defaults, ligand filter, rarity-ordered seeding, the holo study
+
+Task text: `bench/TASK_10B.md`. Numbers: `bench/SPLIT_LEAKAGE.md` (the holo study; the first
+pass of Milestone 10 now writes to `bench/tmp/`). `bench/HUMAN_PROTEOME.md` is frozen, so the
+`--group` check below is recorded here only.
+
+### `audit-split` defaults and the ligand filter (`src/core/audit.blood`, `cif.blood`, `types.blood`)
+
+- `--min-matched` defaults to 6 (`AUDIT_MIN_MATCHED`). A site of fewer than six residues must
+  match whole (`site_coverage`).
+- Automatic ligand detection (`ligand_ids`): a `HETATM` group is a ligand when it has six
+  heavy atoms or more, at least one carbon, is not on `AUDIT_ADDITIVES` (the task's list plus
+  a few more cryoprotectants, detergents and glycosylation sugars) and is not a residue bonded
+  into a chain. `--ligand ID` audits a named ligand whatever it is.
+- Heavy atoms and carbons are told by the element column (`AtomRecord.element: AtomKind`, from
+  mmCIF `type_symbol` or PDB columns 77-78) and by atom name when a file has none: the first
+  letter after digits, except when the atom is named like its residue, as lone ions are.
+- First version of the residue rule: "a group with `N`, `CA` and `C` atoms is a modified amino
+  acid". The holo study showed what that costs: SAM, SAH, methotrexate, the folates and the
+  peptide-like protease inhibitors all have an amino-acid end with exactly those atom names,
+  and the audit skipped all of them (112 of 1,102 designated ligands). The rule is now
+  geometric (`is_chain_link`): such a group is a residue only when its `N` is within 1.8 Å of
+  another group's `C`, or its `C` of another group's `N`. `MSE`, `SEP`, `LLP` stay residues.
+- Known limit, not changed: the reader keeps atoms with no alternate-conformation letter and
+  those of conformation `A`. A ligand modelled only as conformation `B` (10 of the 1,112 holo
+  complexes) is not read at all, and `--ligand` says it "is not in" the structure.
+
+### Rarity-ordered seeding (`src/core/search.blood`)
+
+- Before: seeds were grown query triplet by query triplet in slot order until `max_seeds`
+  (4,000,000) and the search stopped there. A large `--group` pocket spent the whole budget on
+  its first, commonest triplets and returned nothing.
+- Now: when the seeds of all query triplets exceed the limit, the triplets are ordered by how
+  many index entries they match (fewest first, slot order among equals) and the rarest that
+  fit are searched (`trios_by_rarity`, `rarest_trios`). The report is `truncated` and says how
+  many triplets were left out (`skipped_triplets`, also in `--json` and the MCP tool). A query
+  under the limit runs exactly as before.
+- `1IEP --ligand STI` (28 residues) on the 20,550-model human proteome, measured by
+  `bench/check_group_seeding.py` (old binary `bench/bin/3dgrep_m10`):
+
+  | | before | after |
+  | --- | --- | --- |
+  | exact types | 281 hits, 280 kinases, 10/10 imatinib targets, 16.0 s | identical, hit for hit |
+  | `--group` | 0 hits, truncated, 7.2 s | 384 proteins, 375 kinases, 10/10 targets, truncated with 243 triplets left out, 64.8 s, 594 MiB |
+
+  With `--group` the first non-kinase is at rank 344 (NPR2, a kinase-homology domain); DDR1,
+  ABL1, ABL2, PDGFRB, PDGFRA are ranks 1-5, KIT 13, CSF1R 26, LCK 97, SRC 106. The price is
+  time: 65 s against 7 s for the empty answer, because the rarest triplets together still
+  carry 4,000,000 seeds and each is grown and verified.
+- `for x in mut vec { x = 0 }` is the form `blood lint` wants for resetting a vector in place
+  (`indexed_for_mut` otherwise).
+
+### The holo study (`bench/fetch_holo.py`, `bench/run_holo_leakage_study.py`)
+
+- `fetch_holo.py` picks the benchmark through the RCSB search API (KLIFS for the two kinase
+  classes), one entry per 50 %-identity cluster a round, and pins it in
+  `bench/holo_manifest.json` (1,112 files, SHA-256 each); files go to `bench/data_holo/`
+  (ignored). It is the only script of the study that touches the network.
+- `run_holo_leakage_study.py` has six steps (`--only cluster,pockets,splits,predict,pairs,report`),
+  each caching into `bench/holo_leakage.json` (ignored), and writes `bench/SPLIT_LEAKAGE.md`.
+  The summary at the top of that file is written by hand between two HTML comment markers and
+  the script keeps it. `bench/run_split_leakage.py` (the first pass) now reports to
+  `bench/tmp/`.
+- A de-leaked split has to be built from every pocket the command audits, not only from the
+  ligand a complex was chosen for: tying complexes by designated pockets alone left 3-5 leaked
+  pockets of second ligands in every split and the audit exited 1. Tied by any audited pocket,
+  5 of 5 pass.
+- Ties chain. The fold ties (TM-score 0.5 or E-value 1e-3) join 738 of 1,102 complexes into
+  one group, so a fold-disjoint test set is drawn from the remaining third. Say so whenever a
+  fold-disjoint number is quoted.
+- Sites of four and five residues are still audited at `--min-matched 6` and must match
+  whole (`site_coverage`). In the study that rule gave 13 of 881 leaked verdicts, all on
+  sugars, polyethylene glycols and one crown ether that the additive list does not name, and
+  it is the only reason two fold-disjoint splits fail the audit. Left as it is (named
+  catalytic sites of that size need it); `--min-residues 6` turns it off.
+- Result in one line: 4.2 % of sequence-disjoint test complexes keep their pocket in a
+  same-class training complex, 0.0 % of fold-disjoint ones; the predictor gap between leaked
+  and disjoint test complexes is +26 points pooled and about zero inside a class (46 leaked
+  test complexes in all).

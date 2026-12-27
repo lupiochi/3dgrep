@@ -73,7 +73,7 @@ pub enum Cmd {
         train: str,
         @cli.Command(long: "test", help: "Folder holding the test structures (.cif / .pdb)")
         test_dir: str,
-        @cli.Command(short: "l", help: "Audit the pocket around this ligand (HET id) only (default: around every ligand that is not an ion or a crystallization additive)")
+        @cli.Command(short: "l", help: "Audit the pocket around this ligand (HET id) only (default: around every organic ligand that is not a buffer, salt, ion, detergent or other crystallization additive)")
         ligand: Option<str>,
         @cli.Command(help: "Audit hand-named sites instead of ligand pockets: a file with one STRUCTURE RESIDUES [NAME] per line, e.g. 1sgt A:57,A:102,A:195 triad")
         sites: Option<str>,
@@ -93,9 +93,9 @@ pub enum Cmd {
         plddt_weight: bool,
         @cli.Command(help: "Sites of fewer residues are not audited", default: "4")
         min_residues: u64,
-        @cli.Command(help: "A match of fewer residues does not make a site leaked, whatever its share of the site (a smaller site must match whole). Matches of 4 or 5 residues also turn up between unrelated folds; 6 audits strictly", default: "4")
+        @cli.Command(help: "A match of fewer residues does not make a site leaked, whatever its share of the site (a smaller site must match whole). Below 6, matches also turn up between unrelated folds", default: "6")
         min_matched: u64,
-        @cli.Command(help: "Ligands of fewer atoms are not audited unless named with --ligand", default: "6")
+        @cli.Command(help: "Ligands of fewer heavy (non-hydrogen) atoms are not audited unless named with --ligand", default: "6")
         min_ligand_atoms: u64,
         @cli.Command(help: "With a folder as --train: where its index is written (default: <folder>.audit.3dg)")
         index_out: Option<str>,

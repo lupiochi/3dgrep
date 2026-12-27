@@ -19,22 +19,26 @@ pub const AUDIT_COVERAGE: f64 = 0.5
 pub const AUDIT_MIN_RESIDUES: u64 = 4
 /// The fewest residues a training structure must match for a site to count as leaked, when
 /// none is given (a site smaller than this must be matched whole). Half of a six-residue
-/// pocket is three residues, and three residues prove nothing. Four is permissive: on the
-/// 1,000-structure study of `bench/SPLIT_LEAKAGE.md`, about 15% of ligand pockets still find
-/// a match of four or five residues in training structures of another fold, against under
-/// 1% at six.
-pub const AUDIT_MIN_MATCHED: u64 = 4
-/// The fewest atoms a ligand must have for its pocket to be audited when ligands are found
-/// automatically: lone ions and the smallest solvent molecules are not ligands of interest.
+/// pocket is three residues, and three residues prove nothing; neither do four or five: on
+/// the 1,000-structure first pass of `bench/SPLIT_LEAKAGE.md`, about 15% of ligand pockets
+/// found a match of four or five residues in training structures of another fold, against
+/// under 1% at six.
+pub const AUDIT_MIN_MATCHED: u64 = 6
+/// The fewest heavy (non-hydrogen) atoms a ligand must have for its pocket to be audited when
+/// ligands are found automatically: lone ions and the smallest solvent molecules are not
+/// ligands of interest.
 pub const AUDIT_MIN_LIGAND_ATOMS: u64 = 6
+/// The longest distance, in Å, between the `C` of one group and the `N` of another that is
+/// taken for a peptide bond (the bond is 1.33 Å long).
+pub const AUDIT_PEPTIDE_BOND_MAX: f64 = 1.8
 /// How many hits of a site's search are looked through for a training structure that has the
 /// test structure's own id.
 pub const AUDIT_HITS_READ: u64 = 50
 
 /// HET ids that are never a ligand of interest when ligands are found automatically: water,
-/// cryoprotectants, precipitants, buffers, reducing agents and the sugars of glycosylation.
-/// Naming one of them with `--ligand` audits it all the same.
-pub const AUDIT_ADDITIVES: str = " HOH WAT DOD GOL EDO PEG PGE PG4 1PE 2PE P6G PE4 15P MPD MRD TRS MES EPE BTB DMS ACT ACY FMT SO4 PO4 NO3 IPA EOH BME DTT IMD CIT NAG MAN BMA FUC "
+/// cryoprotectants, precipitants, buffers, salts and lone ions, reducing agents, detergents
+/// and the sugars of glycosylation. Naming one of them with `--ligand` audits it all the same.
+pub const AUDIT_ADDITIVES: str = " HOH WAT DOD GOL EDO PEG PGE PG4 1PE 2PE P6G PE4 15P MPD MRD TRS MES EPE BTB DMS ACT ACY FMT SO4 PO4 SUL NO3 IPA EOH BME DTT IMD CIT FLC TLA MLI CL NA MG ZN CA MN FE K IOD BR BOG LDA LMT SDS C8E HEZ NAG MAN BMA FUC "
 
 /// A site named by hand: residues of one test structure.
 pub struct NamedSite {
@@ -136,11 +140,65 @@ priv fn same_group(a: AtomRecord, b: AtomRecord) -> bool {
     a.res_seq == b.res_seq && a.ins_code == b.ins_code && a.chain == b.chain && a.res_name == b.res_name
 }
 
+/// True for a hydrogen or deuterium atom. A file without an element column is read by atom
+/// name: the first letter after any digits (`HB2`, `1HB`, `D1`), unless the atom is named like
+/// its residue, as lone ions are (`HG`, `HO`).
+priv fn is_hydrogen(atom: AtomRecord) -> bool {
+    if atom.element != .Unknown { return atom.element == .Hydrogen }
+    let letter = name_letter(atom.name)
+    (letter == 'H' || letter == 'D') && atom.name != atom.res_name
+}
+
+/// True for a carbon atom, read by atom name in a file without an element column: lone ions
+/// (`CA`, `CL`, `CD`, `CO`, `CU`) are named like their residue, carbons are not.
+priv fn is_carbon(atom: AtomRecord) -> bool {
+    if atom.element != .Unknown { return atom.element == .Carbon }
+    name_letter(atom.name) == 'C' && atom.name != atom.res_name
+}
+
+/// The first byte of an atom name that is not a digit, or 0.
+priv fn name_letter(name: str) -> u8 {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < '0' || b > '9' { return b }
+    }
+    0
+}
+
+/// True when the group `atoms[from..to]` is a link of a chain: its `N` lies a peptide bond from
+/// the `C` of another group, or its `C` from the `N` of another. A modified amino acid (`MSE`,
+/// `SEP`, `LLP`) is one. A free ligand that has an amino-acid end (`SAM`, `SAH`, methotrexate,
+/// folate, a peptide-like inhibitor) has the same atom names and is not.
+priv fn is_chain_link(atoms: Vec<AtomRecord>, from: u64, to: u64) -> bool {
+    let n: Option<Vec3> = .None
+    let c: Option<Vec3> = .None
+    for i in from..to {
+        if atoms[i].name == "N" && n is .None { n = .Some(atoms[i].pos) }
+        if atoms[i].name == "C" && c is .None { c = .Some(atoms[i].pos) }
+    }
+    let max2 = AUDIT_PEPTIDE_BOND_MAX * AUDIT_PEPTIDE_BOND_MAX
+    for i in 0..atoms.len() {
+        if i >= from && i < to { continue }
+        let other = atoms[i]
+        if other.name == "C" && n is .Some(pn) {
+            let d = other.pos.sub(pn)
+            if d.dot(d) <= max2 { return true }
+        }
+        if other.name == "N" && c is .Some(pc) {
+            let d = other.pos.sub(pc)
+            if d.dot(d) <= max2 { return true }
+        }
+    }
+    false
+}
+
 /// The HET ids of the ligands of `structure` whose pockets are audited, in file order, each
-/// once. A ligand is a run of `HETATM` records of one residue that has at least `min_atoms`
-/// atoms, is not an additive and is not a modified amino acid (a group with `N`, `CA` and `C`
-/// atoms is part of a chain). Of several copies of a ligand the first in the file decides,
-/// because that is the copy `extract_pocket_around_ligand` takes the pocket of.
+/// once. A ligand is a run of `HETATM` records of one residue that is organic (it has a carbon
+/// atom), has at least `min_atoms` heavy atoms (hydrogens do not count), is not an additive
+/// and is not a modified amino acid: a group with `N`, `CA` and `C` atoms that is bonded into
+/// a chain (`is_chain_link`).
+/// Of several copies of a ligand the first in the file decides, because that is the copy
+/// `extract_pocket_around_ligand` takes the pocket of.
 pub fn ligand_ids(structure: Structure, min_atoms: u64) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Vec<str> = []
@@ -152,11 +210,16 @@ pub fn ligand_ids(structure: Structure, min_atoms: u64) -> Vec<str> {
         if head.hetatm && !seen.contains(head.res_name) {
             seen.push(head.res_name.clone())
             let backbone: u64 = 0
+            let heavy: u64 = 0
+            let carbons: u64 = 0
             for i in from..to {
-                let name = structure.atoms[i].name
-                if name == "N" || name == "CA" || name == "C" { backbone += 1 }
+                let atom = structure.atoms[i]
+                if atom.name == "N" || atom.name == "CA" || atom.name == "C" { backbone += 1 }
+                if !is_hydrogen(atom) { heavy += 1 }
+                if is_carbon(atom) { carbons += 1 }
             }
-            if to - from >= min_atoms && backbone < 3 && !is_additive(head.res_name) {
+            let fits = heavy >= min_atoms && carbons > 0 && !is_additive(head.res_name)
+            if fits && (backbone < 3 || !is_chain_link(structure.atoms, from, to)) {
                 out.push(head.res_name.clone())
             }
         }

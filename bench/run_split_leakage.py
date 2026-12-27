@@ -19,7 +19,7 @@ Steps (each keeps its result in bench/split_leakage.json):
               fold the training structures are indexed with `3dgrep index` and the test
               structures audited with `3dgrep audit-split --json`: ligand pockets at three
               thresholds, and the catalytic sites of the M-CSA reference structures
-    report    bench/SPLIT_LEAKAGE.md
+    report    bench/tmp/SPLIT_LEAKAGE_first_pass.md (bench/SPLIT_LEAKAGE.md is the holo study's now)
 
 No network access: MMseqs2 comes from bench/fetch_mmseqs.py, Foldseek from the earlier comparison.
 Standard library only. The temporary folders of MMseqs2 and Foldseek hold a symbolic link, which
@@ -46,7 +46,9 @@ MMSEQS = os.path.join(HERE, "bin", "mmseqs", "bin", "mmseqs")
 FOLDSEEK = os.path.join(HERE, "bin", "foldseek", "bin", "foldseek")
 MANIFEST = os.path.join(HERE, "mcsa_manifest.json")
 RAW = os.path.join(HERE, "split_leakage.json")
-REPORT = os.path.join(HERE, "SPLIT_LEAKAGE.md")
+# bench/SPLIT_LEAKAGE.md now belongs to the holo study (bench/run_holo_leakage_study.py); this first
+# pass keeps its own report beside the other untracked benchmark output.
+REPORT = os.path.join(HERE, "tmp", "SPLIT_LEAKAGE_first_pass.md")
 
 THREADS = 12
 FOLDS = 5
@@ -631,6 +633,7 @@ def write_report(data):
               f"    {audit_data['example_named']}", "",
               f"Versions: 3dgrep `{env['versions']['3dgrep']}`, MMseqs2 `{env['versions']['mmseqs']}`, Foldseek "
               f"`{env['versions']['foldseek']}`; Python {env['python']}; {env['date']}.", ""]
+    os.makedirs(os.path.dirname(REPORT), exist_ok=True)
     with open(REPORT + ".part", "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
     os.replace(REPORT + ".part", REPORT)

@@ -81,7 +81,9 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
     }
     out.push("${report.hits.len()} of ${report.total_hits} hits shown, ${millis_text(elapsed_ns)} ms")
     out.push(" (${report.probes} probes, ${report.seeds} seeds, ${report.voted_structures} structures voted, ${report.candidates} alignments scored)\n")
-    if report.truncated {
+    if report.skipped_triplets > 0 {
+        out.push("warning: the seed limit was reached: the ${report.skipped_triplets} most common query triplets were not used as seeds, so a match of part of the query may be missing\n")
+    } else if report.truncated {
         out.push("warning: the seed limit was reached, so some hits may be missing\n")
     }
     out
@@ -157,6 +159,7 @@ pub struct ReportJson {
     pub voted_structures: u64,
     pub candidates: u64,
     pub truncated: bool,
+    pub skipped_triplets: u64,
     pub elapsed_ms: f64,
 }
 
@@ -209,6 +212,7 @@ pub fn report_json(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         voted_structures: report.voted_structures,
         candidates: report.candidates,
         truncated: report.truncated,
+        skipped_triplets: report.skipped_triplets,
         elapsed_ms: elapsed_ns.to_f64() / 1.0e6,
     }
 }

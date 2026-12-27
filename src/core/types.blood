@@ -184,6 +184,18 @@ pub fn aa_group(aa: u8) -> u8 {
     }
 }
 
+/// What element an atom is, as far as telling a ligand from a salt needs to know.
+@derive(Copy, Eq, Show)
+pub enum AtomKind {
+    /// The file gives no element for the atom.
+    Unknown,
+    /// Hydrogen or deuterium.
+    Hydrogen,
+    Carbon,
+    /// Any other element.
+    Other,
+}
+
 /// One `ATOM` / `HETATM` record after altloc filtering.
 pub struct AtomRecord {
     pub hetatm: bool,
@@ -199,6 +211,8 @@ pub struct AtomRecord {
     /// The temperature factor column (`B_iso_or_equiv`): the per-residue pLDDT in a predicted
     /// model. None when the file has no such column or the field is not a number.
     pub b_iso: Option<f64> = .None,
+    /// From the element column (`type_symbol`, or columns 77-78 of a PDB record).
+    pub element: AtomKind = .Unknown,
 }
 
 /// One amino-acid residue reduced to its backbone frame, CB and functional tip. A glycine (or a

@@ -119,6 +119,7 @@ pub struct McpSearchOut {
     pub voted_structures: u64,
     pub candidates: u64,
     pub truncated: bool,
+    pub skipped_triplets: u64,
 }
 
 /// What `superimpose_motifs` answers. `rotation` is row-major 3×3 and, with `translation`, maps
@@ -192,7 +193,7 @@ priv const AUDIT_SPLIT_SCHEMA: str = r#"{
   "type": "object",
   "properties": {
     "test_dir": { "type": "string", "description": "Folder holding the test structures (.cif / .pdb); folders below it are included" },
-    "ligand": { "type": "string", "description": "Audit the pocket around this ligand (HET code) only. Default: the pocket around every ligand that is not an ion or a crystallization additive. Not together with sites" },
+    "ligand": { "type": "string", "description": "Audit the pocket around this ligand (HET code) only. Default: the pocket around every organic ligand that is not a buffer, salt, ion, detergent or other crystallization additive. Not together with sites" },
     "sites": { "type": "string", "description": "Hand-named sites to audit instead of ligand pockets, one per line as STRUCTURE RESIDUES [NAME], for example 1sgt A:57,A:102,A:195 triad. STRUCTURE is a test file's name without folders and extension" },
     "radius": { "type": "number", "description": "Residues with an atom within this many angstrom of a ligand form its pocket (default 5.0)" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Share of a site's residues a training structure must match for the site to count as leaked (default 0.5)" },
@@ -202,8 +203,8 @@ priv const AUDIT_SPLIT_SCHEMA: str = r#"{
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the training structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_residues": { "type": "integer", "minimum": 3, "description": "Sites of fewer residues are not audited (default 4)" },
-    "min_matched": { "type": "integer", "minimum": 3, "description": "A match of fewer residues does not make a site leaked, whatever its share of the site; a smaller site must match whole (default 4). Matches of 4 or 5 residues also turn up between unrelated folds, so read `matched` in each row, or pass 6 for a strict audit" },
-    "min_ligand_atoms": { "type": "integer", "minimum": 1, "description": "Ligands of fewer atoms are not audited unless named with ligand (default 6)" },
+    "min_matched": { "type": "integer", "minimum": 3, "description": "A match of fewer residues does not make a site leaked, whatever its share of the site; a smaller site must match whole (default 6). Below 6, matches also turn up between unrelated folds" },
+    "min_ligand_atoms": { "type": "integer", "minimum": 1, "description": "Ligands of fewer heavy (non-hydrogen) atoms are not audited unless named with ligand (default 6)" },
     "max_sites": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "List at most this many site rows, leaked ones first (default 50). The summary counts every site" }
   },
   "required": ["test_dir"],
@@ -311,6 +312,7 @@ priv fn search_out(query: MotifQuery, report: SearchReport) -> McpSearchOut {
         voted_structures: report.voted_structures,
         candidates: report.candidates,
         truncated: report.truncated,
+        skipped_triplets: report.skipped_triplets,
     }
 }
 

@@ -89,6 +89,16 @@ priv fn temperature(d: [u8]) -> Option<f64> {
     if v >= 0.0 { .Some(v) } else { .None }
 }
 
+/// The element column of an atom record: `C`, `H`, `ZN`, in either case. A field that is empty
+/// or a placeholder says nothing.
+priv fn atom_kind(d: [u8]) -> AtomKind {
+    let symbol = trim_blank(d)
+    if symbol.len == 0 || (symbol.len == 1 && (symbol[0] == '?' || symbol[0] == '.')) { return .Unknown }
+    if symbol.len > 1 { return .Other }
+    let letter = if symbol[0] >= 'a' && symbol[0] <= 'z' { symbol[0] - 32 } else { symbol[0] }
+    if letter == 'H' || letter == 'D' { .Hydrogen } else if letter == 'C' { .Carbon } else { .Other }
+}
+
 /// A finite coordinate, or a `ParseError` naming the column.
 priv fn coord(d: [u8], line: u64, what: str) -> f64 fails { ParseError } {
     if plain_decimal(d) is .Some(v) { return v }
@@ -157,6 +167,7 @@ priv struct AtomColumns {
     z: Option<u64> = .None,
     model: Option<u64> = .None,
     b_iso: Option<u64> = .None,
+    element: Option<u64> = .None,
 }
 
 priv fn note_column(mut cols: AtomColumns, name: [u8]) {
@@ -177,6 +188,7 @@ priv fn note_column(mut cols: AtomColumns, name: [u8]) {
     if std.bytes.eq(name, b"Cartn_z") { cols.z = .Some(at) }
     if std.bytes.eq(name, b"pdbx_PDB_model_num") { cols.model = .Some(at) }
     if std.bytes.eq(name, b"B_iso_or_equiv") { cols.b_iso = .Some(at) }
+    if std.bytes.eq(name, b"type_symbol") { cols.element = .Some(at) }
     cols.count += 1
 }
 
@@ -344,6 +356,7 @@ pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
                 ins_code: ins,
                 pos: Vec3.new(x, y, z),
                 b_iso: if cols.b_iso is .Some(c_b) { temperature(field(row, spans, c_b)) } else { .None },
+                element: if cols.element is .Some(c_e) { atom_kind(field(row, spans, c_e)) } else { .Unknown },
             })
         }
     }
@@ -397,6 +410,7 @@ pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
             ins_code: if is_space(rec[26]) { ' ' } else { rec[26] },
             pos: Vec3.new(x, y, z),
             b_iso: if rec.len >= 66 { temperature(rec[60..66]) } else { .None },
+            element: if rec.len >= 78 { atom_kind(rec[76..78]) } else { .Unknown },
         })
     }
     if atoms.len() == 0 {

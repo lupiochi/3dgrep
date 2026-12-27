@@ -41,6 +41,7 @@ priv fn report_difference(a: SearchReport, b: SearchReport) -> str {
     if a.voted_structures != b.voted_structures { return "voted structures ${a.voted_structures} and ${b.voted_structures}" }
     if a.candidates != b.candidates { return "candidates ${a.candidates} and ${b.candidates}" }
     if a.truncated != b.truncated { return "truncated" }
+    if a.skipped_triplets != b.skipped_triplets { return "skipped triplets ${a.skipped_triplets} and ${b.skipped_triplets}" }
     for i in 0..a.hits.len() {
         let x = a.hits[i]
         let y = b.hits[i]
@@ -147,7 +148,7 @@ test "equivalence: on CA and CB the sharded index gives the hits and RMSDs of di
     assert report_difference(search(index, pocket_query, usual)?, search_by(index, pocket_query, usual, true)?) == ""
 }
 
-test "equivalence: a seed limit cuts both searches at the same seed" {
+test "seed limit: both searches keep the same rarest triplets, look at every structure, and cut at the same seed when one triplet is too many" {
     let site = six_site()
     let structures: Vec<MotifQuery> = [MotifQuery { id: "c$i", residues: site.clone() } for i in 0..6]
     let image = build_index(structures, BuildOptions {})?
@@ -156,21 +157,56 @@ test "equivalence: a seed limit cuts both searches at the same seed" {
     let opts = SearchOptions.new()
     opts.atoms = .CaCb
     let all = search(index, query, opts)?
-    assert all.total_hits == 6 && !all.truncated
+    assert all.total_hits == 6 && !all.truncated && all.skipped_triplets == 0
     assert report_difference(all, search_by(index, query, opts, true)?) == ""
+    // Room for about half the seeds: some triplets are left out, in every structure alike, and
+    // the six copies are still found (before, the search stopped after the first copies).
     opts.max_seeds = all.seeds / 2 + 3
     let cut = search(index, query, opts)?
-    assert cut.truncated && cut.seeds == opts.max_seeds
-    // The reference stops at the same seed with the same hits. Its specificity is counted over
-    // the structures it reached before stopping, the index's over all that hold the key, so
-    // that one number (and the score made from it) is left out of the comparison here.
-    let reference = search_by(index, query, opts, true)?
-    assert reference.truncated && reference.seeds == cut.seeds && reference.candidates == cut.candidates
-    assert reference.total_hits == cut.total_hits && cut.total_hits >= 1 && cut.total_hits < 6
-    for i in 0..cut.hits.len() {
-        assert same_hit(cut.hits[i], reference.hits[i], 0.0)
-        assert cut.hits[i].votes == reference.hits[i].votes
-    }
+    assert cut.truncated && cut.skipped_triplets > 0
+    assert cut.seeds <= opts.max_seeds && cut.seeds * 3 > opts.max_seeds
+    assert cut.voted_structures == 6 && cut.total_hits == 6
+    for i in 0..6 { assert same_hit(cut.hits[i], all.hits[i], 0.0) }
+    assert report_difference(cut, search_by(index, query, opts, true)?) == ""
+    // Room for less than one triplet's seeds: the rarest triplet is kept and the limit falls
+    // part of the way through the structures.
+    opts.max_seeds = 3
+    let starved = search(index, query, opts)?
+    assert starved.truncated && starved.seeds == 3 && starved.skipped_triplets > cut.skipped_triplets
+    assert starved.voted_structures < 6
+    assert report_difference(starved, search_by(index, query, opts, true)?) == ""
+}
+
+test "seed limit: the triplet every structure holds goes first, so the one structure with the whole site is still found" {
+    let site = six_site()
+    let triple = first_triple_within(site, DEFAULT_MIN_DIST + 0.7, DEFAULT_MAX_DIST - 0.7)
+    assert triple.len() == 3
+    // Five structures hold one triplet of the site and are listed first; the last holds the
+    // site.
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "part$i", residues: [site[j].clone() for j in triple] } for i in 0..5]
+    structures.push(MotifQuery { id: "whole", residues: site.clone() })
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "site", residues: site.clone() }
+    let opts = SearchOptions.new()
+    opts.atoms = .CaCb
+    let all = search(index, query, opts)?
+    assert all.voted_structures == 6 && all.total_hits == 1 && all.hits[0].structure_id == "whole"
+    let alone_image = build_index([MotifQuery { id: "whole", residues: site }], BuildOptions {})?
+    let alone = search(IndexView.open(alone_image.view_of())?, query, opts)?
+    // One seed short of what the site alone brings: the shared triplet, met in six structures,
+    // is the one that goes, and with it every structure that held nothing else.
+    opts.max_seeds = alone.seeds - 1
+    let cut = search(index, query, opts)?
+    assert cut.truncated && cut.skipped_triplets >= 1 && cut.seeds <= opts.max_seeds
+    assert cut.voted_structures == 1 && cut.total_hits == 1
+    assert same_hit(cut.hits[0], all.hits[0], 0.0)
+    assert report_difference(cut, search_by(index, query, opts, true)?) == ""
+}
+
+test "seed limit: triplets are ranked by how many structures hold them, then by slot, and those met nowhere are not ranked" {
+    assert trios_by_rarity([0, 5, 2, 0, 2, 9, 1]) == [6, 2, 4, 1, 5]
+    assert trios_by_rarity([0, 0]).len() == 0
 }
 
 // ---- the residue table ----------------------------------------------------------------------

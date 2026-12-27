@@ -59,6 +59,13 @@
 /bench/human_uniprot_annotations.tsv.part
 # The split-leakage study (bench/run_split_leakage.py): its raw results. The report is tracked.
 /bench/split_leakage.json
+# The holo protein-ligand benchmark (bench/fetch_holo.py) and the study on it
+# (bench/run_holo_leakage_study.py): the downloaded complexes and the raw results. The manifest
+# of what was fetched and the report are tracked.
+/bench/data_holo/
+/bench/holo_leakage.json
+# What bench/check_group_seeding.py measured.
+/bench/group_seeding.json
 !/bench/*.py
 !/bench/manifest.json
 !/bench/RESULTS.md
@@ -68,3 +75,4 @@
 !/bench/human_uniprot_annotations.meta.json
 !/bench/HUMAN_PROTEOME.md
 !/bench/SPLIT_LEAKAGE.md
+!/bench/holo_manifest.json

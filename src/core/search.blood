@@ -103,7 +103,9 @@ pub struct SearchOptions {
     pub max_rmsd: f64,
     /// How many hits to report, best first.
     pub max_hits: u64,
-    /// Stop collecting seeds past this many; the report is then marked truncated.
+    /// At most this many seeds are grown. A query whose triplets bring more is seeded from its
+    /// rarest triplets alone, those met in the fewest structures, as many as fit; the report
+    /// is then marked truncated and counts the triplets left out.
     pub max_seeds: u64,
     /// The smallest share of the query's residues a hit must match, above 0 and at most 1. At 1
     /// every residue must find a partner; below it a hit may leave some out (never fewer than
@@ -185,8 +187,13 @@ pub struct SearchReport {
     pub voted_structures: u64,
     /// Full alignments superposed and scored.
     pub candidates: u64,
-    /// True when `max_seeds` stopped seed collection early.
+    /// True when `max_seeds` kept some seeds from being grown: query triplets were left out
+    /// (`skipped_triplets`), or even the rarest triplet alone had too many seeds and the search
+    /// stopped part of the way through the structures.
     pub truncated: bool,
+    /// Query triplets met in the index but not seeded from, the most common ones, because the
+    /// seeds of all of them together exceed `max_seeds`.
+    pub skipped_triplets: u64,
 }
 
 /// One vertex order of a query triplet: query residues `a`, `b`, `c` (canonical numbering) and
@@ -536,14 +543,7 @@ priv fn direct_seeds(hs: [Site], probes: [Probe], lookups: [u64], mode: MatchMod
 priv fn count_trios(seeds: [Seed], n: u64, mut met: Vec<bool>, mut df: Vec<u32>) {
     for pass in 0..2 {
         for seed in seeds {
-            let a = seed.qa.to_u64()
-            let b = seed.qb.to_u64()
-            let c = seed.qc.to_u64()
-            let ab = if a < b { a } else { b }
-            let low = if c < ab { c } else { ab }
-            let ba = if a > b { a } else { b }
-            let high = if c > ba { c } else { ba }
-            let slot = trio_slot(n, low, a + b + c - low - high, high)
+            let slot = seed_slot(seed, n)
             if pass == 0 {
                 if !met[slot] {
                     met[slot] = true
@@ -554,6 +554,113 @@ priv fn count_trios(seeds: [Seed], n: u64, mut met: Vec<bool>, mut df: Vec<u32>)
             }
         }
     }
+}
+
+/// `trio_slot` of the query triplet a seed was found for, whatever vertex order found it.
+priv fn seed_slot(seed: Seed, n: u64) -> u64 {
+    let a = seed.qa.to_u64()
+    let b = seed.qb.to_u64()
+    let c = seed.qc.to_u64()
+    let ab = if a < b { a } else { b }
+    let low = if c < ab { c } else { ab }
+    let ba = if a > b { a } else { b }
+    let high = if c > ba { c } else { ba }
+    trio_slot(n, low, a + b + c - low - high, high)
+}
+
+// ── the seed limit: which query triplets to seed from ────────────────────────────────────────
+
+/// The query triplets met in at least one structure, as slots of `df`, rarest first: by how
+/// many structures hold one (the length of its posting lists, each structure once), then by
+/// slot.
+priv fn trios_by_rarity(df: [u32]) -> Vec<u64> {
+    let order: Vec<u64> = [slot for slot in 0..df.len if df[slot] > 0]
+    order.sort_by { a, b => if df[a] != df[b] { df[a].cmp(df[b]) } else { a.cmp(b) } }
+    order
+}
+
+/// Chooses the query triplets to seed from when the seeds of all of them exceed `max_seeds`:
+/// the longest run of `trios_by_rarity` whose seeds, over every structure, fit under the limit,
+/// and never fewer than the rarest one. Sets `keep[slot]` for them and returns how many triplets
+/// are left out. A rare triplet is the specific one: a structure that holds the whole query
+/// holds it too, so dropping the common triplets loses seeds, not matches of the whole query
+/// (a match of part of the query that lacks every kept triplet is lost).
+///
+/// `leads` is what `vote` listed, sorted. A lead brings at least one seed, so the triplets
+/// whose leads alone pass the limit are out before any structure is read. One pass over the
+/// structures then counts seeds triplet by triplet; as soon as the count of the triplets still
+/// in passes the limit the most common of them goes out and is no longer looked for, so the
+/// pass gets cheaper as it goes.
+priv fn rarest_trios(index: IndexView, probes: [Probe], leads: [u64], mode: MatchMode, lo: f64, hi: f64, df: [u32], n: u64, max_seeds: u64, mut keep: Vec<bool>) -> u64 fails { IndexError } {
+    let order = trios_by_rarity(df)
+    let rank: Vec<u64> = [0 for _ in 0..df.len]
+    for r in 0..order.len() { rank[order[r]] = r }
+    // The triplets ranked below `cut` are in; `count[r]` seeds of the one ranked r were met so
+    // far, `live` of the ones in.
+    let cut = order.len()
+    let count: Vec<u64> = [0 for _ in 0..order.len()]
+    let live: u64 = 0
+    for lead in leads { count[rank[probes[lead & 0xffff_ffff].trio.to_u64()]] += 1 }
+    for r in 0..order.len() { live += count[r] }
+    while live > max_seeds && cut > 1 {
+        cut -= 1
+        live -= count[cut]
+    }
+    for seen in mut count { seen = 0 }
+    live = 0
+    let hs: Vec<Site> = []
+    let ht: Vec<Tip> = []
+    let seeds: Vec<Seed> = []
+    let picked: Vec<u64> = []
+    let at: u64 = 0
+    while at < leads.len {
+        let s = leads[at] >> 32
+        picked.clear()
+        while at < leads.len && leads[at] >> 32 == s {
+            if rank[probes[leads[at] & 0xffff_ffff].trio.to_u64()] < cut { picked.push(leads[at]) }
+            at += 1
+        }
+        if picked.len() == 0 { continue }
+        index.load_structure(s, mut hs, mut ht)?
+        seeds.clear()
+        find_seeds(hs, probes, picked, mode, lo, hi, mut seeds)
+        for seed in seeds { count[rank[seed_slot(seed, n)]] += 1 }
+        live += seeds.len()
+        while live > max_seeds && cut > 1 {
+            cut -= 1
+            live -= count[cut]
+        }
+    }
+    for r in 0..cut { keep[order[r]] = true }
+    order.len() - cut
+}
+
+/// `rarest_trios` for the reference search, which consults no key of the index: hashes every
+/// structure again, counts in `df` how many structures hold each query triplet and how many
+/// seeds each brings, and makes the same choice from the complete counts.
+priv fn rarest_trios_direct(index: IndexView, probes: [Probe], lookups: [u64], mode: MatchMode, lo: f64, hi: f64, n: u64, max_seeds: u64, mut df: Vec<u32>, mut keep: Vec<bool>) -> u64 fails { IndexError } {
+    for met_in in mut df { met_in = 0 }
+    let total: Vec<u64> = [0 for _ in 0..df.len()]
+    let met: Vec<bool> = [false for _ in 0..df.len()]
+    let hs: Vec<Site> = []
+    let ht: Vec<Tip> = []
+    let seeds: Vec<Seed> = []
+    for s in 0..index.n_structures {
+        index.load_structure(s, mut hs, mut ht)?
+        seeds.clear()
+        direct_seeds(hs, probes, lookups, mode, lo, hi, mut seeds)
+        count_trios(seeds, n, mut met, mut df)
+        for seed in seeds { total[seed_slot(seed, n)] += 1 }
+    }
+    let order = trios_by_rarity(df)
+    let cut: u64 = 0
+    let live: u64 = 0
+    while cut < order.len() && (cut == 0 || live + total[order[cut]] <= max_seeds) {
+        live += total[order[cut]]
+        cut += 1
+    }
+    for r in 0..cut { keep[order[r]] = true }
+    order.len() - cut
 }
 
 // ── stages 3 and 4: alignments ───────────────────────────────────────────────────────────────
@@ -975,7 +1082,7 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
     let n = q.len()
     let rank: Vec<u64> = [0 for _ in 0..n]
     for c in 0..n { rank[order[c]] = c }
-    let report = SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, candidates: 0, truncated: false }
+    let report = SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, candidates: 0, truncated: false, skipped_triplets: 0 }
 
     // 1. Plan a lookup for every in-window triplet in every vertex order its types allow.
     let probes: Vec<Probe> = []
@@ -1039,37 +1146,82 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
     let ht: Vec<Tip> = []
     let seeds: Vec<Seed> = []
     let met: Vec<bool> = if direct { [false for _ in 0..(n * n * n)] } else { [] }
-    let at: u64 = 0
-    while at < leads.len() && !report.truncated {
-        let s = leads[at] >> 32
-        let end = at + 1
-        while end < leads.len() && leads[end] >> 32 == s { end += 1 }
-        let range = index.structure_residues(s)?
-        index.load_structure(s, mut hs, mut ht)?
-        seeds.clear()
-        if direct {
-            direct_seeds(hs, probes, lookups, opts.mode, lo, hi, mut seeds)
-            count_trios(seeds, n, mut met, mut df)
-        } else {
-            find_seeds(hs, probes, leads[at..end], opts.mode, lo, hi, mut seeds)
+    // The seed limit. A scan that meets more seeds than `max_seeds` is given up: the rarest
+    // query triplets whose seeds fit are chosen (`keep`), and the scan starts over with those
+    // alone, so that every structure is still looked at instead of only the first ones. A
+    // search that stays under the limit never comes here and is what it always was.
+    let keep: Vec<bool> = [false for _ in 0..(n * n * n)]
+    let chosen = false
+    // Every lead brings at least one seed, so more leads than the limit cannot fit.
+    let over = !direct && leads.len() > opts.max_seeds
+    let scanning = true
+    while scanning {
+        if over {
+            if direct {
+                report.skipped_triplets = rarest_trios_direct(index, probes, lookups, opts.mode, lo, hi, n, opts.max_seeds, mut df, mut keep)?
+            } else {
+                report.skipped_triplets = rarest_trios(index, probes, leads, opts.mode, lo, hi, df, n, opts.max_seeds, mut keep)?
+                leads = [lead for lead in leads if keep[probes[lead & 0xffff_ffff].trio.to_u64()]]
+            }
+            chosen = true
+            over = false
         }
-        at = end
-        if seeds.len() == 0 { continue }
-        seeds.sort()
-        if report.seeds + seeds.len() > opts.max_seeds {
-            seeds.truncate(opts.max_seeds - report.seeds)
-            report.truncated = true
-            if seeds.len() == 0 { break }
+        drafts.clear()
+        scored.clear()
+        report.seeds = 0
+        report.voted_structures = 0
+        report.candidates = 0
+        let at: u64 = 0
+        while at < leads.len() && !report.truncated && !over {
+            let s = leads[at] >> 32
+            let end = at + 1
+            while end < leads.len() && leads[end] >> 32 == s { end += 1 }
+            let range = index.structure_residues(s)?
+            index.load_structure(s, mut hs, mut ht)?
+            seeds.clear()
+            if direct {
+                direct_seeds(hs, probes, lookups, opts.mode, lo, hi, mut seeds)
+                if chosen {
+                    // The seeds of the chosen triplets; `df` is already complete.
+                    let fill: u64 = 0
+                    for i in 0..seeds.len() {
+                        if keep[seed_slot(seeds[i], n)] {
+                            seeds[fill] = seeds[i]
+                            fill += 1
+                        }
+                    }
+                    seeds.truncate(fill)
+                } else {
+                    count_trios(seeds, n, mut met, mut df)
+                }
+            } else {
+                find_seeds(hs, probes, leads[at..end], opts.mode, lo, hi, mut seeds)
+            }
+            at = end
+            if seeds.len() == 0 { continue }
+            seeds.sort()
+            if report.seeds + seeds.len() > opts.max_seeds {
+                if !chosen {
+                    over = true
+                    continue
+                }
+                // Even the rarest triplet has too many seeds: stop where the limit falls.
+                seeds.truncate(opts.max_seeds - report.seeds)
+                report.truncated = true
+                if seeds.len() == 0 { break }
+            }
+            report.seeds += seeds.len()
+            report.voted_structures += 1
+            let fr = Frames { q: q.view_of(), qt: qt.view_of(), hs: hs.view_of(), ht: ht.view_of(), al }
+            let first_draft = drafts.len()
+            grow_seeds(fr, rules, s, range.from, seeds, whole, need, false, first_draft, mut drafts, mut scored, mut report)
+            if opts.adaptive && n >= 4 {
+                grow_seeds(fr, rules, s, range.from, seeds, false, n - 1, true, first_draft, mut drafts, mut scored, mut report)
+            }
         }
-        report.seeds += seeds.len()
-        report.voted_structures += 1
-        let fr = Frames { q: q.view_of(), qt: qt.view_of(), hs: hs.view_of(), ht: ht.view_of(), al }
-        let first_draft = drafts.len()
-        grow_seeds(fr, rules, s, range.from, seeds, whole, need, false, first_draft, mut drafts, mut scored, mut report)
-        if opts.adaptive && n >= 4 {
-            grow_seeds(fr, rules, s, range.from, seeds, false, n - 1, true, first_draft, mut drafts, mut scored, mut report)
-        }
+        scanning = over
     }
+    if report.skipped_triplets > 0 { report.truncated = true }
 
     // Empirical z-score against everything this search scored.
     let mean: f64 = 0.0
