@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>3dgrep: grep for 3D protein geometry</title>
+<meta name="description" content="3dgrep indexes protein structures and searches them for catalytic triads, drug-binding pockets and metal sites in milliseconds. Written in Blood, with the search engine running in this page as WebAssembly.">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%2307080b'/%3E%3Cpath d='M16 6 27 25H5Z' fill='none' stroke='%23e11d48' stroke-width='2'/%3E%3Ccircle cx='16' cy='6' r='3.2' fill='%2322d3ee'/%3E%3Ccircle cx='27' cy='25' r='3.2' fill='%23f59e0b'/%3E%3Ccircle cx='5' cy='25' r='3.2' fill='%2322d3ee'/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:title" content="3dgrep: grep for 3D protein geometry">
+<meta property="og:description" content="3dgrep indexes protein structures and searches them for catalytic triads, drug-binding pockets and metal sites in milliseconds. Written in Blood, with the search engine running in this page as WebAssembly.">
+<meta property="og:url" content="https://lupiochi.github.io/3dgrep/">
+<meta property="og:image" content="https://lupiochi.github.io/3dgrep/media/hero_convergent.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="3dgrep: grep for 3D protein geometry">
+<meta name="twitter:description" content="3dgrep indexes protein structures and searches them for catalytic triads, drug-binding pockets and metal sites in milliseconds. Written in Blood, with the search engine running in this page as WebAssembly.">
+<meta name="twitter:image" content="https://lupiochi.github.io/3dgrep/media/hero_convergent.jpg">
+<link rel="stylesheet" href="style.css">
+<script defer src="wasm_bundle.js"></script>
+<script defer src="grep3d.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<div class="frame">
+
+<header class="topbar">
+  <a class="brand" href="#top">3dgrep <span class="brand-tag">BLOOD / WASM</span></a>
+  <nav class="topnav" aria-label="Sections">
+    <a href="#workbench">Playground</a>
+    <a href="#agents">Agents</a>
+    <a href="#trailer">Film</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#mcp">CLI &amp; MCP</a>
+    <a href="https://github.com/lupiochi/3dgrep">GitHub ↗</a>
+  </nav>
+</header>
+
+<section class="band hero" id="top">
+  <div class="hero-main">
+    <p class="eyebrow">Structural Bioinformatics / Written in Blood</p>
+    <h1>grep for 3D protein geometry.</h1>
+    <p class="lead">Index thousands of structures and search them for catalytic triads, drug-binding pockets, and metal sites in milliseconds, even across unrelated sequences and folds.</p>
+    <div class="cmd-box">
+      <div class="cmd-tabs" role="group" aria-label="Example commands">
+        <button type="button" data-cmd="tui" aria-selected="true">motif + 3D TUI</button>
+        <button type="button" data-cmd="ligand" aria-selected="false">drug pocket</button>
+        <button type="button" data-cmd="audit" aria-selected="false">audit ML split</button>
+        <button type="button" data-cmd="mcp" aria-selected="false">claude mcp</button>
+      </div>
+      <div class="cmd-line">
+        <code id="hero-cmd">3dgrep query -s 1SGT.cif -r A:57,A:102,A:195 --tui human.3dg</code>
+        <button type="button" class="copy" id="hero-copy">Copy</button>
+      </div>
+    </div>
+    <div class="meta-strip">
+      <span><b>v0.1.0</b></span>
+      <span>MIT</span>
+      <span>2.4 MiB arm64 binary</span>
+      <span>needs { Fs }, zero network, zero unsafe</span>
+    </div>
+  </div>
+  <div class="hero-kpis">
+    <div class="kpi">
+      <div class="kpi-num">155 <span>ms</span></div>
+      <div class="kpi-label">Median motif query latency over the 12 catalytic-motif queries on 20,550 human AlphaFold proteins (95th percentile 592 ms), 7.2× faster than Folddisco on the same M4 Pro hardware</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">13 <span>/</span> 13</div>
+      <div class="kpi-label">Cross-fold convergent subtilisins recovered from a trypsin query (vs. 0 / 13 for Folddisco and 2 / 13 for Foldseek). 1SGT onto 1CSE: 0.849 Å</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-num">280 <span>kinases</span></div>
+      <div class="kpi-label">Returned by the 28-residue imatinib leukemia pocket screen in 15.3 s, every hit a kinase. ABL1, ABL2, DDR1, PDGFRB, PDGFRA at ranks 1 to 5</div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="workbench">
+  <div class="workbench-head">
+    <div class="preset-bar" role="group" aria-label="Preset searches">
+      <button type="button" class="preset-btn" data-preset="convergent" aria-pressed="true">01 Convergent Triad (1SGT vs 1CSE)</button>
+      <button type="button" class="preset-btn" data-preset="imatinib" aria-pressed="false">02 Leukemia Drug Pocket (ABL1 vs DDR1)</button>
+      <button type="button" class="preset-btn" data-preset="zinc" aria-pressed="false">03 Cys2His2 Zinc Finger (1G2F)</button>
+    </div>
+    <span class="mono" id="wasm-badge" role="status">WASM ENGINE, CLIENT-SIDE</span>
+  </div>
+
+  <div class="workbench">
+    <div class="stage-col">
+      <div class="stage" id="stage">
+        <canvas id="view" tabindex="0" role="img" aria-label="3D view of the query motif superposed on the hit. Drag to rotate, pinch or use the zoom buttons to zoom."></canvas>
+        <div class="hud-top">
+          <span class="pill"><i class="dot-q"></i><span id="legend-query">QUERY 1SGT TRYPSIN</span></span>
+          <span class="pill"><i class="dot-h"></i><span id="legend-hit">HIT 1CSE SUBTILISIN</span></span>
+        </div>
+      </div>
+      <div class="stage-bar">
+        <div class="seg" role="group" aria-label="View">
+          <button type="button" class="view-btn" data-view="context" aria-pressed="true">Atoms + Context</button>
+          <button type="button" class="view-btn" data-view="atoms" aria-pressed="false">Atoms Only</button>
+          <button type="button" class="view-btn" data-view="stubs" aria-pressed="false">CA-CB Stubs</button>
+        </div>
+        <div class="seg right" role="group" aria-label="Zoom">
+          <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+          <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+          <button type="button" id="zoom-reset">Reset</button>
+        </div>
+      </div>
+      <div class="status" id="status" role="status">Drag to rotate. Pinch, or hold Ctrl and scroll, to zoom. Double-click to reset.</div>
+    </div>
+
+    <div class="telemetry">
+      <div>
+        <h3 id="scene-title">Trypsin (1SGT) superposed on subtilisin Carlsberg (1CSE)</h3>
+        <p class="note" id="scene-note">Two unrelated folds, a β-barrel and an α/β fold, carry the same His, Asp, Ser catalytic triad. The query is the triad of trypsin; the search finds the triad of subtilisin.</p>
+      </div>
+      <dl class="stat-grid">
+        <div class="stat-cell" title="RMSD over CA, CB and the functional tip of each side chain: the default, --atoms func"><dt>RMSD func</dt><dd class="key" id="st-rmsd">0.849 Å</dd></div>
+        <div class="stat-cell" title="RMSD over CA and CB only: --atoms cacb"><dt>RMSD cacb</dt><dd id="st-cacb">0.842 Å</dd></div>
+        <div class="stat-cell"><dt>Matched</dt><dd id="st-matched">3 / 3</dd></div>
+        <div class="stat-cell"><dt>Search</dt><dd id="engine-time">20 ms</dd></div>
+      </dl>
+      <p class="meta-line">func: CA, CB and the functional tip of each side chain (the default). cacb: CA and CB only.</p>
+      <p class="meta-line" id="scene-meta">Target: 337 residues, indexed and searched in this tab (683 KiB index).</p>
+      <div class="hits" id="hits" hidden></div>
+      <div class="table-scroll">
+        <table class="data" id="dev">
+          <thead>
+            <tr><th>Query</th><th>Target</th><th class="num">CA (Å)</th><th class="num">CB (Å)</th><th class="num">Tip (Å)</th></tr>
+          </thead>
+          <tbody>
+            <tr data-pair="0"><td>A:HIS 57</td><td>E:HIS 64</td><td class="num">0.59</td><td class="num">0.41</td><td class="num">0.34</td></tr>
+            <tr data-pair="1"><td>A:ASP 102</td><td>E:ASP 32</td><td class="num hot">1.54</td><td class="num hot">1.13</td><td class="num">0.63</td></tr>
+            <tr data-pair="2"><td>A:SER 195</td><td>E:SER 221</td><td class="num">0.36</td><td class="num">0.36</td><td class="num hot">1.21</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <details class="own" id="own">
+    <summary>Search your own .cif / .pdb <small>files are read in this tab and never uploaded</small></summary>
+    <div class="own-grid">
+      <div class="own-cell">
+        <h4>1. Query structure</h4>
+        <label class="drop">Drop a .cif or .pdb here, or choose one
+          <input type="file" id="own-query" accept=".cif,.pdb,.ent,.mmcif">
+        </label>
+        <p class="own-info" id="own-query-info">The structure that holds the motif.</p>
+      </div>
+      <div class="own-cell">
+        <h4>2. Structure to search in</h4>
+        <label class="drop">Drop a .cif or .pdb here, or choose one
+          <input type="file" id="own-target" accept=".cif,.pdb,.ent,.mmcif">
+        </label>
+        <p class="own-info" id="own-target-info">Indexed in this tab when you search.</p>
+      </div>
+      <div class="own-cell">
+        <h4>3. Motif</h4>
+        <label class="field">Residues of the query, as chain:number
+          <input type="text" id="own-residues" placeholder="A:57,A:102,A:195" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="field-row">
+          <label class="field">or the pocket of a ligand
+            <select id="own-ligand" disabled><option value="">add a query file first</option></select>
+          </label>
+          <label class="field">RMSD limit (Å)
+            <input type="number" id="own-rmsd" value="1.5" min="0.1" max="10" step="0.1">
+          </label>
+        </div>
+        <button type="button" class="go" id="own-run">Search</button>
+      </div>
+    </div>
+    <div class="own-msg" id="own-msg" role="status">Add a query structure and a structure to search in.</div>
+  </details>
+</section>
+
+<section class="band sec-pad" id="agents">
+  <div class="sec-head">
+    <h2>Built for AI Scientists &amp; Coding Agents</h2>
+    <p>3dgrep mcp: four tools over a local index</p>
+  </div>
+  <p class="agents-lead">3dgrep is made to be called by a model as much as by a person. <code>3dgrep mcp</code> gives an agent four tools over a local index: answers small enough to read, fast enough to loop on, and a sandbox the compiler checks. <a href="#mcp">Setup</a> is under CLI and sandboxed MCP.</p>
+
+  <figure class="loop-frame">
+    <video id="agent-loop-video" loop muted playsinline preload="none" width="1200" height="680" poster="media/agent_loop_poster.jpg" aria-label="Silent loop. An agent asks which human proteins share the imatinib pocket; 3dgrep mcp returns 280 kinases with ABL1, ABL2 and DDR1 on top and flags 7 leaked pockets in the test set.">
+      <source src="media/agent_loop.mp4" type="video/mp4">
+    </video>
+    <figcaption class="loop-bar"><span>The workflow in motion, silent loop</span><button type="button" class="copy loop-toggle" id="agent-loop-toggle" aria-label="Play the agent workflow loop">Play</button></figcaption>
+  </figure>
+
+  <div class="agents-grid">
+    <div class="agents-flow">
+      <h3 class="agents-col-head"><span>A two-step agent workflow</span><span>real output, abridged</span></h3>
+      <div class="step">
+        <h4><i>01</i>Screen one inhibitor pocket across 20,550 human proteins</h4>
+        <p>The agent names a structure and a ligand; 3dgrep takes the 28 residues around imatinib as the query.</p>
+        <div class="xchg">
+          <div class="code-head"><span><b>agent</b> calls <span class="k">search_ligand_pocket</span></span></div>
+<pre>{"structure": "kinase/1IEP.cif", "ligand": "STI", "max_hits": 3}</pre>
+          <div class="code-head"><span><b>3dgrep</b> answers</span></div>
+<pre>{"query": "1IEP", <span class="k">"total_hits": 281</span>, "truncated": false,
+ "hits": [
+  {"structure": "AF-P00519-F1-model_v6", "matched": 24,
+   "rmsd": 0.659, "cacb_rmsd": 0.544},
+  {"structure": "AF-P42684-F1-model_v6", "matched": 22,
+   "rmsd": 0.695, "cacb_rmsd": 0.568},
+  {"structure": "AF-Q08345-F1-model_v6", "matched": 18,
+   "rmsd": 0.748, "cacb_rmsd": 0.575}
+ ]}</pre>
+        </div>
+        <p>The three hits are ABL1, ABL2 and DDR1, all known imatinib targets. <code>rmsd</code> is over CA, CB and the functional tip of every matched residue; each hit also carries the residue-to-residue mapping and the rigid transform. Of the 281 hits, the benchmark judges the 280 that are reviewed UniProt entries, and all 280 are protein kinases.</p>
+      </div>
+      <div class="step">
+        <h4><i>02</i>Audit a train/test split before training on it</h4>
+        <p>The index is the training set (882 complexes); the test folder holds 220 complexes, none above 30&nbsp;% sequence identity to any training chain.</p>
+        <div class="xchg">
+          <div class="code-head"><span><b>agent</b> calls <span class="k">audit_dataset_split</span></span></div>
+<pre>{"test_dir": "test", "max_rmsd": 1.0, "max_sites": 3}</pre>
+          <div class="code-head"><span><b>3dgrep</b> answers</span></div>
+<pre>{"summary": {"test_structures": 220, "sites": 309, <span class="k">"leaked_sites": 7</span>,
+             "leaked_structures": 7, "train_structures": 882},
+ "min_matched": 6, "max_rmsd": 1.0,
+ "sites": [
+  {"structure": "1KY3", "site": "GDP", "leaked": true,
+   "train": "4TMX", "matched": 10, "rmsd": 0.279},
+  {"structure": "1PPL", "site": "XYS", "leaked": true,
+   "train": "4RS2", "matched": 4, "rmsd": 0.524},
+  {"structure": "3GJ0", "site": "GDP", "leaked": true,
+   "train": "4TMX", "matched": 10, "rmsd": 0.345}
+ ]}</pre>
+        </div>
+        <p>Seven test complexes have a ligand pocket that recurs in a training structure within 1.0 Å, although the split is sequence-disjoint. A sequence filter cannot see that; this call can. A match needs at least six residues; a site of four or five, like the xylose site of 1PPL, must match whole. The split is one of the five sequence-disjoint splits of the holo split audit under <a href="#benchmarks">Benchmarks</a>.</p>
+      </div>
+    </div>
+    <div class="agents-guar">
+      <h3 class="agents-col-head"><span>Four guarantees</span></h3>
+      <div class="guar">
+        <h4><i>01</i>Context-window precision</h4>
+        <p>Matches are aligned on three points per residue: CA, CB and the side chain's functional tip (CA, CB, F). On the human-proteome benchmark that leaves 38 times fewer false positives than the alternative measured under <a href="#benchmarks">Benchmarks</a> (501 against 19,019). The agent reads compact JSON with a few hundred true hits; its context window is not flooded with nearly twenty thousand spurious rows.</p>
+      </div>
+      <div class="guar">
+        <h4><i>02</i>Sub-second single-file mmap loops</h4>
+        <p>Quantized 3D coordinates live inside the one <code>.3dg</code> index file, which a query memory-maps. The median motif query over the 20,550-protein human proteome takes 155 ms (12 catalytic-motif queries, 592 ms at the 95th percentile), and no target <code>.cif</code> file is opened again.</p>
+      </div>
+      <div class="guar">
+        <h4><i>03</i>Compile-time capability sandbox</h4>
+        <p>3dgrep is written in Blood and depends only on packages that ship with it. The MCP entry point is declared <code>needs { std.sys.Fs, std.sys.Stdio }</code> and every tool handler <code>needs { std.sys.Fs }</code>, so the compiler proves that a tool call cannot reach the network, start a subprocess, call foreign code or use <code>std.Unsafe</code>. <code>--root</code> confines the structure files a call may read to one folder.</p>
+      </div>
+      <div class="guar">
+        <h4><i>04</i>Human-in-the-loop verification</h4>
+        <p><code>--tui</code> draws any hit superposed on the query with all heavy atoms, in Braille cells, in any terminal, including over SSH. The <a href="#workbench">playground</a> above runs the same search core as WebAssembly inside this page, so no structure is uploaded anywhere.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band trailer" id="trailer">
+  <div class="video-frame">
+    <video id="film" controls preload="none" playsinline poster="media/hero_convergent.jpg">
+      <source src="media/3dgrep_trailer.mp4" type="video/mp4">
+    </video>
+  </div>
+  <div class="trailer-side">
+    <div class="trailer-head">
+      <h2>Trailer</h2>
+      <p>Pick a frame to jump to that moment.</p>
+    </div>
+    <button type="button" class="keyframe" data-seek="8.5">
+      <img src="media/hero_convergent.jpg" alt="" width="152" height="86" loading="lazy">
+      <span><b>0:08</b>The trypsin and subtilisin triads overlaid: one 3D active site, a 0.85 Å match.</span>
+    </button>
+    <button type="button" class="keyframe" data-seek="14.5">
+      <img src="media/hero_kinome.jpg" alt="" width="152" height="86" loading="lazy">
+      <span><b>0:14</b>The imatinib pocket screen: 280 human kinases, with ABL1, ABL2 and DDR1 ranked first.</span>
+    </button>
+    <button type="button" class="keyframe" data-seek="19">
+      <img src="media/hero_hud.jpg" alt="" width="152" height="86" loading="lazy">
+      <span><b>0:19</b>Built for AI agents and Bio-ML: clean answers, a 155 ms motif search (the median over the 12 catalytic-motif queries), safe to hand to an agent.</span>
+    </button>
+  </div>
+</section>
+
+<section class="band sec-pad" id="benchmarks">
+  <div class="sec-head">
+    <h2>Benchmarks</h2>
+    <p>Apple M4 Pro, 12 threads, every tool on the same machine and the same files</p>
+  </div>
+
+  <div class="tabs" role="tablist" data-tabs aria-label="Benchmark data set">
+    <button type="button" role="tab" id="tab-human" aria-controls="bench-human" aria-selected="true">20,550 Human Proteome (AlphaFold)</button>
+    <button type="button" role="tab" id="tab-crystal" aria-controls="bench-crystal" aria-selected="false" tabindex="-1">1,000 Crystal Structures (M-CSA &amp; Convergent Evolution)</button>
+    <button type="button" role="tab" id="tab-holo" aria-controls="bench-holo" aria-selected="false" tabindex="-1">1,102 Holo Split Audit</button>
+  </div>
+
+  <div class="panel" role="tabpanel" id="bench-human" aria-labelledby="tab-human">
+    <p class="panel-note">3dgrep against Folddisco on the AlphaFold models of 20,550 human proteins. Query latency and memory are over the 12 catalytic-motif queries; precision is over 15 motif queries.</p>
+    <div class="bars">
+      <div class="bar-group">
+        <div class="bar-title">Motif query latency, median <small>ms, lower is better; the 12 catalytic-motif queries, 20,550 proteins</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:13.83%"></div></div><span class="val">155 ms</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">1,121 ms</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Index build time <small>s, lower is better; 20,550 proteins, 12 threads</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:43.39%"></div></div><span class="val">37.4 s</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">86.2 s</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Index build peak memory <small>GiB, lower is better; 20,550 proteins, 12 threads</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:28.44%"></div></div><span class="val">3.72 GiB</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">13.08 GiB</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Query peak memory <small>MiB, lower is better; the 12 catalytic-motif queries, 20,550 proteins</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:17.68%"></div></div><span class="val">207 MiB</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">1,171 MiB</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">False positives <small>count, lower is better; 15 motif queries, 20,550 proteins</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:2.63%"></div></div><span class="val">501</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">19,019</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Index size on disk <small>MiB, lower is better; 20,550 proteins</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:100%"></div></div><span class="val">2,379 MiB</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:47.88%"></div></div><span class="val">1,139 MiB</span></div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="data bench">
+        <thead>
+          <tr><th>20,550 human proteins</th><th>3dgrep</th><th>Folddisco</th><th>Difference</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Index build (12 threads)</td>
+            <td class="win">37.4 s<small>3.72 GiB RAM</small></td>
+            <td>86.2 s<small>13.08 GiB RAM</small></td>
+            <td>2.3× faster, 3.5× less RAM</td>
+          </tr>
+          <tr>
+            <td>Motif query latency, median / 95th percentile over the 12 catalytic-motif queries</td>
+            <td class="win">155 / 592 ms</td>
+            <td>1,121 / 4,014 ms</td>
+            <td>7.2× faster at the median</td>
+          </tr>
+          <tr>
+            <td>Query peak memory</td>
+            <td class="win">207 MiB</td>
+            <td>1,171 MiB</td>
+            <td>5.7× lower</td>
+          </tr>
+          <tr>
+            <td>Precision over 15 motif queries (TP / FP)</td>
+            <td class="win">78.0 % precision<small>1,777 TP, 501 FP</small></td>
+            <td>8.7 % precision<small>1,813 TP, 19,019 FP</small></td>
+            <td>38× fewer false positives</td>
+          </tr>
+          <tr>
+            <td>Mean sensitivity to 1st FP</td>
+            <td>0.484<small>0.548 with --partial auto</small></td>
+            <td class="win">0.524<small>default</small></td>
+            <td>Folddisco 0.040 higher at defaults</td>
+          </tr>
+          <tr>
+            <td>Imatinib leukemia pocket screen (1IEP + STI, 28 residues)</td>
+            <td class="win">280 hits, 280 / 280 kinases, screen time 15.3 s<small>10 / 10 known targets; ABL1, ABL2, DDR1, PDGFRB, PDGFRA at ranks 1 to 5</small><small>with --group: 384 proteins, 375 kinases, 10 / 10 known targets, 64.8 s</small></td>
+            <td>19,326 proteins returned, screen time 17.4 s<small>10 / 10 known targets; 491 kinases among 18,835 other proteins</small></td>
+            <td>Every 3dgrep hit is a kinase</td>
+          </tr>
+          <tr>
+            <td>Index size on disk</td>
+            <td>2,379 MiB<small>119 KiB / protein; embeds 3D coordinates for zero-reparse mmap queries</small></td>
+            <td class="win">1,139 MiB<small>57 KiB / protein; position-less index</small></td>
+            <td>Folddisco 2.1× smaller</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" role="tabpanel" id="bench-crystal" aria-labelledby="tab-crystal" hidden>
+    <p class="panel-note">3dgrep against Folddisco as 3D motif indexers on 1,000 crystal structures: 12 M-CSA enzyme families, a convergent-evolution set and kinase conformational states.</p>
+    <div class="bars">
+      <div class="bar-group">
+        <div class="bar-title">Index build time <small>s, lower is better; 1,000 structures, 12 threads</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:10.53%"></div></div><span class="val">0.67 s</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">6.36 s</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Motif query latency, median <small>ms, lower is better; 12 M-CSA motif queries, 1,000 structures</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:15.72%"></div></div><span class="val">7.86 ms</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">50.0 ms</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Query peak memory <small>MiB, lower is better; 12 M-CSA motif queries, 1,000 structures</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:6.8%"></div></div><span class="val">10 MiB</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">147 MiB</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">False positives, default settings <small>count, lower is better; 12 M-CSA queries, 1,000 structures</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:1.37%"></div></div><span class="val">8</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:100%"></div></div><span class="val">583</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Convergent subtilisins found <small>of 13, higher is better; trypsin 1SGT triad as the query, 1,000 structures</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:100%"></div></div><span class="val">13 / 13</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-zero"></div></div><span class="val">0 / 13</span></div>
+        <div class="bar-row"><span>Foldseek</span><div class="bar-track"><div class="bar-fill-other" style="width:15.38%"></div></div><span class="val">2 / 13</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Index size on disk <small>MiB, lower is better; 1,000 structures</small></div>
+        <div class="bar-row own-tool"><span>3dgrep</span><div class="bar-track"><div class="bar-fill-blood" style="width:100%"></div></div><span class="val">211 MiB</span></div>
+        <div class="bar-row"><span>Folddisco</span><div class="bar-track"><div class="bar-fill-other" style="width:52.65%"></div></div><span class="val">111 MiB</span></div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="data bench">
+        <thead>
+          <tr><th>1,000 crystal structures</th><th>3dgrep</th><th>Folddisco</th><th>Difference</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Index build (12 threads)</td>
+            <td class="win">0.67 s</td>
+            <td>6.36 s</td>
+            <td>9.5× faster</td>
+          </tr>
+          <tr>
+            <td>Motif query latency, median over the 12 M-CSA motif queries</td>
+            <td class="win">7.86 ms</td>
+            <td>50.0 ms</td>
+            <td>6.4× faster</td>
+          </tr>
+          <tr>
+            <td>Query peak memory</td>
+            <td class="win">10 MiB</td>
+            <td>147 MiB</td>
+            <td>14.7× lower</td>
+          </tr>
+          <tr>
+            <td>Total False Positives across 12 M-CSA Queries</td>
+            <td class="win">8 default<small><b>12</b> with --partial auto</small></td>
+            <td>583 default<small><b>1</b> with --confident</small></td>
+            <td>73× fewer at defaults</td>
+          </tr>
+          <tr>
+            <td>Mean Sensitivity to 1st FP</td>
+            <td>0.783 default<small>0.898 with --partial auto</small></td>
+            <td class="win">0.949 default<small>0.832 with --confident</small></td>
+            <td>Folddisco default highest</td>
+          </tr>
+          <tr>
+            <td>Index size on disk</td>
+            <td>211 MiB<small>embeds 3D coordinates</small></td>
+            <td class="win">111 MiB<small>position-less index</small></td>
+            <td>Folddisco 1.9× smaller</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <h3 class="panel-sub">Task Paradigm Differences</h3>
+    <p class="panel-note">Foldseek is a global 3Di fold aligner. Its <code>createdb</code> stores each chain as a 1D 3Di sequence and works through those sequences at query time (651 ms median over the same 12 queries), so it has no 3D motif index to compare with the two above.</p>
+    <div class="table-wrap">
+      <table class="data bench">
+        <thead>
+          <tr><th>Task</th><th>3dgrep</th><th>Folddisco</th><th>Foldseek (global 3Di fold aligner)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Cross-fold convergent subtilisins (1SGT trypsin query)</td>
+            <td class="win">13 / 13</td>
+            <td>0 / 13</td>
+            <td>2 / 13</td>
+          </tr>
+          <tr>
+            <td>Kinase conformational state (DFG-out / DFG-in)</td>
+            <td class="win">11 / 12 and 8 / 13 with --partial auto<small>0 wrong-state, 0 non-kinase</small></td>
+            <td>10 / 12 and 10 / 13 default<small>with 9 and 6 wrong-state kinases, 178 and 124 non-kinases</small><small>9 / 12 and 7 / 13 with --confident, 0 wrong-state, 0 non-kinase</small></td>
+            <td>Cannot separate conformational states<small>returns all 25 kinases for either query, with 108 and 98 non-kinases</small></td>
+          </tr>
+          <tr>
+            <td>Same-fold homologs (12 M-CSA families)</td>
+            <td>0.783 default<small>0.898 with --partial auto</small></td>
+            <td>0.949 default</td>
+            <td>1.00<small>matches global fold scaffolds when the homologs share one fold</small></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" role="tabpanel" id="bench-holo" aria-labelledby="tab-holo" hidden>
+    <p class="panel-note">1,102 holo protein-ligand complexes in 19 ligand classes, split 80 / 20 five times each way. A test complex counts as leaked when a training complex of the same ligand class holds its pocket: at least six residues and at least half of the pocket, same amino acids, within 1.0 Å.</p>
+    <div class="bars">
+      <div class="bar-group">
+        <div class="bar-title">Test complexes leaked <small>% of the test set, lower is better; mean of 5 splits, 1,102 complexes</small></div>
+        <div class="bar-row"><span>Random</span><div class="bar-track"><div class="bar-fill-other" style="width:50.5%"></div></div><span class="val">50.5 %</span></div>
+        <div class="bar-row"><span>Sequence</span><div class="bar-track"><div class="bar-fill-other" style="width:4.2%"></div></div><span class="val">4.2 %</span></div>
+        <div class="bar-row"><span>Fold</span><div class="bar-track"><div class="bar-fill-zero"></div></div><span class="val">0.0 %</span></div>
+        <div class="bar-row own-tool"><span>audit-split</span><div class="bar-track"><div class="bar-fill-zero"></div></div><span class="val">0.0 %</span></div>
+      </div>
+      <div class="bar-group">
+        <div class="bar-title">Splits that pass the audit <small>of 5, higher is better; 3dgrep audit-split, 1,102 complexes</small></div>
+        <div class="bar-row"><span>Random</span><div class="bar-track"><div class="bar-fill-zero"></div></div><span class="val">0 of 5</span></div>
+        <div class="bar-row"><span>Sequence</span><div class="bar-track"><div class="bar-fill-zero"></div></div><span class="val">0 of 5</span></div>
+        <div class="bar-row"><span>Fold</span><div class="bar-track"><div class="bar-fill-other" style="width:60%"></div></div><span class="val">3 of 5</span></div>
+        <div class="bar-row own-tool"><span>audit-split</span><div class="bar-track"><div class="bar-fill-blood" style="width:100%"></div></div><span class="val">5 of 5</span></div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table class="data bench">
+        <thead>
+          <tr><th>Split</th><th>Test complexes leaked</th><th>audit-split passes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Random</td><td>50.5 ± 1.2 %</td><td>0 of 5</td></tr>
+          <tr><td>Sequence-disjoint (&lt; 30 % identity)</td><td>4.2 ± 1.9 %<small>about 9 of 220 test complexes</small></td><td>0 of 5</td></tr>
+          <tr><td>Fold-disjoint (Foldseek TM &lt; 0.5 and E &gt; 1e-3)</td><td>0.0 %</td><td>3 of 5</td></tr>
+          <tr><td>3dgrep audit-split de-leaked</td><td class="win">0.0 %</td><td class="win">5 of 5</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="panel-note panel-foot">767 of the 3,115 pocket-sharing pairs (24.6 %) are below 30 % sequence identity. One audit of 220 test complexes against 882 training complexes takes about 23 s: <code>3dgrep audit-split --train train.3dg --test test/ --min-matched 6 --max-rmsd 1.0</code></p>
+  </div>
+
+  <h3 class="sub">When to Use Which Tool</h3>
+  <div class="use-grid">
+    <div class="use">
+      <h4>Use 3dgrep</h4>
+      <p>For cross-fold convergent motifs, selective drug-pocket off-target screening, fast local proteome triage (155 ms median motif query latency over the 12 catalytic-motif queries), ML dataset de-leaking (<code>audit-split</code>), interactive SSH 3D inspection (<code>--tui</code>), and offline capability-sandboxed AI agents (<code>mcp</code>).</p>
+    </div>
+    <div class="use">
+      <h4>Use Folddisco</h4>
+      <p>When querying Steinegger Lab's pre-built 53M-structure AFDB50 cloud indexes, minimizing position-less index footprint (57 KiB / protein), or matching active sites split across wide hinge motions (such as open-loop protein tyrosine phosphatases).</p>
+    </div>
+    <div class="use">
+      <h4>Use Foldseek</h4>
+      <p>When searching for whole-chain structural homologs that share a global fold rather than a local 3D functional site.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band sec-pad" id="mcp">
+  <div class="sec-head">
+    <h2>CLI and sandboxed MCP</h2>
+    <p>One binary. The MCP server speaks stdio only.</p>
+  </div>
+
+  <div class="install" id="install">
+    <div class="code-card">
+      <div class="code-head"><span><b>Prebuilt binary</b> (macOS Apple Silicon)</span><button type="button" class="copy" data-copy="code-prebuilt">Copy</button></div>
+<pre id="code-prebuilt">curl -fsSL https://github.com/lupiochi/3dgrep/releases/download/v0.1.0/3dgrep-v0.1.0-macos-arm64.tar.gz | tar xz
+cd 3dgrep-v0.1.0-macos-arm64 &amp;&amp; ./3dgrep index -o demo.3dg testdata/serine_proteases</pre>
+      <div class="code-foot">macOS 15 or later, no compiler needed. Trypsin and subtilisin are in the archive to try it on.</div>
+    </div>
+    <div class="code-card">
+      <div class="code-head"><span><b>From source</b> (Linux, macOS)</span><button type="button" class="copy" data-copy="code-source">Copy</button></div>
+<pre id="code-source">git clone https://github.com/lupiochi/3dgrep &amp;&amp; cd 3dgrep
+blood build --release -o 3dgrep</pre>
+      <div class="code-foot">Needs <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.23 or later. Linux is untested so far.</div>
+    </div>
+  </div>
+
+  <div class="code-grid">
+    <div class="code-card">
+      <div class="code-head"><b>Command line</b><button type="button" class="copy" data-copy="code-cli">Copy</button></div>
+<pre id="code-cli"><span class="c"># index a folder of .cif or .pdb files</span>
+3dgrep index -o human.3dg structures/
+
+<span class="c"># a motif, viewed in 3D in the terminal</span>
+3dgrep query -s 1SGT.cif \
+  -r A:57,A:102,A:195 --tui human.3dg
+
+<span class="c"># the pocket around a bound drug</span>
+3dgrep query -s 1IEP.cif \
+  --ligand STI human.3dg
+
+<span class="c"># pockets shared by train and test</span>
+3dgrep audit-split \
+  --train train.3dg --test test/</pre>
+      <div class="code-foot">Exit status of audit-split is 0 only when no pocket leaks.</div>
+    </div>
+    <div class="code-card">
+      <div class="code-head"><span><b>Claude Code</b> .mcp.json</span><button type="button" class="copy" data-copy="code-claude">Copy</button></div>
+<pre id="code-claude">{
+  "mcpServers": {
+    "3dgrep": {
+      "command": "/absolute/path/to/3dgrep",
+      "args": [
+        "mcp",
+        "--root",
+        "/absolute/path/to/structures",
+        "/absolute/path/to/index.3dg"
+      ]
+    }
+  }
+}</pre>
+      <div class="code-foot">Or from a shell:<code class="cmd">claude mcp add 3dgrep -- /absolute/path/to/3dgrep mcp --root /absolute/path/to/structures /absolute/path/to/index.3dg</code>Checked with Claude Code 2.1.358.</div>
+    </div>
+    <div class="code-card">
+      <div class="code-head"><span><b>OpenCode</b> opencode.json</span><button type="button" class="copy" data-copy="code-opencode">Copy</button></div>
+<pre id="code-opencode">{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "3dgrep": {
+        "type": "local",
+        "command": ["/absolute/path/to/3dgrep", "mcp", "--root", "/absolute/path/to/structures", "/absolute/path/to/index.3dg"]
+      }
+    }
+  }
+}</pre>
+      <div class="code-foot">Or from a shell:<code class="cmd">opencode mcp add 3dgrep -- /absolute/path/to/3dgrep mcp --root /absolute/path/to/structures /absolute/path/to/index.3dg</code>Checked with OpenCode 1.18.27. <code>opencode mcp list</code> should show 3dgrep as connected.</div>
+    </div>
+  </div>
+
+  <div class="sandbox">
+    <div class="code-card">
+      <div class="code-head"><b>src/mcp/server.blood</b><span>lines 484 to 494</span></div>
+<pre><i>484</i><span class="c">/// Handles one event of the session. Only tool calls need an answer from here; the session</span>
+<i>485</i><span class="c">/// answers the protocol's own requests (initialize, ping, tools/list) by itself.</span>
+<i>486</i>pub fn handle_mcp_event(config: McpConfig, mut session: mcp.Session, move event: mcp.Event) <span class="k">needs { std.sys.Fs }</span> {
+<i>487</i>    match move event {
+<i>488</i>        .CallTool(call) =&gt; {
+<i>489</i>            let result = handle_tool(config, call)
+<i>490</i>            let _ = session.reply_tool(call.id, move result)
+<i>491</i>        },
+<i>492</i>        _ =&gt; (),
+<i>493</i>    }
+<i>494</i>}</pre>
+    </div>
+    <div class="sandbox-side">
+      <div>
+      <h3>The signature is the sandbox</h3>
+      <p>Blood checks capabilities at compile time. Every tool call an agent makes runs through this function, and <code>needs { std.sys.Fs }</code> is all it may use: files, and nothing else. No function in the file names a network or process capability, so the compiler rejects any path from a tool call to an outbound request.</p>
+      <p>The serving loop around it adds only <code>std.sys.Stdio</code>, for the protocol messages on stdin and stdout. <code>--root</code> limits reads to structure files inside one folder.</p>
+      </div>
+      <div>
+      <dl class="zero-grid">
+        <div class="stat-cell"><dt>.Net</dt><dd>0</dd></div>
+        <div class="stat-cell"><dt>.Process</dt><dd>0</dd></div>
+        <div class="stat-cell"><dt>Unsafe</dt><dd>0</dd></div>
+      </dl>
+      <p>Granted in package.blood: Fs, Stdio, Env, Clock, Tty, Scheduler.</p>
+      <p>Four read-only tools: <code>search_3d_motif</code>, <code>search_ligand_pocket</code>, <code>superimpose_motifs</code>, <code>audit_dataset_split</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <span>3dgrep v0.1.0, MIT license. Written in <a href="https://github.com/anomalyco/blood">Blood</a>.</span>
+  <span><a href="https://github.com/lupiochi/3dgrep">https://github.com/lupiochi/3dgrep</a></span>
+</footer>
+
+</div>
+</body>
+</html>
