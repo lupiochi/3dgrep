@@ -1,6 +1,7 @@
 /// File-backed queries: what the command line and the MCP server both run.
 ///
-/// Capability invariant: every function here needs `std.sys.Fs` and nothing else. No function
+/// Capability invariant: every function here needs `std.sys.Fs` and nothing else, but for
+/// `search_index_file_parallel`, which also spreads its work over `std.tasks.Tasks`. No function
 /// in this file can reach a network, start a process or read the environment, and the compiler
 /// holds callers to that through their own `needs` lists.
 namespace grep3d
@@ -34,15 +35,34 @@ pub fn atoms_named(name: str) -> AlignAtoms fails { QueryError } {
 }
 
 /// Whether a hand-picked motif is searched with calibrated partial matching when the query
-/// says nothing about partial matches. It is not: on development data (Tier 1 and the six
-/// development families of bench/FOLDDISCO_COMPARISON.md) `--partial auto` found more family
-/// members ahead of the first false positive and never fewer, but it also reported more false
-/// positives after them, so it is a mode to ask for and every residue stays the default.
-pub const PARTIAL_AUTO_BY_DEFAULT: bool = false
+/// says nothing about partial matches. It is, since v2.1: on the 189 development sites of
+/// M-CSA a query of three residues keeps all three, one of four may lose one only at an
+/// E-value of `DEFAULT_FOUR_EVALUE` or less, and a larger one keeps `DEFAULT_PARTIAL_SHARE`
+/// of its residues and never fewer than four; with the limit of `DEFAULT_MAX_EVALUE` that
+/// finds a fifth more family members than every residue does, for fewer false positives than
+/// v2.0 reported. `--strict` asks for every residue.
+pub const PARTIAL_AUTO_BY_DEFAULT: bool = true
+
+/// The largest E-value a hand-picked motif's hits are reported at when the query names none:
+/// one match this good expected by chance in the whole index. `SENSITIVE_MAX_EVALUE` is what
+/// `--sensitive` asks for instead.
+pub const DEFAULT_MAX_EVALUE: f64 = 1.0
+pub const SENSITIVE_MAX_EVALUE: f64 = 10.0
+
+/// Sets the largest E-value reported: `max_evalue` when the query names one (infinity for no
+/// limit), else `usual` (`DEFAULT_MAX_EVALUE`, or `SENSITIVE_MAX_EVALUE`) for a hand-picked
+/// motif and no limit for a ligand pocket, whose hits were never calibrated against one.
+pub fn set_evalue_limit(mut opts: SearchOptions, max_evalue: Option<f64>, usual: f64, pocket: bool) {
+    if max_evalue is .Some(most) {
+        opts.max_evalue = most
+    } else if !pocket {
+        opts.max_evalue = usual
+    }
+}
 
 /// Sets how many residues a hit may leave unmatched. `partial` is `strict` (every residue) or
-/// `auto` (calibrated: one residue of a motif of four or more may be missing, under a tighter
-/// RMSD limit); `coverage` is a fixed smallest share. One of the two at most. With neither, a
+/// `auto` (calibrated by the size of the motif, `least_matched`: residues may be missing under
+/// a tighter RMSD limit); `coverage` is a fixed smallest share. One of the two at most. With neither, a
 /// ligand pocket matches `POCKET_COVERAGE` of its residues and a hand-picked motif follows
 /// `PARTIAL_AUTO_BY_DEFAULT`.
 pub fn set_partial(mut opts: SearchOptions, partial: Option<str>, coverage: Option<f64>, pocket: bool) fails { QueryError } {
@@ -68,6 +88,17 @@ pub fn set_partial(mut opts: SearchOptions, partial: Option<str>, coverage: Opti
             opts.coverage = default_coverage(pocket)
         },
     }
+    // How a structure's pairs must hang together was settled on hand-picked motifs: a
+    // ligand pocket, tens of residues matched in part, is asked for its share of pairs alone.
+    if pocket { opts.clique_miss = CLIQUE_OFF }
+}
+
+/// What `--fast` asks of stage 1: a narrower range of pair geometries looked up
+/// (`FAST_PROBE_SCALE`) and, where the search asks how a structure's pairs hang together at
+/// all, every pair between the residues of a match (`FAST_CLIQUE_MISS`).
+pub fn set_fast(mut opts: SearchOptions) {
+    opts.probe_scale = FAST_PROBE_SCALE
+    if opts.clique_miss < CLIQUE_OFF { opts.clique_miss = FAST_CLIQUE_MISS }
 }
 
 /// The hit order called `name`: `evalue` (fewest expected by chance), `rmsd` (residues matched,
@@ -126,8 +157,58 @@ pub fn search_index_file(index_path: str, query: MotifQuery, opts: SearchOptions
     search(index, query, opts)?
 }
 
+/// `search_index_file`, verifying structures on every thread there is. The index stays a
+/// read-only map: a search touches the keys it looks up and the records of the structures it
+/// verifies, and those pages are the kernel's to drop again.
+pub fn search_index_file_parallel(index_path: str, query: MotifQuery, opts: SearchOptions) -> SearchReport needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError, IndexError, QueryError } {
+    let file = open_index(index_path)?
+    defer { IndexFile.close(move file) }
+    let index = IndexView.open(file.bytes())?
+    search_parallel(index, query, opts)?
+}
+
+/// Sets the knobs named in `text`, `name=value` pairs separated by commas: what benchmarks
+/// and ablations turn that a search otherwise leaves alone. `seed_cb`, `seed_ff`, `ff_share`,
+/// `angle_share`, `rot_slack`, `rot_short`, `probe_reach`, `probe_scale`, `clique_miss`, `tip_cap`, `idf_mix`, `idf_ref`, `idf_slack`, `swap_reach`, `four_evalue`, `contact_weight`, `partial_share` take a number; `partial_four`,
+/// `key_seeds`, `exhaustive` take `0` or `1`.
+pub fn set_knobs(mut opts: SearchOptions, text: str) fails { QueryError } {
+    for part in text.split(",") {
+        let item = part.trim()
+        if item.len() == 0 { continue }
+        let at = try { item.find("=")? } catch {
+            _ => fail QueryError { why: "a knob is written name=value, not \"$item\"" },
+        }
+        let name = text_range(item, 0, at)
+        let value = text_range(item, at + 1, item.len())
+        let x: f64 = try { std.num.parse_f64(value)? } catch {
+            _ => fail QueryError { why: "knob $name takes a number, not \"$value\"" },
+        }
+        if name == "seed_cb" { opts.seed_cb = x }
+        else if name == "seed_ff" { opts.seed_ff = x }
+        else if name == "ff_share" { opts.ff_share = x }
+        else if name == "angle_share" { opts.angle_share = x }
+        else if name == "partial_share" { opts.partial_share = x }
+        else if name == "rot_slack" { opts.rot_slack = x }
+        else if name == "rot_short" { opts.rot_short = x }
+        else if name == "probe_reach" { opts.probe_reach = x }
+        else if name == "probe_scale" { opts.probe_scale = x }
+        else if name == "clique_miss" { opts.clique_miss = if x >= 0.0 && x < CLIQUE_OFF.to_f64() { x.to_u64() } else { CLIQUE_OFF } }
+        else if name == "idf_mix" { opts.idf_mix = x }
+        else if name == "idf_ref" { opts.idf_ref = x }
+        else if name == "idf_slack" { opts.idf_slack = x }
+        else if name == "swap_reach" { opts.swap_reach = x }
+        else if name == "four_evalue" { opts.four_evalue = x }
+        else if name == "contact_weight" { opts.contact_weight = x }
+        else if name == "tip_cap" { opts.tip_cap = x }
+        else if name == "partial_four" { opts.partial_four = x != 0.0 }
+        else if name == "key_seeds" { opts.key_seeds = x != 0.0 }
+        else if name == "exhaustive" { opts.exhaustive = x != 0.0 }
+        else { fail QueryError { why: "there is no knob called \"$name\"" } }
+    }
+}
+
 /// What an index file holds.
-@derive(Copy, Show)
+@derive(Show)
 pub struct IndexSummary {
     pub structures: u64,
     pub residues: u64,
@@ -138,9 +219,11 @@ pub struct IndexSummary {
     /// The largest tip-tip and CA-CA distance of an indexed residue pair, in Å.
     pub max_ff: f64,
     pub max_ca: f64,
+    /// How the file's bytes divide between the residue table, the key directory and the postings.
+    pub layout: IndexLayout,
 }
 
-/// Opens the index at `index_path` just long enough to read its header.
+/// Opens the index at `index_path` just long enough to read its header and its shard table.
 pub fn summarize_index(index_path: str) -> IndexSummary needs { std.sys.Fs } fails { StoreError, IndexError } {
     let file = open_index(index_path)?
     defer { IndexFile.close(move file) }
@@ -153,6 +236,7 @@ pub fn summarize_index(index_path: str) -> IndexSummary needs { std.sys.Fs } fai
         pairs: index.n_pairs,
         max_ff: index.max_ff,
         max_ca: index.max_ca,
+        layout: index.layout(),
     }
 }
 

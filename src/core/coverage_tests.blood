@@ -131,7 +131,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     // The table says how much of the motif each hit covers; JSON carries the count.
     opts.coverage = 0.6
     let table = render_text(query, loose, 0)
-    assert table.contains("    evalue    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
+    assert table.contains("    evalue    rmsd     fit    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
     assert table.contains("    6/6    6/6") && table.contains("    5/6    5/6") && table.contains("    4/6    4/6")
     assert !table.contains("GLU6>A:TRP6")
     let decoded = std.json.decode<ReportJson>(render_json(query, loose, 0))?
@@ -237,11 +237,12 @@ test "coverage: a partial search still finds a moved pocket whole, in the same o
     assert top.structure_id == "target"
     assert top.matches.len() == n && top.rmsd < STORED_SLACK
     assert maps_onto_itself(top)
-    // Every hit matches at least half the pocket, within the RMSD limit, best covered first.
+    // Every hit matches at least half the pocket, its fit within the RMSD limit (the RMSD that
+    // counts a far tip whole may be above it), best covered first.
     let need = residues_needed(n, 0.5)
     for i in 0..report.hits.len() {
         let h = report.hits[i]
-        assert h.matches.len() >= need && h.rmsd <= opts.max_rmsd
+        assert h.matches.len() >= need && h.fit_rmsd <= opts.max_rmsd && h.rmsd >= h.fit_rmsd - 1.0e-9
         if i > 0 { assert report.hits[i - 1].matches.len() >= h.matches.len() }
     }
 

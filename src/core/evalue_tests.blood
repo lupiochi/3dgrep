@@ -94,7 +94,7 @@ test "E-values: hits come by ascending E-value, a worse fit is the likelier acci
         }
     }
     let table = render_text(query, report, 0)
-    assert table.contains("E-values: chance deviations of 2.500 Å, no mirror-image match to fit to\n")
+    assert table.contains("E-values: chance deviations of 2.000 Å, no mirror-image match to fit to\n")
     let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
     assert json.sigma0 == DEFAULT_SIGMA0 && json.decoys == 0 && json.hits[0].evalue == report.hits[0].evalue
 
@@ -138,6 +138,10 @@ test "E-values: the matches of the mirror-image query are what the scale is fitt
     let query = MotifQuery { id: "q", residues: site.clone() }
     let opts = SearchOptions.new()
     opts.max_hits = 100
+    // A search is calibrated on the fixed scale unless it asks for its mirror image.
+    let usual = search(index, query, opts)?
+    assert usual.total_hits == 7 && usual.decoys == 0 && usual.sigma0 == DEFAULT_SIGMA0
+    opts.calibration = .Mirror
     let report = search(index, query, opts)?
     // The flat site is close to its own mirror image: both searches match all seven.
     assert report.total_hits == 7 && report.decoys == 7

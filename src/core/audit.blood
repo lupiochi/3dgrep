@@ -74,9 +74,14 @@ pub struct AuditPlan {
 
 /// The search a site is audited with unless the caller says otherwise: exact amino acids, CA,
 /// CB and functional tip under 1.5 Å, at least `AUDIT_COVERAGE` of the site. An audit reports
-/// no E-value, so it does not search for each site's mirror image either.
+/// no E-value, so it does not search for each site's mirror image either. Its RMSD limit is
+/// on the plain RMSD, every tip counted whole (no tip cap), so that no site is called leaked
+/// at an RMSD above the limit; and a training structure is verified on its share of the
+/// site's pairs alone, as a ligand pocket is.
 pub fn audit_search_options() -> SearchOptions {
     let opts = SearchOptions.new()
+    opts.tip_cap = 0.0
+    opts.clique_miss = CLIQUE_OFF
     opts.coverage = AUDIT_COVERAGE
     opts.adaptive = false
     opts.calibration = .Fixed

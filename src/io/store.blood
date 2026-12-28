@@ -312,12 +312,13 @@ pub fn save_index(path: str, move image: std.bytes.Bytes) needs { std.sys.Fs } f
 
 // ── temporary runs of keys ───────────────────────────────────────────────────────────────────
 
-/// A temporary file of keys an index build has set aside to keep its memory bounded: the keys
-/// of a stretch of structures, grouped by shard (`spill_shard`). `src/io/indexer.blood` writes
-/// runs while it hashes, reads them back one shard at a time, and removes them.
+/// A run of keys an index build has set aside to keep its memory bounded: the keys of a stretch
+/// of structures, grouped by shard (`spill_shard`). Every run of a build lies in the one key
+/// file of that build, one after the other, so a build has the same two temporary files
+/// however many runs it writes. `src/io/indexer.blood` appends runs while it hashes, reads them
+/// back a shard at a time, and removes the file.
 pub struct KeyRun {
-    pub path: str,
-    /// Where each shard's keys start in the file, and after the last shard where they end.
+    /// Where each shard's keys start in the key file, and after the last shard where they end.
     pub offsets: Vec<u64>,
 }
 
@@ -327,55 +328,58 @@ pub fn KeyRun.shard_bytes(run: KeyRun, shard: u64) -> u64 {
     run.offsets[shard + 1] - run.offsets[shard]
 }
 
-priv fn write_sections(path: str, sections: [Vec<u8>], mut offsets: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let at: u64 = 0
-    offsets.push(at)
+/// Opens the key file at `path` to append a run to it: emptied when `fresh`, which is how the
+/// first run of a build gets rid of what an interrupted build left under the name.
+pub fn open_key_file(path: str, fresh: bool) -> std.os.Fd needs { std.sys.Fs } fails { StoreError } {
+    let how = if fresh { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.Append }
+    try { std.sys.Fs.open(path, how)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+}
+
+/// Opens the key file at `path` to read runs back.
+pub fn read_key_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { StoreError } {
+    try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+    }
+}
+
+/// Appends `sections` to the key file open as `fd`, whose name is `path`, and to `offsets` where
+/// each one ends: `at` is how long the file is, before and after.
+pub fn append_key_sections(fd: std.os.Fd, path: str, sections: [Vec<u8>], mut at: u64, mut offsets: Vec<u64>) needs { std.sys.Fs } fails { StoreError } {
     for section in sections {
-        std.sys.Fs.write_all(fd, section)?
+        try { std.sys.Fs.write_all(fd, section)? } catch {
+            std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
+        }
         at += section.len()
         offsets.push(at)
     }
 }
 
-/// Writes a run to `path`, replacing what was there: `sections[i]` is shard `i`'s keys.
-pub fn write_key_run(path: str, sections: [Vec<u8>]) -> KeyRun needs { std.sys.Fs } fails { StoreError } {
-    let offsets: Vec<u64> = []
-    try { write_sections(path, sections, mut offsets)? } catch {
-        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
-    }
-    KeyRun { path: path.clone(), offsets }
-}
-
-priv fn read_range(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.read_at(fd, at, len, mut into)?
-}
-
-/// Appends the keys `run` holds for shard `shard` to `into`.
-pub fn read_key_run(run: KeyRun, shard: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
+/// Appends the keys `run` holds for shard `shard` to `into`, from the key file open as `fd`.
+pub fn read_key_run(fd: std.os.Fd, path: str, run: KeyRun, shard: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
     let len = run.shard_bytes(shard)
     if len == 0 { return }
-    let landed = try { read_range(run.path, run.offsets[shard], len, mut into)? } catch {
-        std.sys.IoError { kind, path: _ } => fail StoreError { path: run.path.clone(), why: "$kind" },
-    }
-    if landed != len {
-        fail StoreError { path: run.path.clone(), why: "a temporary run of keys is shorter than when it was written" }
-    }
+    read_key_bytes(fd, path, run.offsets[shard], len, mut into)?
 }
 
-/// The `len` bytes that start `at` bytes into what `run` holds for shard `shard`.
-pub fn read_key_run_part(run: KeyRun, shard: u64, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { StoreError } {
-    let into = std.bytes.Bytes.with_capacity(len)
-    let landed = try { read_range(run.path, run.offsets[shard] + at, len, mut into)? } catch {
-        std.sys.IoError { kind, path: _ } => fail StoreError { path: run.path.clone(), why: "$kind" },
+/// Replaces `into` with the `len` bytes that start `at` bytes into what `run` holds for shard
+/// `shard`. `into` keeps its room, so a shard read a part at a time allocates once.
+pub fn read_key_run_part(fd: std.os.Fd, path: str, run: KeyRun, shard: u64, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
+    into.clear()
+    if at + len > run.shard_bytes(shard) {
+        fail StoreError { path: path.clone(), why: "a read past the end of a temporary run of keys" }
+    }
+    read_key_bytes(fd, path, run.offsets[shard] + at, len, mut into)?
+}
+
+priv fn read_key_bytes(fd: std.os.Fd, path: str, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { StoreError } {
+    let landed = try { std.sys.Fs.read_at(fd, at, len, mut into)? } catch {
+        std.sys.IoError { kind, path: _ } => fail StoreError { path: path.clone(), why: "$kind" },
     }
     if landed != len {
-        fail StoreError { path: run.path.clone(), why: "a temporary run of keys is shorter than when it was written" }
+        fail StoreError { path: path.clone(), why: "a temporary run of keys is shorter than when it was written" }
     }
-    into
 }
 
 /// Removes the file at `path` if it is there; says nothing if it is not.

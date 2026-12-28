@@ -714,6 +714,10 @@ pass of Milestone 10 now writes to `bench/tmp/`). `bench/HUMAN_PROTEOME.md` is f
 
 ## v2 (`3DGIDX05`): pair keys, Elias-Fano postings, hinges, E-values, metals, long chains
 
+(Since v2.1, `bench/PAPER_BENCHMARK.md` is the v2.1 report. The v2.0 report this section calls
+by that name, the v2.0 result files and this file as it stood are in `bench/archive_v20/`. What
+v2.1 changed in the engine described here is in the last section of this file.)
+
 Task text: `../dev_notes/TASK_V2_PAPER.md`. Numbers: `bench/PAPER_BENCHMARK.md`. The v0.1
 reports (`bench/HUMAN_PROTEOME.md`, `bench/SPLIT_LEAKAGE.md`, `bench/FOLDDISCO_COMPARISON.md`,
 this file as it stood) are frozen in `bench/archive_v01/`. The v0.1 engine is not in `src/`
@@ -986,3 +990,269 @@ The report has every table; this is what to remember from it.
   (`LC_ALL=C sort`); macOS and a French-locale Linux order file names differently.
 - Unpacked, the Swiss-Prot models are 183 GB for a 40 GB archive. Read the archive as a
   stream and check free space before, not after.
+
+## v2.1 (`3DGIDX06`): one record per structure, continuous seeding, a default E-value cut
+
+Numbers: `bench/PAPER_BENCHMARK.md` (sections 2 to 5 complete; section 6, the 550,122 Swiss-Prot
+models, **pending**). The v2.0 report, its result files and this file as it stood are in
+`bench/archive_v20/` (writable, not to be edited). The sources were frozen on 28 Dec 2026 at
+15:22:55, gate stamp `c5c1c27877065cca`, binary `bench/bin/3dgrep_v21` (reports 0.2.1, sha256
+`e6c49c2c…cad6f`); `bench/v21_freeze.json` has the hash of each of the 46 files. A v2.1 binary
+does not read a `3DGIDX05` file.
+
+### What changed in the engine
+
+- **Index (`src/core/index.blood`).** Header of 192 bytes; then one record per structure, in
+  one piece (head, coordinate blocks, chain runs, odd residue names, strings, residue rows of
+  20 bytes); then the directory of the records, the background block and the 256 key shards
+  with Elias-Fano postings as before. A search that verifies a candidate reads one stretch of
+  the file. The layout table is the file's header comment.
+- **Indexer (`src/io/indexer.blood`).** Three phases. A structure's record is written to the
+  output as soon as its batch is hashed, and dropped; in memory are a batch of files, the
+  keys waiting for phase 2 and a few words per structure. Past `--key-memory` the keys go to
+  one temporary key file as runs grouped by shard. At most two temporary files. The index is
+  the same byte for byte whatever `--key-memory` is (2,527 M-CSA structures: 547.5 MiB peak
+  and 5.19 s at the default, 81.7 MiB and 11.30 s with `--key-memory 1`).
+- **Pair keys: unchanged.** Window 15 Å tip to tip, 16 Å CA to CA; `TAU_BINS` 16; 262,144
+  local keys in 256 shards. The task's 20 Å window and coarser angular bins were tried on the
+  development split and not adopted (below). An earlier note of mine to the user said "20 Å
+  pair reach"; that was wrong and was withdrawn. The index sizes say so too: 492.4 MiB for the
+  human proteome against v2.0's 492.1 MiB.
+- **Stage 1 (`pair_lookups`, `search.blood`).** The buckets looked up for a query pair are
+  those inside an ellipsoid of the slacks (`DEFAULT_PROBE_SCALE` 1.6, `DEFAULT_PROBE_REACH`
+  1.0), not their box. Slack shares: 0.6 on d(F,F), 0.4 on the angles. A tip of Arg, Lys, Glu,
+  Gln, Met, His, Leu, Phe, Tyr or Trp gets 0.5 Å more (`tip_flex`, `DEFAULT_ROT_SLACK`). A
+  structure passes when each query residue has at most one pair unmet among those the structure
+  holds (`DEFAULT_CLIQUE_MISS` 1) and `--pair-share` 0.5 of the pairs. `--fast` is scale 0.9
+  and no pair unmet.
+- **Stage 2.** Seeds come from continuous distances in the decoded record (CB within 1.5 Å,
+  tips within 2.0 Å of the query's: `DEFAULT_SEED_CB`, `DEFAULT_SEED_FF`), not from bucket
+  hits; `seed_feasible` drops a seed on distances alone before any superposition. Candidates
+  are verified in batches of 24 with `std.tasks.par_map_dynamic` (`VERIFY_BATCH`); under 48
+  candidates the search stays on the calling task. Results are put back in the structures'
+  order, so the output does not depend on the thread count.
+- **Fit statistic.** A tip counts for at most 1.5 Å (`DEFAULT_TIP_CAP`): one flipped rotamer
+  no longer sinks a fit. The capped figure is `fit_rmsd` and is what `--max-rmsd`, the ranking
+  and the E-value use; `rmsd` in the output is the plain, uncapped one. `audit-split` runs
+  with the cap off and the coherence test off, so its counts are comparable with v2.0's.
+- **Defaults.** Fixed calibration (`DEFAULT_SIGMA0` 2.0 Å for the capped statistic, no search
+  of the mirror image; `--calibrate mirror` is opt-in). Cut at E ≤ 1; `--sensitive` is 10;
+  `--max-evalue` sets it; a pocket query (`--ligand`) has no default cut. Coverage by size
+  (`least_matched`): three residues, all three; four, all four, or three at E ≤ 0.1
+  (`DEFAULT_FOUR_EVALUE`); five or more, max(4, ⌈0.70 k⌉). `--strict` asks for every residue.
+- **`--flexible`** makes two-lobe fits only (two residues or more per lobe, sites of four or
+  more). The tethered fits of v2.0 are gone.
+- **Modified residues count as their parent** (`types.blood`: CSO, CSX, OCS, CSD, CME, CSS,
+  SCY as Cys; LLP, KCX, MLY, ALY as Lys; and the others listed there). On the development
+  split this alone was +1.1 points.
+- **Knobs.** `--knobs name=value,…` reaches the constants that were tuned
+  (`src/io/engine.blood::set_knobs`: `angle_share`, `clique_miss`, `contact_weight`,
+  `exhaustive`, `ff_share`, `four_evalue`, `idf_mix`, `idf_ref`, `idf_slack`, `key_seeds`,
+  `partial_four`, `partial_share`, `probe_reach`, `probe_scale`, `rot_short`, `rot_slack`,
+  `seed_cb`, `seed_ff`, `swap_reach`, `tip_cap`). It is how the trials below are reproduced
+  from the frozen binary. Pair-IDF and the contact residual are computed and printed
+  (`tree_idf`, `contact_dev`) and are off in the E-value (`idf_mix` 0, `contact_weight` 0).
+- **Known defect, documentation only:** the comment above `DEFAULT_SIGMA0` in
+  `src/core/search.blood` still has v2.0's sentence about 2.5 Å. The constant is 2.0. Found
+  after the freeze, so it stays until the sources are opened again.
+
+### Results, sections 2 to 5 (one laptop; `bench/PAPER_BENCHMARK.md` has every table)
+
+Sensitivity to the first false positive / mean AP / positives found / false positives.
+
+- **M-CSA, 189 development sites** (where everything was tuned): default 88.3% / 89.3% / 488
+  / 84; `--sensitive` 88.3 / 89.3 / 488 / 231; `--strict` 72.6 / 73.7 / 404 / 49; `--flexible`
+  89.2 / 90.1 / 494 / 111; `--fast` 81.8 / 82.4 / 447 / 47. Folddisco `--confident` 77.5 / 78.5
+  / 432 / 123; Folddisco default 82.0 / 84.3 / 474 / 88,318.
+- **M-CSA, 554 held-out sites**, searched once after the freeze: default 81.8 / 82.8 / 1,356 /
+  293; `--sensitive` 82.3 / 83.4 / 1,367 / 586; `--strict` 68.2 / 68.8 / 1,122 / 99;
+  `--flexible` 84.1 / 85.3 / 1,402 / 317; `--fast` 76.2 / 77.0 / 1,255 / 238. Folddisco
+  `--confident` 74.8 / 75.5 / 1,245 / 345; default 81.1 / 82.9 / 1,410 / 247,167. The drop from
+  development to held-out is 6.5 points, more than Folddisco `--confident`'s 2.7 and v2.0's
+  4.1. Quote the held-out figure.
+- **All 743:** default 83.4 / 84.4 / 1,844 / 377. v2.0 rigid 65.9 / 66.8 / 1,468 / 2,432; v2.0
+  `--partial auto` as released 79.0 / 80.4, 5,309 false positives; v0.1 54.1 / 54.7 / 1,221 /
+  2,575; Folddisco `--confident` 75.4 / 76.3 / 1,677 / 468, default 81.3 / 83.2 / 1,884 /
+  335,485; Foldseek 98.8 / 99.0 (whole structures, the fold-level reference).
+- **Same EC number in another fold (2.7).** Split into 2.7a, structures whose annotated site
+  shares three or more residue types with the query, and 2.7b, the rest. v2.1 default: 9 hits,
+  8 on the site, at 3 sites, all in 2.7a and all held-out. Folddisco default: 83 hits, 18 on
+  the site, at 6 sites (2.7a 40 / 16 / 5, 2.7b 43 / 2 / 1). No tool has an on-site hit on the
+  development split.
+- **M-CSA index and query time:** 107.1 MiB, 3.2 s, 560 MiB peak (v2.0 107.0 MiB, 1.9 s,
+  1,191 MiB; Folddisco 336.6 MiB, 28.8 s, 7,694 MiB). Query p50 / p95 at 12 threads: 30 / 72
+  ms; `--fast` 20 / 53; `--strict` 19 / 38; `--flexible` 221 / 1,088; v2.0 193 / 1,060; v0.1
+  51 / 233; Folddisco 599 / 1,897.
+- **Mirror images against unrelated structures** (matches per search at E ≤ 0.01, 0.1, 1,
+  10): development 0.000, 0.021, 0.270, 1.048; held-out 0.002, 0.022, 0.094, 0.491; all 0.001,
+  0.022, 0.139, 0.633. Three-residue sites, held-out: 0.008, 0.031, 0.195, 1.609; development:
+  0.000, 0.048, 1.071, 4.381. At or below the prediction at every level and site size, except
+  three-residue development sites at E ≤ 1 (1.071 for 1). Sites of six or more residues have
+  no mirror match at all, so their E-values are unchecked.
+- **Human proteome index** (one fragment per protein): 492.4 MiB, 24.5 KiB a model, 16.5 s,
+  2,148 MiB peak (v2.0 492.1 MiB, 15.2 s, 2,681 MiB; Folddisco 1,141.9 MiB, 13,393 MiB).
+- **Human proteome query time**, p50 at 12 threads: 63.5 ms (p95 176.4); `--fast` 23.7;
+  `--strict` 30.5; `--flexible` 382.9; v2.0 491.6; v0.1 171.8; Folddisco 1,153.6; Foldseek
+  897.4. Query peak 227 MiB.
+- **15 templates**, positives / false positives: default 1,786 / 187; `--sensitive` 1,788 /
+  224; `--strict` 1,765 / 107; `--fast` 1,776 / 174; `--max-evalue inf` 1,806 / 1,149; every
+  fragment 1,787 / 186. v2.0 rigid 1,786 / 591; v0.1 1,777 / 501; Folddisco default 1,813 /
+  19,019, `--confident` 1,707 / 102; Foldseek 1,814 / 2,696.
+- **At an E-value cut** (≤ 0.01 | ≤ 0.1 | ≤ 1): v2.1 default 1,766 / 156 | 1,784 / 173 |
+  1,786 / 187; v2.0 rigid as released 1,742 / 86 | 1,758 / 96 | 1,767 / 104. Chance predicts
+  0.15, 1.5 and 15 over the 15 searches: the false positives are not chance matches, they are
+  proteins outside the Pfam family, and the E-value does not remove them.
+- **Tyrosine phosphatases (1BZC):** 9 of 37 with 12 false positives; 10 with conservative
+  completion; 3 with `--strict`. Folddisco `--confident` 9; Foldseek 37.
+- **1IEP pocket against the kinome**, kinases / other proteins: default 361 / 300 with no cut;
+  at E ≤ 0.01 | 0.1 | 1 | 10: 246 / 0 | 284 / 0 | 311 / 0 | 334 / 1. v2.0 as released 295 / 0
+  | 317 / 0 | 328 / 1 | 337 / 1, and 356 / 8 with no cut. v0.1 280 / 0; Folddisco default 490
+  / 15,039, `--confident` 99 / 0. Time: 1,428 ms against v2.0's 21,633 ms. `--group`: 359 /
+  8,975, not selective.
+- **Holo `audit-split`, 1,112 complexes:** every count as in v2.0 (random 0 of 5 pass,
+  sequence 0 of 5, fold 3 of 5, `audit-split` 5 of 5; largest leaked RMSD 0.997 Å; 4,440
+  verdicts agree, 0 differ).
+
+### Against the task's scoreboard
+
+- Met: the development bar (above Folddisco `--confident` on sensitivity, AP and false
+  positives at once), and the same on held-out by a smaller margin; a high-recall mode above
+  82% under 5,000 false positives; under 30 KiB a model; under 90 ms on the human proteome, on
+  this laptop and not on `delta`, where the bar was set.
+- Not met: the human proteome by default against Folddisco `--confident` (79 more positives
+  for 85 more false positives; `--strict` gives 58 more for 5 more, but that is a flag);
+  substantially more tyrosine phosphatases (9, what v2.0's `--partial auto` found); the stage-1
+  aim of 15% of structures verified at 88% sensitivity (55% at 88.3%, 12% at 81.8%).
+- Untested: everything at 550,122 models (build under 4.0 GiB, query under 1.2 GiB and 1.2 s).
+
+### Negative and neutral results (development split unless said; section 7 of the report)
+
+- How the default came about: 83.9 / 84.8 / 462 / 141 at the start of tuning; parents of
+  modified residues 85.0 / 85.9 / 466 / 140; tip cap with σ0 2.0 Å 86.6 / 87.6 / 484 / 106;
+  rotamer slack 88.6 / 89.6 / 491 / 114; three of four only at E ≤ 0.1 88.6 / 89.5 / 490 / 93;
+  ellipsoid lookup and one-miss coherence 88.3 / 89.3 / 488 / 84.
+- **20 Å pair window:** no positives gained, ranking slightly worse, index 28% larger. Not
+  adopted.
+- **Coarser angular bins** (2 + 2 bits of cosine, 3 of dihedral): no gain. Not adopted.
+- **Pair-IDF in the E-value** (rarest spanning tree of the matched pairs, `idf_mix`):
+  negative at every weight tried, 486 to 488 positives at ≤ 125 false positives against 491
+  without. True and false matches have the same pair rarity (median 6.59 against 6.54).
+- **Short-contact residual** (`contact_weight`): negative, 484 against 491.
+- **Conservative completion** (`swap_reach=1.1`): neutral on development; held-out −1 / +3;
+  proteome +1 / +1; one more phosphatase. Off.
+- **Tighter gates for three-residue sites:** 102 / 24 against 110 / 51. Loses a larger share
+  of true than of false. Not adopted.
+- **Partial share:** 0.75 and 0.80, the task's two candidates, both 481 / 114, worse than
+  0.70. 0.60 gave 494 / 101, marginally better; 0.70 kept to stay clear of three-residue
+  sub-matches of five-residue sites.
+- **`--pair-share` 0.25 to 0.35 and 0.65 to 0.75, wider seed bounds, seeds from key hits
+  only:** no change in positives.
+- **Tip-dominated acceptance for cross-fold sites:** not implemented. There is no on-site
+  cross-fold hit on the development split for any tool, so nothing to tune it on.
+- **Stage-1 selectivity:** box and pair count 81–83% of structures verified; the default
+  55.4%; ellipsoid ×1.0 with one miss 24.0% at 84.7%; ×1.0 with none 15.6% at 83.1%; `--fast`
+  11.9% at 81.8%. No setting gives 15% and 88%. That needs postings that say which residue a
+  pair belongs to, a change of format that was not made.
+- **Frozen engine:** ranking by E-value against RMSD neutral (83.4 against 83.5); `--calibrate
+  mirror` +0.6 points for 43% more false positives and twice the work; `--flexible` +2 points
+  on M-CSA at seven times the time and nothing on the proteome; `--strict` −14 points; metals
+  as query residues −7 points and twice the false positives; the index build is not faster
+  than v2.0's; released v2.0 is more precise at E ≤ 0.01 on the proteome (86 false positives
+  against 156) and keeps more kinases there (295 against 246); the TTN kinase domain is no
+  longer reported by `--group --flexible`; the MCP server has no option for `--fast`.
+- **Tethered fits, kept as v2.0's negative:** v2.0 `--flexible` 1,674 positives and 29,645
+  false positives over the 743 sites, 93 and 26,473 of them from tethered fits by the task's
+  breakdown. v2.1 `--flexible`: 1,896 and 428.
+
+### Hardware and load log (28 Dec 2026)
+
+- Apple M4 Pro, 12 cores (8 performance, 4 efficiency), `hw.memsize` 25,769,803,776 (24
+  GiB), macOS 27.2.1 (26B131). `df -h .` at the end: 926 GiB, 817 GiB used, 80 GiB free.
+- `delta` was down and off-limits for the whole of v2.1's evaluation: nothing in sections 2
+  to 5 was measured there. Rows marked *delta run* are copied from v2.0's report.
+- Counts at 6 threads, timings at 12 threads on mains power, one process at a time, each
+  child under `bench/guard.py` (a lock in `../corpora/`, `nice -n 15`, killed at 14 GiB of
+  resident memory: no child was killed).
+- A load average under 1.0 was never reached with the applications that stayed open. The gate
+  was dropped on instruction (`--busy-ok`) and the load at the start of each step recorded:
+
+  | Step | Started | Threads | Load (1, 5, 15 min) |
+  |---|---|---:|---|
+  | Human proteome, index builds | 17:33:00 | 12 | 2.91, 3.92, 4.82 |
+  | Human proteome, 15-template counts | 17:37:19 | 6 | 9.51, 6.45, 5.68 |
+  | Human proteome, deep sites in the giants | 17:40:49 | 6 | 4.35, 5.39, 5.39 |
+  | M-CSA, index builds | 17:40:53 | 12 | 4.48, 5.40, 5.39 |
+  | M-CSA, query timing, every tool | 17:41:38 to 18:27 | 12 | 8.15, 6.17, 5.67 |
+  | Human proteome, query latency | 18:29:06 | 12 | 3.54, 10.74, 10.72 |
+  | Human proteome, 1IEP kinase screen | 18:40:55 | 12 | 10.00, 8.92, 9.32 |
+
+  All on mains. The M-CSA counts, the mirror images and the holo study ran from 15:26 at 6
+  threads, ungated, partly on battery (16:32 to 17:32); counts do not depend on it.
+- A first latency and kinase pass ran on battery and was run again on mains (69.5 ms and
+  1,537 ms on battery, 63.5 ms and 1,428 ms on mains; the mains figures are reported). The
+  first proteome index timing ran while Spotlight was indexing the folder and gave the same
+  times as the later pass.
+- The tools were timed back to back in each pass, so the ratios between them hold; the
+  absolute times are those of a laptop in use.
+
+### Section 6 is pending
+
+- No v2.1 index of the 550,122 models was built and no v2.1 query was timed on them. The
+  unpacked models are 182.6 GB, the laptop had 80 GiB free, the frozen indexer reads a
+  directory and not an archive, and `delta` was unavailable.
+- v2.0's figures from `delta` (27 Dec 2026), kept apart in the report as a reference and
+  **not v2.1's**: index 9.86 GiB, build 37.7 min at 10.27 GiB peak, query 6.5 s at the median
+  and 3.77 GiB peak; Folddisco 22.27 GiB, 112.7 min, 59.67 GiB, 7.6 s, 0.77 GiB.
+- To run it: on `delta` once it is back, every command under `systemd-run --user --scope -p
+  MemoryMax=16G -p MemorySwapMax=0 -p CPUQuota=1200% nice -n 15 ionice -c 3`, 12 threads in
+  all, a small stage first; or on an external disk with Folddisco's prebuilt index.
+  `bench/run_swissprot_542k.py` still drives the v2.0 binary and has to be pointed at
+  `bench/bin/3dgrep_v21`.
+
+### Harness of v2.1
+
+- `bench/run_v21_mcsa.py` (index, search, mirror, report; `--split dev|held_out`, `--timing`),
+  `bench/run_v21_human.py` (index, latency, templates, kinase, giants, report),
+  `bench/run_v21_holo.py` (no step runs the study; `report` prints from the result file),
+  `bench/guard.py` (the lock, the watchdog, `frozen_or_exit`). Results:
+  `bench/v21_mcsa.json`, `bench/v21_mcsa_timing.json`, `bench/v21_human.json`,
+  `bench/holo_leakage_v21.json`. Corpora and indexes are in `../corpora/`, outside the
+  package.
+- The report is assembled, not typed: `python3 -I bench/build_paper_v21.py` runs the three
+  `report` steps and puts their tables into `bench/paper_v21_template.md`, which holds the
+  prose. `--check` says whether `bench/PAPER_BENCHMARK.md` is up to date. To change a
+  sentence, edit the template; to change a number, there is nothing to edit.
+- A timed step refuses to start at a load average of 1.0 or more unless given `--busy-ok`.
+  It does not wait.
+
+### Lessons from v2.1
+
+- **Check which build a baseline binary is.** `bench/bin/3dgrep_v2` on the laptop reports
+  0.2.0 and reads `3DGIDX05`, but it was built before v2.0's last calibration step: it prints
+  "chance deviations of 2.000 Å" where the release printed 2.500 Å. Its hits and RMSDs are the
+  release's; its E-values are not (1,757 / 98 at E ≤ 0.01 on the proteome against the
+  released 1,742 / 86; 310 kinases against 295). The report marks every such row *laptop build
+  of v2.0* and gives the released figure from `bench/archive_v20/` beside it. Some figures I
+  gave before noticing this were laptop-build figures without the mark. A version string is
+  not a hash: record the sha256 of a baseline binary next to the results it produced.
+- **Tune on a split and the split flatters you.** 88.3% on the development sites, 81.8% on
+  the held-out ones. The margin over Folddisco `--confident` fell from 10.8 to 7.0 points,
+  and over Folddisco's default from 6.3 to 0.7.
+- **A feature that should help by argument may not.** Pair rarity does not separate true from
+  false matches here. Measure the two distributions before building the score.
+- **A default cut is a default for one kind of query.** The E ≤ 1 cut made the site searches
+  precise; the pocket query has none and went from 8 to 300 proteins that are not kinases.
+- **A doc comment is not covered by a test.** The stale sentence above `DEFAULT_SIGMA0` passed
+  every gate. Read the comments of the constants once more before a freeze.
+- **`blood check` rejects a package that holds a symbolic link.** Corpora and indexes
+  therefore sit in `../corpora/` and are given by path.
+- **`blood` is not on the PATH of a non-login shell here**: `~/.blood/bin/blood`.
+- **Laptop conditions belong in the table.** The pass on battery was 9% slower at the median
+  than the one on mains (the load differed too, so that is not the battery alone); the load
+  average at the start of a step says much about the step before it. Record both with every
+  timing, and time the tools back to back.
+- **Do not start an untested job uncapped on a shared machine.** `delta` stopped answering on
+  28 December about 90 s after I started the first at-scale run of the new index and query
+  code there, uncapped, with several steps chained in one script. The cause was not
+  confirmed. Since then: a memory cap, the smallest corpus first, one process, and the
+  owner's go-ahead before anything is run there.

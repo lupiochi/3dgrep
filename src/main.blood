@@ -5,11 +5,11 @@
 /// and the package manifest grants neither, so no code path in this program can open a socket.
 namespace grep3d
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 /// Search protein structures for a 3D motif or ligand pocket, wherever and however it is placed.
 @derive(cli.Command)
-@cli.Command(name: "3dgrep", version: "0.2.0")
+@cli.Command(name: "3dgrep", version: "0.2.1")
 pub enum Cmd {
     @cli.Command(help: "Index a folder of mmCIF/PDB structures")
     Index {
@@ -40,7 +40,7 @@ pub enum Cmd {
         radius: f64,
         @cli.Command(help: "Cut the pocket around --ligand to this many residues, those in closest contact with the ligand (3 to 64)", default: "16")
         max_pocket_residues: u64,
-        @cli.Command(help: "Largest RMSD of a reported hit over the aligned atoms (see --atoms), in Å", default: "1.5")
+        @cli.Command(help: "Largest fit RMSD of a reported hit over the aligned atoms (see --atoms), in Å. The fit counts a side-chain tip further than 1.5 Å from its place for 1.5 Å, so a hit's rmsd, which counts every atom whole, may be above this; its fit_rmsd never is", default: "1.5")
         max_rmsd: f64,
         @cli.Command(help: "How far a CA-CA distance between matched residues may differ from the query, in Å", default: "1.25")
         tolerance: f64,
@@ -48,8 +48,14 @@ pub enum Cmd {
         group: bool,
         @cli.Command(help: "Smallest share of the motif's residues a hit must match, above 0 and at most 1 (default: 1 with --residues, 0.3 with --ligand)")
         coverage: Option<f64>,
-        @cli.Command(help: "Partial matches: strict (every residue) or auto (a motif of 4 or more residues may miss one, under a tighter RMSD limit; hits ranked by penalized RMSD). Not with --coverage")
+        @cli.Command(help: "Partial matches: auto (the default with --residues: all of 3 residues; 3 of 4 only at an E-value of 0.1 or less; 70% of a larger motif and never fewer than 4; under a tighter RMSD limit, hits ranked by penalized RMSD) or strict (every residue). Not with --coverage")
         partial: Option<str>,
+        @cli.Command(help: "Every residue of the motif must match: the same as --partial strict")
+        strict: bool,
+        @cli.Command(help: "Report hits up to an E-value of 10 instead of 1 (more true sites, more chance matches); --max-evalue overrides it")
+        sensitive: bool,
+        @cli.Command(help: "Verify far fewer structures (about an eighth of an index instead of half): look up a narrower range of pair geometries and ask that the residues of a match hold every pair between them. Several times faster on a large index; misses about one true site in twelve the default finds")
+        fast: bool,
         @cli.Command(help: "With --partial auto, what one unmatched residue adds to a hit's ranking RMSD, in Å (default 0.35)")
         miss_penalty: Option<f64>,
         @cli.Command(help: "Atoms superposed: func (CA, CB and the side chain's functional tip) or cacb (CA and CB alone)", default: "func")
@@ -60,11 +66,11 @@ pub enum Cmd {
         plddt_weight: bool,
         @cli.Command(help: "Never match a residue whose pLDDT (B-factor column) is below this, 0 to 100; for predicted models only", default: "0")
         min_plddt: u64,
-        @cli.Command(help: "Also report hinged matches in structures with no rigid one: the motif in two rigid pieces, or a rigid core with one residue swung away on its loop")
+        @cli.Command(help: "Also report hinged matches in structures with no rigid one: the motif in two rigid pieces")
         flexible: bool,
-        @cli.Command(help: "Report only hits with an E-value (matches this good expected by chance in the index) of at most this")
+        @cli.Command(help: "Report only hits with an E-value (matches this good expected by chance in the index) of at most this (default: 1 with --residues, none with --ligand; inf for no limit)")
         max_evalue: Option<f64>,
-        @cli.Command(help: "What E-values are calibrated on: mirror (the query's mirror image, searched alongside), fixed (a constant; twice as fast), even or odd (this search's hits in that half of the index, reporting the other half)", default: "mirror")
+        @cli.Command(help: "What E-values are calibrated on: mirror (the query's mirror image, searched alongside), fixed (a constant, the default; half the work), even or odd (this search's hits in that half of the index, reporting the other half)", default: "fixed")
         calibrate: str,
         @cli.Command(help: "Search for the mirror image of the motif: every hit is then a chance match")
         mirror: bool,
@@ -72,6 +78,8 @@ pub enum Cmd {
         pair_share: Option<f64>,
         @cli.Command(help: "Verify at most this many structures, the ones holding most of the motif first", default: "4000000")
         max_candidates: u64,
+        @cli.Command(help: "Benchmark knobs, name=value separated by commas: seed_cb, seed_ff, ff_share, angle_share, partial_share (numbers); partial_four, key_seeds, exhaustive (0 or 1)")
+        knobs: Option<str>,
         @cli.Command(help: "Report at most this many hits", default: "50")
         max_hits: u64,
         @cli.Command(help: "Order hits by evalue (fewest expected by chance), rmsd (residues matched, then RMSD) or score (how specific the match is)", default: "evalue")
@@ -199,6 +207,10 @@ pub struct QueryArgs {
     pub coverage: Option<f64> = .None,
     /// `strict`, `auto`, or `.None` for the default of the motif's kind (`set_partial`).
     pub partial: Option<str> = .None,
+    /// `--strict`, `--sensitive` and `--fast`.
+    pub strict: bool = false,
+    pub sensitive: bool = false,
+    pub fast: bool = false,
     pub miss_penalty: Option<f64> = .None,
     pub atoms: AlignAtoms = .Func,
     pub tip_weight: Option<f64> = .None,
@@ -207,8 +219,10 @@ pub struct QueryArgs {
     pub sort: SortBy = .Evalue,
     pub flexible: bool = false,
     pub max_evalue: Option<f64> = .None,
-    pub calibration: Calibration = .Mirror,
+    pub calibration: Calibration = .Fixed,
     pub mirror: bool = false,
+    /// Benchmark knobs (`set_knobs`).
+    pub knobs: Option<str> = .None,
     pub pair_share: Option<f64> = .None,
     /// `.None` for the default of `SearchOptions.new`.
     pub max_candidates: Option<u64> = .None,
@@ -229,7 +243,12 @@ pub fn search_options(args: QueryArgs) -> SearchOptions fails { QueryError } {
     opts.tolerance = args.tolerance
     opts.max_rmsd = args.max_rmsd
     opts.max_hits = args.max_hits
-    set_partial(mut opts, args.partial, args.coverage, args.ligand is .Some(_))?
+    let pocket = args.ligand is .Some(_)
+    if args.strict && (args.coverage is .Some(_) || args.partial is .Some(_)) {
+        fail QueryError { why: "--strict is --partial strict: give it without --partial and --coverage" }
+    }
+    let how: Option<str> = if args.strict { .Some("strict") } else if args.partial is .Some(named) { .Some(named.clone()) } else { .None }
+    set_partial(mut opts, how, args.coverage, pocket)?
     opts.atoms = args.atoms
     opts.plddt_weight = args.plddt_weight
     opts.min_plddt = plddt_floor(args.min_plddt)?
@@ -239,9 +258,11 @@ pub fn search_options(args: QueryArgs) -> SearchOptions fails { QueryError } {
     opts.flexible = args.flexible
     opts.calibration = args.calibration
     opts.mirror = args.mirror
-    if args.max_evalue is .Some(most) { opts.max_evalue = most }
+    set_evalue_limit(mut opts, args.max_evalue, if args.sensitive { SENSITIVE_MAX_EVALUE } else { DEFAULT_MAX_EVALUE }, pocket)
+    if args.fast { set_fast(mut opts) }
     if args.pair_share is .Some(share) { opts.pair_share = share }
     if args.max_candidates is .Some(most) { opts.max_seeds = most }
+    if args.knobs is .Some(text) { set_knobs(mut opts, text)? }
     opts
 }
 
@@ -256,7 +277,7 @@ pub fn motif_source(args: QueryArgs) -> MotifSource fails { CliError } {
 }
 
 /// `3dgrep query`: reads the motif from its structure file and searches the index.
-pub fn exec_query(args: QueryArgs) -> QueryRun needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+pub fn exec_query(args: QueryArgs) -> QueryRun needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let source = motif_source(args)?
     let query = try { load_motif(args.structure, source)? } catch {
         StoreError { path, why } => fail CliError { why: "$path: $why" },
@@ -266,7 +287,7 @@ pub fn exec_query(args: QueryArgs) -> QueryRun needs { std.sys.Fs, std.sys.Clock
         QueryError { why } => fail CliError { why },
     }
     let started = std.sys.Clock.now()
-    let report = try { search_index_file(args.index, query, opts)? } catch {
+    let report = try { search_index_file_parallel(args.index, query, opts)? } catch {
         StoreError { path, why } => fail CliError { why: "$path: $why" },
         IndexError { why } => fail CliError { why: "${args.index}: $why" },
         QueryError { why } => fail CliError { why },
@@ -388,7 +409,7 @@ pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
                 .Err(e) => print_error(e.why),
             }
         },
-        .Query { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, coverage, partial, miss_penalty, atoms, tip_weight, plddt_weight, min_plddt, flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, max_hits, sort, json, tui } => {
+        .Query { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, coverage, partial, strict, sensitive, fast, miss_penalty, atoms, tip_weight, plddt_weight, min_plddt, flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, knobs, max_hits, sort, json, tui } => {
             if json && tui { return print_error("--json and --tui cannot be combined") }
             let order = match try sort_named(sort) {
                 .Ok(by) => by,
@@ -403,7 +424,7 @@ pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
                 .Err(e) => return print_error(e.why),
             }
             let query_path = structure.clone()
-            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, max_hits, coverage, partial, miss_penalty, atoms: aligned, tip_weight, plddt_weight, min_plddt, sort: order, flexible, max_evalue, calibration, mirror, pair_share, max_candidates: .Some(max_candidates) })
+            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, max_hits, coverage, partial, strict, sensitive, fast, miss_penalty, atoms: aligned, tip_weight, plddt_weight, min_plddt, sort: order, flexible, max_evalue, calibration, mirror, pair_share, max_candidates: .Some(max_candidates), knobs })
             match done {
                 .Err(e) => print_error(e.why),
                 .Ok(found) => {

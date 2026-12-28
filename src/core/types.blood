@@ -125,11 +125,18 @@ pub const TYPE_CODES: u64 = 27
 /// One-letter codes by amino-acid index, `X` last.
 pub const AA_LETTERS: str = "ACDEFGHIKLMNPQRSTVWYX"
 
-/// The amino-acid index of a three-letter residue name. Selenomethionine and selenocysteine
+/// The amino-acid index of a three-letter residue name. Selenomethionine, selenocysteine and
+/// the commonest modified residues of active sites (oxidized cysteines, the lysine that holds
+/// pyridoxal phosphate or a carboxyl group, phosphorylated serine, threonine and tyrosine)
 /// count as their parents; everything unrecognized is `AA_UNKNOWN`.
 pub fn aa_index(name: str) -> u8 {
     if name == "ALA" { return 0 }
     if name == "CYS" || name == "SEC" { return 1 }
+    if name == "CSO" || name == "CSX" || name == "OCS" || name == "CSD" || name == "CME" || name == "CSS" || name == "SCY" { return 1 }
+    if name == "LLP" || name == "KCX" || name == "MLY" || name == "ALY" { return 8 }
+    if name == "SEP" { return 15 }
+    if name == "TPO" { return 16 }
+    if name == "PTR" { return 19 }
     if name == "ASP" { return 2 }
     if name == "GLU" { return 3 }
     if name == "PHE" { return 4 }
@@ -363,15 +370,24 @@ pub struct MotifHit {
     pub source: str = "",
     /// RMSD in Å after optimal proper-rotation superposition, over the atoms the search aligned:
     /// CA, CB and functional tip with their weights (`AlignAtoms.Func`), or CA and CB alone.
+    /// Every atom counts for its whole distance: this is the plain least-squares RMSD of the
+    /// matched residues, and it may be above the search's RMSD limit, which `fit_rmsd` is
+    /// held to.
     pub rmsd: f64,
+    /// What the RMSD limit, the ranking and the E-value go by: the RMSD of a superposition
+    /// made without the tips that sit further than the tip cap from where it puts them, each
+    /// tip counted for its distance or the cap (1.5 Å), whichever is less. Equal to `rmsd`
+    /// when no tip is that far off, or when the search caps none.
+    pub fit_rmsd: f64 = 0.0,
     /// CA+CB RMSD in Å of the same residue pairs under their own best CA+CB superposition.
     pub cacb_rmsd: f64 = 0.0,
-    /// What hits are ranked by when partial matches are calibrated (`Partial.Auto`): `rmsd` plus
-    /// a penalty for every query residue left unmatched. Equal to `rmsd` for a full match.
+    /// What hits are ranked by when partial matches are calibrated (`Partial.Auto`): `fit_rmsd`
+    /// plus a penalty for every query residue left unmatched. Equal to `fit_rmsd` for a full
+    /// match.
     pub eff_rmsd: f64 = 0.0,
     /// How many residues the query has.
     pub query_residues: u64 = 0,
-    /// Largest single-atom deviation in Å after superposition.
+    /// Largest single-atom deviation in Å after the superposition `rmsd` is of.
     pub max_dist_dev: f64,
     /// Share of the query's residues matched with the same amino acid.
     pub seq_identity: f64,
@@ -388,12 +404,31 @@ pub struct MotifHit {
     /// what hits are ranked by. Smaller is better; 1 means one such hit is expected at random.
     pub evalue: f64 = 0.0,
     /// How the match superposes: `rigid` as one body, `two_lobe` as two bodies joined by a
-    /// hinge, `tethered` as one body plus a single residue on a mobile loop.
+    /// hinge.
     pub match_mode: str = "rigid",
     /// For a match that is not rigid, how far the hinge moves the second body, in Å, and by
     /// what angle it turns it, in degrees. Both 0 for a rigid match.
     pub hinge_shift: f64 = 0.0,
     pub hinge_deg: f64 = 0.0,
+    /// How many of the matched query pairs sit under one of their looked-up keys in the hit
+    /// (distances, cone angles and handedness all agree), and their summed `specificity`.
+    pub kept_pairs: u64 = 0,
+    pub kept_idf: f64 = 0.0,
+    /// The rarest spanning tree of query pairs over the matched residues: the summed
+    /// `specificity` of its pairs' exact keys in the index, and how many pairs it has.
+    pub tree_idf: f64 = 0.0,
+    pub tree_edges: u64 = 0,
+    /// The matched pairs whose tips touch in the query, and the root mean square of how far
+    /// their tip-tip distances are off in the hit, in Å.
+    pub contacts: u64 = 0,
+    pub contact_dev: f64 = 0.0,
+    /// The largest deviation of a functional tip after superposition, in Å.
+    pub tip_max: f64 = 0.0,
+    /// What the E-value was worked out from: the logarithm of the placements one structure
+    /// offers by chance, and the degrees of freedom and the points of the fit.
+    pub ln_trials: f64 = 0.0,
+    pub fit_nu: f64 = 0.0,
+    pub fit_points: f64 = 0.0,
     /// How many residues the hit's structure holds in the index.
     pub target_residues: u64 = 0,
     /// `idf` held against the structure's size and the fit: `hit_score`. Higher is better.

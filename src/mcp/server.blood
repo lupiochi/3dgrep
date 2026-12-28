@@ -153,17 +153,17 @@ priv const SEARCH_MOTIF_SCHEMA: str = r#"{
   "properties": {
     "structure": { "type": "string", "description": "Path of the mmCIF or PDB file holding the query motif" },
     "residues": { "type": "string", "description": "Residues of the motif as CHAIN:[NAME]NUMBER, comma separated, for example A:HIS57,A:ASP102,A:SER195" },
-    "max_rmsd": { "type": "number", "description": "Largest RMSD of a reported hit over the aligned atoms in angstrom (default 1.5)" },
+    "max_rmsd": { "type": "number", "description": "Largest fit_rmsd of a reported hit over the aligned atoms in angstrom (default 1.5). fit_rmsd counts a side-chain tip further than 1.5 from its place for 1.5; a hit's rmsd counts every atom whole and may be above this limit" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25, which reaches convergently evolved sites; lower it for stricter matches)" },
     "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the motif's residues a hit must match (default 1: all of them). Below 1, hits list only the residues they matched, most matched first" },
-    "partial": { "type": "string", "enum": ["strict", "auto"], "description": "strict: every residue must match. auto: a motif of 4 or more residues may also match with one residue missing, under a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). Not together with coverage" },
+    "partial": { "type": "string", "enum": ["strict", "auto"], "description": "auto (the default for named residues): all of 3 residues; 3 of 4 only at an evalue of 0.1 or less; 70% of a larger motif and never fewer than 4; a match with residues missing is held to a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). strict: every residue must match. Not together with coverage" },
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain, which tells a side chain pointing into the site from one pointing away) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the indexed structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_plddt": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Never match a residue of an indexed structure whose pLDDT (B-factor column) is below this (default 0: match every residue). 50 removes matches that run through disordered stretches of AlphaFold models; for an index of predicted models only" },
     "sort": { "type": "string", "enum": ["evalue", "rmsd", "score"], "description": "Order of the hits: evalue (default: fewest matches this good expected by chance in the index), rmsd (most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue pairs are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
-    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe), or a rigid core with one residue swung away on its own loop (match_mode tethered). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
-    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01" },
+    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
+    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01. Named residues are searched at 1 unless this says otherwise; a ligand pocket has no limit" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "residues"],
@@ -177,17 +177,17 @@ priv const SEARCH_POCKET_SCHEMA: str = r#"{
     "ligand": { "type": "string", "description": "HET code of the ligand, for example BEN" },
     "radius": { "type": "number", "description": "Residues with an atom within this many angstrom of the ligand form the pocket (default 5.0)" },
     "max_pocket_residues": { "type": "integer", "minimum": 3, "maximum": 64, "description": "Cut the pocket to this many residues, those in closest contact with the ligand, polar and aromatic contacts first (default 16)" },
-    "max_rmsd": { "type": "number", "description": "Largest RMSD of a reported hit over the aligned atoms in angstrom (default 1.5)" },
+    "max_rmsd": { "type": "number", "description": "Largest fit_rmsd of a reported hit over the aligned atoms in angstrom (default 1.5). fit_rmsd counts a side-chain tip further than 1.5 from its place for 1.5; a hit's rmsd counts every atom whole and may be above this limit" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25)" },
     "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the pocket's residues a hit must match (default 0.3: related proteins share part of a pocket, not all of it; 1 asks for the whole pocket). Hits list only the residues they matched, most matched first" },
-    "partial": { "type": "string", "enum": ["strict", "auto"], "description": "strict: every residue must match. auto: a motif of 4 or more residues may also match with one residue missing, under a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). Not together with coverage" },
+    "partial": { "type": "string", "enum": ["strict", "auto"], "description": "auto (the default for named residues): all of 3 residues; 3 of 4 only at an evalue of 0.1 or less; 70% of a larger motif and never fewer than 4; a match with residues missing is held to a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). strict: every residue must match. Not together with coverage" },
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain, which tells a side chain pointing into the site from one pointing away) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the indexed structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_plddt": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Never match a residue of an indexed structure whose pLDDT (B-factor column) is below this (default 0: match every residue). 50 removes matches that run through disordered stretches of AlphaFold models; for an index of predicted models only" },
     "sort": { "type": "string", "enum": ["evalue", "rmsd", "score"], "description": "Order of the hits: evalue (default: fewest matches this good expected by chance in the index), rmsd (most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue pairs are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
-    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe), or a rigid core with one residue swung away on its own loop (match_mode tethered). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
-    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01" },
+    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
+    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01. Named residues are searched at 1 unless this says otherwise; a ligand pocket has no limit" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "ligand"],
@@ -310,7 +310,7 @@ priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Optio
     if ask.min_plddt is .Some(floor) { opts.min_plddt = plddt_floor(floor)? }
     if sort is .Some(name) { opts.sort = sort_named(name)? }
     if ask.flexible is .Some(on) { opts.flexible = on }
-    if ask.max_evalue is .Some(most) { opts.max_evalue = most }
+    set_evalue_limit(mut opts, ask.max_evalue, DEFAULT_MAX_EVALUE, ask.pocket)
     if max_rmsd is .Some(x) { opts.max_rmsd = x }
     if tolerance is .Some(x) { opts.tolerance = x }
     if group is .Some(on) && on { opts.mode = .Group }

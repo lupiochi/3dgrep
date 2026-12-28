@@ -413,7 +413,7 @@ test "mmcif: a real AlphaFold model's pLDDT is read from B_iso_or_equiv, and rea
     let view = IndexView.open(image.view_of())?
     let sites: Vec<Site> = []
     let tips: Vec<Tip> = []
-    view.load_structure(0, mut sites, mut tips)?
+    stored_structure(view, 0, mut sites, mut tips)?
     assert tips.len() == 5
     assert tips[0].plddt == 58.0 && tips[1].plddt == 56.0 && tips[2].plddt == 59.0 && tips[3].plddt == 94.0 && tips[4].plddt == 54.0
     // Which is what confidence weighting sees: the helix residue counts for more than the tails.

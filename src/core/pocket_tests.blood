@@ -303,9 +303,12 @@ test "metal: a zinc site read from files is indexed and found with its ion, and 
         // Four residues in each file, and an ion in two of them.
         assert built.contains("indexed 3 structures (14 residues")
 
+        // Every residue asked for (`--strict`): as a query comes, a site of four may match as
+        // three, and the three amino acids are in every file.
         let args = cli_query_args(.Some("A:1,A:2,A:3,A:ZN201"), .None)
         args.sort = .Rmsd
         args.calibration = .Fixed
+        args.strict = true
         let found = exec_query(args)?
         assert found.query.residues.len() == 4 && found.query.residues[3].aa == 20
         assert found.report.hits.len() == 1
@@ -314,6 +317,7 @@ test "metal: a zinc site read from files is indexed and found with its ion, and 
         assert matched_label(hit, "A:ZN201")
 
         // Three of the four are in every file: the two without the zinc match on the residues.
+        args.strict = false
         args.coverage = .Some(0.75)
         let loose = exec_query(args)?
         assert loose.report.hits[0].structure_id == "zinc" && loose.report.hits[0].matches.len() == 4

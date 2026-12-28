@@ -83,6 +83,14 @@ pub enum MatchMode {
 /// True when a residue of type `have` can stand for a query residue of type `want`: the same
 /// type, or under `.Group` two amino acids of one physicochemical group. A metal only ever
 /// matches the same metal.
+/// Whether a residue of type `have` is a conservative stand-in for one of type `want`: serine
+/// and threonine, aspartate and glutamate, lysine and arginine, each for the other.
+pub fn conservative(want: u8, have: u8) -> bool {
+    let a = if want < have { want } else { have }
+    let b = if want < have { have } else { want }
+    (a == 15 && b == 16) || (a == 2 && b == 3) || (a == 8 && b == 14)
+}
+
 pub fn type_matches(mode: MatchMode, want: u8, have: u8) -> bool {
     if want == have { return true }
     mode == .Group && want < 20 && have < 20 && aa_group(want) == aa_group(have)
@@ -283,6 +291,33 @@ pub struct ProbeSlack {
     /// How far an atom may move, in Å: what the windows on the two cone angles and on the
     /// dihedral are worked out from, each over its own lever arm.
     pub atom: f64,
+    /// How much further the tip of the first and of the second residue may move, in Å: a side
+    /// chain in another rotamer carries its tip away while CA and CB stay put (`tip_flex`).
+    pub tip_u: f64 = 0.0,
+    pub tip_v: f64 = 0.0,
+    /// When above zero, the lookup is an ellipsoid inside the box of slacks, of this radius: a
+    /// bucket is looked up only when the squares of how far it lies from the query pair on each
+    /// of the five axes, each as a share of that axis's slack, sum to no more than the radius
+    /// squared. A stored pair at the edge of every slack at once is then not found: the atoms
+    /// that would take it to the end of one axis cannot take it to the end of all the others.
+    pub reach: f64 = 0.0,
+}
+
+/// The same slack for the pair looked up from the other end.
+pub fn ProbeSlack.swapped(s: ProbeSlack) -> ProbeSlack {
+    ProbeSlack { tip_u: s.tip_v, tip_v: s.tip_u, ..s }
+}
+
+/// How freely the functional tip of a residue of type `aa` moves when its side chain takes
+/// another rotamer, as a share of the rotamer slack: all of it for the long side chains with
+/// two torsions or more between CB and the tip (Arg, Lys, Glu, Gln, Met, His, Leu, Phe, Tyr,
+/// Trp), `short` for the other side chains with a tip (Asp, Asn, Ile, Ser, Thr, Cys, Val), and
+/// nothing for glycine, alanine, proline, a metal and an unknown residue (no tip, or one that
+/// is part of the backbone ring).
+pub fn tip_flex(aa: u8, short: f64) -> f64 {
+    if aa == 0 || aa == 5 || aa == 12 || aa >= 20 { return 0.0 }
+    if aa == 3 || aa == 4 || aa == 6 || aa == 8 || aa == 9 || aa == 10 || aa == 13 || aa == 14 || aa == 18 || aa == 19 { return 1.0 }
+    if short > 0.0 { short } else { 0.0 }
 }
 
 /// What is looked up for one order of a query pair: an inclusive range of bins on each of the
@@ -298,6 +333,114 @@ pub struct PairProbe {
     pub cv_lo: u8,
     pub cv_hi: u8,
     pub tau: u16,
+    /// The ellipsoid the box is cut down to (`ProbeSlack.reach`): its radius squared, 0 for
+    /// the whole box. Then, for each axis, where the query pair is and how far a stored pair
+    /// may be from it: the two distances in Å, the two cone angles and the dihedral in
+    /// radians. An axis that is free has a slack of `AXIS_FREE`. Single precision: a probe is
+    /// copied around, and the cut is no finer than that.
+    pub limit: f32 = 0.0,
+    pub at_ff: f32 = 0.0,
+    pub at_ca: f32 = 0.0,
+    pub at_u: f32 = 0.0,
+    pub at_v: f32 = 0.0,
+    pub at_tau: f32 = 0.0,
+    pub by_ff: f32 = 0.0,
+    pub by_ca: f32 = 0.0,
+    pub by_u: f32 = 0.0,
+    pub by_v: f32 = 0.0,
+    pub by_tau: f32 = 0.0,
+    /// The dihedral bins that cost nothing: the guard, and every bin when the dihedral is free.
+    pub free_tau: u16 = 0,
+}
+
+/// The slack of an axis on which a stored pair may be anywhere.
+priv const AXIS_FREE: f64 = 1.0e30
+
+/// What is lost to rounding when the shares of the five axes are summed, and how far outside
+/// a bin (in Å or radians) rounding alone can put a value that is inside it.
+priv const LIMIT_SLACK: f64 = 1.0e-6
+priv const EDGE_SLACK: f64 = 1.0e-5
+
+/// Where the bin `b` of a tip-tip distance starts, in Å; `AXIS_FREE` past the last bin.
+priv fn ff_bin_floor(b: u64) -> f64 {
+    if b == 0 { return 0.0 }
+    if b <= 12 { return 1.8 + 0.35 * (b - 1).to_f64() }
+    if b <= 19 { return 6.0 + 0.6 * (b - 13).to_f64() }
+    if b <= 25 { return 10.2 + 1.05 * (b - 20).to_f64() }
+    if b <= 31 { return 16.5 + 2.0 * (b - 26).to_f64() }
+    AXIS_FREE
+}
+
+/// Where the bin `b` of a CA-CA distance starts, in Å; `AXIS_FREE` past the last bin.
+priv fn dca_bin_floor(b: u64) -> f64 {
+    if b == 0 { return 0.0 }
+    if b <= 7 { return 2.5 + 2.0 * b.to_f64() }
+    AXIS_FREE
+}
+
+/// How far `at` lies outside `lo..hi` as a share of the slack `by`, squared.
+priv fn outside(at: f64, lo: f64, hi: f64, by: f64) -> f64 {
+    let off = if at < lo { lo - at } else if at > hi { at - hi } else { 0.0 }
+    if !(off > EDGE_SLACK) { return 0.0 }
+    if !(by > 0.0) { return AXIS_FREE }
+    let share = off / by
+    share * share
+}
+
+/// How far the angle `at` lies outside bin `b` of a cone cosine, as `outside` has it.
+priv fn cone_outside(at: f64, b: u64, by: f64) -> f64 {
+    let low = std.f64.acos(std.num.clamp(-1.0 + 0.25 * (b + 1).to_f64(), -1.0, 1.0))
+    let high = std.f64.acos(std.num.clamp(-1.0 + 0.25 * b.to_f64(), -1.0, 1.0))
+    outside(at, low, high, by)
+}
+
+/// The share of the ellipsoid that bin `ff` of the tip-tip distance uses up; 0 for a box.
+pub fn PairProbe.ff_cost(p: PairProbe, ff: u64) -> f64 {
+    if !(p.limit > 0.0) { return 0.0 }
+    outside(p.at_ff.to_f64(), ff_bin_floor(ff), ff_bin_floor(ff + 1), p.by_ff.to_f64())
+}
+
+/// The share of the ellipsoid that bin `ca` of the CA-CA distance uses up; 0 for a box.
+pub fn PairProbe.ca_cost(p: PairProbe, ca: u64) -> f64 {
+    if !(p.limit > 0.0) { return 0.0 }
+    outside(p.at_ca.to_f64(), dca_bin_floor(ca), dca_bin_floor(ca + 1), p.by_ca.to_f64())
+}
+
+/// The share of the ellipsoid that bin `cu` of the first cone uses up; 0 for a box.
+pub fn PairProbe.cu_cost(p: PairProbe, cu: u64) -> f64 {
+    if !(p.limit > 0.0) || !(p.by_u.to_f64() < 0.5 * AXIS_FREE) { return 0.0 }
+    cone_outside(p.at_u.to_f64(), cu, p.by_u.to_f64())
+}
+
+/// The share of the ellipsoid that bin `cv` of the second cone uses up; 0 for a box.
+pub fn PairProbe.cv_cost(p: PairProbe, cv: u64) -> f64 {
+    if !(p.limit > 0.0) || !(p.by_v.to_f64() < 0.5 * AXIS_FREE) { return 0.0 }
+    cone_outside(p.at_v.to_f64(), cv, p.by_v.to_f64())
+}
+
+/// True when buckets that have used up `spent` of the ellipsoid on some axes lie outside it
+/// whatever the other axes say.
+pub fn PairProbe.over(p: PairProbe, spent: f64) -> bool { p.limit > 0.0 && spent > p.limit.to_f64() + LIMIT_SLACK }
+
+/// The dihedral bins of the probe, as a bit mask, that are still inside the ellipsoid in a
+/// cell that has used up `spent` of it on the other four axes.
+pub fn PairProbe.tau_fit(p: PairProbe, spent: f64) -> u64 {
+    let all = p.tau.to_u64()
+    if !(p.limit > 0.0) { return all }
+    if p.over(spent) { return 0 }
+    let free = p.free_tau.to_u64()
+    let out: u64 = 0
+    for b in 0..TAU_BINS {
+        if (all >> b) & 1 == 0 { continue }
+        if (free >> b) & 1 == 0 {
+            // Around the circle: from the middle of the bin, less half a bin.
+            let middle = (b.to_f64() + 0.5) * TAU_BIN_RAD - std.f64.PI
+            let off = wrap_angle(p.at_tau.to_f64() - middle).abs() - 0.5 * TAU_BIN_RAD
+            if p.over(spent + outside(off, -AXIS_FREE, 0.0, p.by_tau.to_f64())) { continue }
+        }
+        out = out | (1 << b)
+    }
+    out
 }
 
 /// The cosine after the angle moves by `by` radians: `toward` 1 gives the largest cosine the
@@ -320,17 +463,23 @@ priv fn turn_of(change: f64, arm: f64) -> f64 {
 /// `slack`: `slack.ff` and `slack.ca` on the two distances, and on the angles what atoms moved
 /// by `slack.atom` can do over the arms involved.
 pub fn pair_probe(g: PairGeom, slack: ProbeSlack) -> PairProbe {
-    // Each of CA -> F and F -> F has an atom at either end, so changes by up to twice the slack.
-    let shift = 2.0 * slack.atom
-    let turn_u = std.num.min(turn_of(shift, g.arm_u) + turn_of(shift, g.dff), std.f64.PI)
-    let turn_v = std.num.min(turn_of(shift, g.arm_v) + turn_of(shift, g.dff), std.f64.PI)
+    // Each of CA -> F and F -> F has an atom at either end, so changes by up to twice the slack,
+    // and by what a tip at one of its ends may move on top of that.
+    let shift_u = 2.0 * slack.atom + slack.tip_u
+    let shift_v = 2.0 * slack.atom + slack.tip_v
+    let shift_ff = 2.0 * slack.atom + slack.tip_u + slack.tip_v
+    let turn_u = std.num.min(turn_of(shift_u, g.arm_u) + turn_of(shift_ff, g.dff), std.f64.PI)
+    let turn_v = std.num.min(turn_of(shift_v, g.arm_v) + turn_of(shift_ff, g.dff), std.f64.PI)
     let cu_lo = if g.cone_u { cos_bin(cos_moved(g.cos_u, turn_u, -1.0)) } else { 0 }
     let cu_hi = if g.cone_u { cos_bin(cos_moved(g.cos_u, turn_u, 1.0)) } else { 0 }
     let cv_lo = if g.cone_v { cos_bin(cos_moved(g.cos_v, turn_v, -1.0)) } else { 0 }
     let cv_hi = if g.cone_v { cos_bin(cos_moved(g.cos_v, turn_v, 1.0)) } else { 0 }
     let tau: u64 = 0
+    let free_tau: u64 = 0
+    let by_tau = AXIS_FREE
     if !g.cone_u || !g.cone_v {
         tau = 1 << TAU_GUARD
+        free_tau = tau
     } else {
         // The sine each cone can reach: the guard is on when either may fall below the limit,
         // the dihedral bins when both may stay above it.
@@ -338,18 +487,24 @@ pub fn pair_probe(g: PairGeom, slack: ProbeSlack) -> PairProbe {
         let low_v = std.f64.sin(std.num.max(std.f64.acos(g.cos_v.abs()) - turn_v, 0.0))
         let high_u = std.f64.sin(std.num.min(std.f64.acos(g.cos_u.abs()) + turn_u, std.f64.PI / 2.0))
         let high_v = std.f64.sin(std.num.min(std.f64.acos(g.cos_v.abs()) + turn_v, std.f64.PI / 2.0))
-        if low_u < TAU_MIN_SIN || low_v < TAU_MIN_SIN || !g.tau_ok { tau = 1 << TAU_GUARD }
+        if low_u < TAU_MIN_SIN || low_v < TAU_MIN_SIN || !g.tau_ok {
+            tau = 1 << TAU_GUARD
+            free_tau = tau
+        }
         if high_u >= TAU_MIN_SIN && high_v >= TAU_MIN_SIN {
             // The dihedral is the angle between the normals of the planes (CA_u, F_u, F_v)
             // and (F_u, F_v, CA_v). A normal is a cross product of two of the vectors above;
-            // when each changes by `shift` it changes by at most the first sum below, against
-            // a length of arm times F-F distance times the sine of the cone.
-            let moved_u = shift * (g.dff + g.arm_u + shift)
-            let moved_v = shift * (g.dff + g.arm_v + shift)
+            // when the arm changes by `a` and the F-F vector by `f` it changes by at most
+            // `a |F-F| + |arm| f + a f`, against a length of arm times F-F distance times the
+            // sine of the cone.
+            let moved_u = shift_u * g.dff + g.arm_u * shift_ff + shift_u * shift_ff
+            let moved_v = shift_v * g.dff + g.arm_v * shift_ff + shift_v * shift_ff
             let swing = if g.tau_ok { turn_of(moved_u, g.arm_u * g.dff * g.sin_u) + turn_of(moved_v, g.arm_v * g.dff * g.sin_v) } else { std.f64.PI }
             if !(swing < std.f64.PI - TAU_BIN_RAD) {
                 tau = tau | ((1 << TAU_BINS) - 1)
+                free_tau = tau
             } else {
+                by_tau = swing
                 // Walk the bins from the lowest angle to the highest, around the circle.
                 let first = tau_bin(wrap_angle(g.tau - swing))
                 let last = tau_bin(wrap_angle(g.tau + swing))
@@ -363,8 +518,8 @@ pub fn pair_probe(g: PairGeom, slack: ProbeSlack) -> PairProbe {
         }
     }
     PairProbe {
-        ff_lo: ff_bin(g.dff - slack.ff).to_u8(),
-        ff_hi: ff_bin(g.dff + slack.ff).to_u8(),
+        ff_lo: ff_bin(g.dff - slack.ff - slack.tip_u - slack.tip_v).to_u8(),
+        ff_hi: ff_bin(g.dff + slack.ff + slack.tip_u + slack.tip_v).to_u8(),
         ca_lo: dca_bin(g.dca - slack.ca).to_u8(),
         ca_hi: dca_bin(g.dca + slack.ca).to_u8(),
         cu_lo: cu_lo.to_u8(),
@@ -372,6 +527,18 @@ pub fn pair_probe(g: PairGeom, slack: ProbeSlack) -> PairProbe {
         cv_lo: cv_lo.to_u8(),
         cv_hi: cv_hi.to_u8(),
         tau: tau.to_u16(),
+        limit: (if slack.reach > 0.0 { slack.reach * slack.reach } else { 0.0 }).to_f32(),
+        at_ff: g.dff.to_f32(),
+        at_ca: g.dca.to_f32(),
+        at_u: std.f64.acos(std.num.clamp(g.cos_u, -1.0, 1.0)).to_f32(),
+        at_v: std.f64.acos(std.num.clamp(g.cos_v, -1.0, 1.0)).to_f32(),
+        at_tau: g.tau.to_f32(),
+        by_ff: (slack.ff + slack.tip_u + slack.tip_v).to_f32(),
+        by_ca: slack.ca.to_f32(),
+        by_u: (if g.cone_u && turn_u < std.f64.PI { turn_u } else { AXIS_FREE }).to_f32(),
+        by_v: (if g.cone_v && turn_v < std.f64.PI { turn_v } else { AXIS_FREE }).to_f32(),
+        by_tau: by_tau.to_f32(),
+        free_tau: free_tau.to_u16(),
     }
 }
 
@@ -386,7 +553,7 @@ priv fn wrap_angle(a: f64) -> f64 {
 
 /// The probe for the same pair looked up from the other end.
 pub fn PairProbe.swapped(p: PairProbe) -> PairProbe {
-    PairProbe { cu_lo: p.cv_lo, cu_hi: p.cv_hi, cv_lo: p.cu_lo, cv_hi: p.cu_hi, ..p }
+    PairProbe { cu_lo: p.cv_lo, cu_hi: p.cv_hi, cv_lo: p.cu_lo, cv_hi: p.cu_hi, at_u: p.at_v, at_v: p.at_u, by_u: p.by_v, by_v: p.by_u, ..p }
 }
 
 /// True when `key` (of the pair id the probe is used with) is one of the probe's buckets.
@@ -396,13 +563,34 @@ pub fn PairProbe.admits(p: PairProbe, key: PairKey) -> bool {
     let ca = (bits >> 10) & 7
     let cu = (bits >> 7) & 7
     let cv = (bits >> 4) & 7
-    ff >= p.ff_lo.to_u64() && ff <= p.ff_hi.to_u64() && ca >= p.ca_lo.to_u64() && ca <= p.ca_hi.to_u64()
+    let boxed = ff >= p.ff_lo.to_u64() && ff <= p.ff_hi.to_u64() && ca >= p.ca_lo.to_u64() && ca <= p.ca_hi.to_u64()
         && cu >= p.cu_lo.to_u64() && cu <= p.cu_hi.to_u64() && cv >= p.cv_lo.to_u64() && cv <= p.cv_hi.to_u64()
         && (p.tau.to_u64() >> (bits & 15)) & 1 == 1
+    if !boxed || !(p.limit > 0.0) { return boxed }
+    (p.tau_fit(p.ff_cost(ff) + p.ca_cost(ca) + p.cu_cost(cu) + p.cv_cost(cv)) >> (bits & 15)) & 1 == 1
 }
 
 /// How many keys the probe names.
 pub fn PairProbe.count(p: PairProbe) -> u64 {
+    if p.limit > 0.0 {
+        let named: u64 = 0
+        for ff in p.ff_lo.to_u64()..(p.ff_hi.to_u64() + 1) {
+            let on_ff = p.ff_cost(ff)
+            if p.over(on_ff) { continue }
+            for ca in p.ca_lo.to_u64()..(p.ca_hi.to_u64() + 1) {
+                let on_ca = on_ff + p.ca_cost(ca)
+                if p.over(on_ca) { continue }
+                for cu in p.cu_lo.to_u64()..(p.cu_hi.to_u64() + 1) {
+                    let on_cu = on_ca + p.cu_cost(cu)
+                    if p.over(on_cu) { continue }
+                    for cv in p.cv_lo.to_u64()..(p.cv_hi.to_u64() + 1) {
+                        named += std.u64.popcount(p.tau_fit(on_cu + p.cv_cost(cv)))
+                    }
+                }
+            }
+        }
+        return named
+    }
     (p.ff_hi - p.ff_lo + 1).to_u64() * (p.ca_hi - p.ca_lo + 1).to_u64() * (p.cu_hi - p.cu_lo + 1).to_u64() * (p.cv_hi - p.cv_lo + 1).to_u64() * std.u64.popcount(p.tau.to_u64())
 }
 
@@ -424,7 +612,7 @@ pub struct PairLookup {
 /// class.
 pub fn pair_lookups(mode: MatchMode, ta: u8, tb: u8, g: PairGeom, slack: ProbeSlack, mut out: Vec<PairLookup>) {
     let forward = pair_probe(g, slack)
-    let backward = pair_probe(g.swapped(), slack)
+    let backward = pair_probe(g.swapped(), slack.swapped())
     // Two cones whose cosine ranges overlap can come either way round in a stored pair.
     let tied = forward.cu_lo <= forward.cv_hi && forward.cv_lo <= forward.cu_hi
     let first_low = g.cos_u <= g.cos_v

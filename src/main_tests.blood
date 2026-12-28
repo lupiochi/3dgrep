@@ -24,8 +24,12 @@ test "cli: index parses with its defaults and with every option" {
     // The default of the flag is the default of the build, and the flag scales both limits.
     let usual = BuildLimits.for_key_memory(512)
     assert usual.spill_keys == DEFAULT_SPILL_KEYS && usual.group_bytes == DEFAULT_GROUP_BYTES
-    assert usual.batch_files == DEFAULT_BATCH_FILES
-    assert BuildLimits.for_key_memory(1).spill_keys == 262_144
+    assert usual.batch_files == DEFAULT_BATCH_FILES && usual.batch_bytes == DEFAULT_BATCH_BYTES
+    // A small limit is a small build: fewer keys held, fewer read back, fewer files read at once.
+    let least = BuildLimits.for_key_memory(1)
+    assert least.spill_keys == 262_144 && least.group_bytes == 1_048_576 && least.batch_bytes == 1_048_576
+    assert BuildLimits.for_key_memory(64).batch_bytes == DEFAULT_BATCH_BYTES
+    assert BuildLimits.for_key_memory(63).batch_bytes == 63 * 1_048_576
 }
 
 test "cli: query parses with its defaults and with every option" {
@@ -59,12 +63,12 @@ test "cli: query parses with its defaults and with every option" {
     assert viewer is .Query { tui, sort, .. } && tui && sort == "evalue"
     // What a v2 search adds: hinged matches, E-values and what they are calibrated on, and how
     // much of the motif the index must hold before a structure is verified.
-    assert viewer is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, .. } && !flexible && max_evalue is .None && calibrate == "mirror" && !mirror && pair_share is .None && max_candidates == 4_000_000
+    assert viewer is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, .. } && !flexible && max_evalue is .None && calibrate == "fixed" && !mirror && pair_share is .None && max_candidates == 4_000_000
     let hinged = cli.parse<Cmd>([
-        "query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--flexible", "--max-evalue", "0.1", "--calibrate", "fixed",
+        "query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--flexible", "--max-evalue", "0.1", "--calibrate", "mirror",
         "--mirror", "--pair-share", "0.8", "--max-candidates", "100", "--sort", "rmsd",
     ])?
-    assert hinged is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, sort, .. } && flexible && max_evalue == .Some(0.1) && calibrate == "fixed" && mirror && pair_share == .Some(0.8) && max_candidates == 100 && sort == "rmsd"
+    assert hinged is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, sort, .. } && flexible && max_evalue == .Some(0.1) && calibrate == "mirror" && mirror && pair_share == .Some(0.8) && max_candidates == 100 && sort == "rmsd"
     let scored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--sort", "score"])?
     assert scored is .Query { sort, min_plddt, .. } && sort == "score" && min_plddt == 0
     let floored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--min-plddt", "50"])?
@@ -274,6 +278,69 @@ test "query: coverage defaults to the whole motif for named residues and to 0.3 
         let over = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/db/small.cif", residues: .None, ligand: .Some("BEN"), radius: 12.0, coverage: .Some(1.5) }
         assert (try exec_query(over)) is .Err(_)
     }
+}
+
+test "query: named residues match by size under E <= 1 by default; --strict, --sensitive and --max-evalue say otherwise" {
+    let flags = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--strict", "--sensitive"])?
+    assert flags is .Query { strict, sensitive, partial, max_evalue, .. } && strict && sensitive && partial is .None && max_evalue is .None
+    let quick = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--fast"])?
+    assert quick is .Query { fast, strict, .. } && fast && !strict
+    let hurried = cli_query_args(.Some("A:1,A:2,A:3"), .None)
+    hurried.fast = true
+    let narrow = search_options(hurried)?
+    let roomy = search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?
+    assert roomy.probe_scale == DEFAULT_PROBE_SCALE && roomy.clique_miss == DEFAULT_CLIQUE_MISS
+    assert narrow.probe_scale == FAST_PROBE_SCALE && narrow.clique_miss == FAST_CLIQUE_MISS && narrow.max_evalue == roomy.max_evalue && narrow.adaptive == roomy.adaptive
+    let plain = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3"])?
+    assert plain is .Query { strict, sensitive, .. } && !strict && !sensitive
+
+    // As it comes: calibrated partial matching, three of four at E <= 0.1, everything at E <= 1.
+    let usual = search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?
+    assert usual.adaptive && usual.partial_four && usual.four_evalue == DEFAULT_FOUR_EVALUE && DEFAULT_FOUR_EVALUE == 0.1
+    assert usual.max_evalue == DEFAULT_MAX_EVALUE && DEFAULT_MAX_EVALUE == 1.0
+    assert usual.swap_reach == 0.0 && usual.idf_mix == 0.0 && usual.contact_weight == 0.0
+
+    // --sensitive lets E-values up to 10 through and changes nothing else.
+    let wide = cli_query_args(.Some("A:1,A:2,A:3"), .None)
+    wide.sensitive = true
+    let open = search_options(wide)?
+    assert open.max_evalue == SENSITIVE_MAX_EVALUE && SENSITIVE_MAX_EVALUE == 10.0 && open.adaptive && open.partial_four
+
+    // A limit said out loud wins over both, and `inf` is no limit.
+    wide.max_evalue = .Some(0.05)
+    assert search_options(wide)?.max_evalue == 0.05
+    let unlimited = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--max-evalue", "inf"])?
+    assert unlimited is .Query { max_evalue, .. } && max_evalue is .Some(most) && most == std.f64.INFINITY
+
+    // --strict is --partial strict: every residue, under the same E-value limit.
+    let whole = cli_query_args(.Some("A:1,A:2,A:3"), .None)
+    whole.strict = true
+    let exact = search_options(whole)?
+    assert !exact.adaptive && exact.coverage == 1.0 && exact.max_evalue == DEFAULT_MAX_EVALUE
+    whole.partial = .Some("auto")
+    let twice = try search_options(whole)
+    assert twice is .Err(e) && e.why.contains("--strict is --partial strict")
+    whole.partial = .None
+    whole.coverage = .Some(0.75)
+    assert (try search_options(whole)) is .Err(_)
+
+    // A ligand pocket has no default limit, and takes one when given.
+    let pocket = cli_query_args(.None, .Some("BEN"))
+    assert search_options(pocket)?.max_evalue == std.f64.INFINITY
+    pocket.sensitive = true
+    assert search_options(pocket)?.max_evalue == std.f64.INFINITY
+    pocket.max_evalue = .Some(2.0)
+    assert search_options(pocket)?.max_evalue == 2.0
+
+    // The rule itself, as the MCP server uses it too.
+    let opts = SearchOptions.new()
+    assert opts.max_evalue == std.f64.INFINITY
+    set_evalue_limit(mut opts, .None, 3.0, true)
+    assert opts.max_evalue == std.f64.INFINITY
+    set_evalue_limit(mut opts, .None, 3.0, false)
+    assert opts.max_evalue == 3.0
+    set_evalue_limit(mut opts, .Some(0.5), 3.0, true)
+    assert opts.max_evalue == 0.5
 }
 
 test "query: hits are ordered by E-value unless rmsd or score is asked for, and by nothing else" {

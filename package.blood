@@ -1,6 +1,6 @@
 Package {
     name: "grep3d"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "grep3d.main"
     // Host access this package may use. Network and child-process access are deliberately absent:
     // nothing in 3dgrep, its CLI, its viewer or its MCP server can open a socket or start a program.

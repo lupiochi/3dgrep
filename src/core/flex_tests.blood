@@ -193,56 +193,26 @@ test "flexible: two pieces are found wherever the hinge is and however the site 
 
 // ---- a core and one residue swung away -------------------------------------------------------
 
-test "flexible: a residue swung 6 Å away on its stretch of chain is found as a tethered match" {
-    let query = MotifQuery { id: "q", residues: tethered_site(Vec3.new(4.0, 3.0, 5.0), 5, true) }
-    // The leucine 6 Å further out, five residues down the chain from the serine.
-    let swung = tethered_site(Vec3.new(4.0, 3.0, 11.0), 5, true)
-    let image = build_index([MotifQuery { id: "swung", residues: moved_pocket(swung, fixed_motion()) }], BuildOptions {})?
-    let index = IndexView.open(image.view_of())?
-    assert search(index, query, by_rmsd())?.hits.len() == 0
-
-    let report = search(index, query, flexible_by_rmsd())?
-    assert report.hits.len() == 1
-    let hit = report.hits[0]
-    assert hit.match_mode == "tethered"
-    assert hit.matches.len() == 4 && maps_onto_itself(hit)
-    // The RMSD is the core's; the leucine is listed 6 Å from where the core puts it.
-    assert hit.rmsd < STORED_SLACK
-    assert (hit.hinge_shift - 6.0).abs() < STORED_SLACK
-    assert hit.matches[3].hit_label == "A:LEU8"
-    assert (hit.matches[3].query_ca.dist(hit.matches[3].hit_ca) - 6.0).abs() < STORED_SLACK
-    for i in 0..3 { assert hit.matches[i].query_ca.dist(hit.matches[i].hit_ca) < STORED_SLACK }
-    // Its side chain is turned by the few degrees between the two directions to the core.
-    assert hit.hinge_deg > 1.0 && hit.hinge_deg < 20.0
-    assert hit.evalue >= 0.0
-    let table = render_text(query, report, 0)
-    assert table.contains("tethered") && table.contains("6.0A/")
-}
-
-test "flexible: no tether across chains, past what the chain between can span, or with the side chain turned away" {
+// v2.0 reported such a site as a `tethered` match: the core as one rigid piece and the residue
+// wherever its stretch of chain could have carried it. On the M-CSA benchmark that brought 93
+// right hits for 26,473 wrong ones, so a flexible search no longer looks for it.
+test "flexible: a core and one residue swung away on its stretch of chain is no match: tethering is retired" {
     let query = MotifQuery { id: "q", residues: tethered_site(Vec3.new(4.0, 3.0, 5.0), 5, true) }
     let far = Vec3.new(4.0, 3.0, 11.0)
-    // On another chain.
-    let other_chain = tethered_site(far, 5, true)
-    other_chain[3] = ResidueFrame { chain: "B", ..other_chain[3].clone() }
-    // One residue down the chain: 3.8 Å is all it could have moved.
-    let next_door = tethered_site(far, 1, true)
-    // Two residues down the chain: 7.6 Å, enough.
-    let two_down = tethered_site(far, 2, true)
-    // Pointing away from the core.
-    let outward = tethered_site(far, 5, false)
-    // 13 Å away: further than any hinge is allowed.
-    let too_far = tethered_site(Vec3.new(4.0, 3.0, 18.0), 9, true)
+    // The leucine 6 Å further out, five residues down the chain from the serine, and two
+    // residues down: both were tethered matches once.
     let image = build_index([
-        MotifQuery { id: "next_door", residues: next_door },
-        MotifQuery { id: "other_chain", residues: other_chain },
-        MotifQuery { id: "outward", residues: outward },
-        MotifQuery { id: "too_far", residues: too_far },
-        MotifQuery { id: "two_down", residues: two_down },
+        MotifQuery { id: "swung", residues: moved_pocket(tethered_site(far, 5, true), fixed_motion()) },
+        MotifQuery { id: "two_down", residues: tethered_site(far, 2, true) },
     ], BuildOptions {})?
     let index = IndexView.open(image.view_of())?
+    assert search(index, query, by_rmsd())?.hits.len() == 0
     let report = search(index, query, flexible_by_rmsd())?
-    assert report.hits.len() == 1
-    assert report.hits[0].structure_id == "two_down" && report.hits[0].match_mode == "tethered"
-    assert report.hits[0].matches[3].hit_label == "A:LEU5"
+    assert report.hits.len() == 0 && report.total_hits == 0
+    // Nor does the slow reference, which consults no key.
+    assert search_by(index, query, flexible_by_rmsd(), true)?.hits.len() == 0
+    // The site itself is still found, rigidly, by the same search.
+    let whole = build_index([MotifQuery { id: "whole", residues: moved_pocket(query.residues, fixed_motion()) }], BuildOptions {})?
+    let found = search(IndexView.open(whole.view_of())?, query, flexible_by_rmsd())?
+    assert found.hits.len() == 1 && found.hits[0].match_mode == "rigid" && found.hits[0].matches.len() == 4
 }

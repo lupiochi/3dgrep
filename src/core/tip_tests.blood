@@ -489,22 +489,41 @@ test "func: a side chain swung aside ranks below the true site though CA and CB 
     // The copy turned away holds the three pairs among its other residues. A search that
     // asks stage 1 for three residues of the four reaches it, and the alignment grown from
     // them takes the serine in where its CA and CB are: all four residues, at the price of
-    // a tip 4.8 Å off. Calibrated partial matching and a coverage of 0.75 both do.
+    // a tip 4.8 Å off, which counts for the 1.5 Å of `DEFAULT_TIP_CAP` and leaves the fit to
+    // the other residues (their tips land where the query's are); with no cap the same tip
+    // counts whole and drags the others along. A coverage of 0.75 does, and so does calibrated
+    // partial matching, which lets four residues match as three; told not to, it asks stage 1
+    // for all four.
     let part = by_rmsd()
     part.coverage = 0.75
     let adaptive = by_rmsd()
     adaptive.adaptive = true
+    adaptive.partial_four = false
+    assert search(index, query, adaptive)?.hits.len() == 2
+    adaptive.partial_four = true
     for opts in [part, adaptive] {
         let wide = search(index, query, opts)?
         assert wide.hits.len() == 3 && wide.gated == 3
         assert wide.hits[0].structure_id == "b_true" && wide.hits[1].structure_id == "a_swung"
         let away = wide.hits[2]
         assert away.structure_id == "c_away" && away.matches.len() == 4
-        assert away.rmsd > 0.5 && away.cacb_rmsd < STORED_SLACK
+        // One tip of four at the cap, a fifth of its residue: sqrt(0.2 * 1.5^2 / 4). That is
+        // the fit the limit and the ranking go by; the RMSD reported counts the tip whole.
+        assert away.fit_rmsd > 0.33 && away.fit_rmsd < 0.35 && away.cacb_rmsd < STORED_SLACK
+        assert away.rmsd > 0.5 && away.rmsd > away.fit_rmsd && away.max_dist_dev > DEFAULT_TIP_CAP
+        assert (away.eff_rmsd - away.fit_rmsd).abs() < 1.0e-12
         for m in away.matches {
             let dev = if m.tip_dev is .Some(d) { d } else { -1.0 }
-            if m.query_label == "A:SER3" { assert dev > 3.0 } else { assert dev >= 0.0 && dev < 2.0 }
+            if m.query_label == "A:SER3" { assert dev > 3.0 } else { assert dev >= 0.0 && dev < 0.1 }
         }
+        let whole = opts
+        whole.tip_cap = 0.0
+        let dragged = search(index, query, whole)?
+        assert dragged.hits.len() == 3 && dragged.hits[2].structure_id == "c_away"
+        let plain = dragged.hits[2]
+        assert plain.rmsd > 0.5 && plain.rmsd > away.fit_rmsd && plain.fit_rmsd == plain.rmsd
+        // The capped search reports the very RMSD the uncapped one finds for the same residues.
+        if plain.matches.len() == 4 { assert (plain.rmsd - away.rmsd).abs() < 1.0e-9 }
     }
 }
 

@@ -49,16 +49,32 @@ priv fn lattice_residue(mut t: std.Tape, i: u64, kinds: [u8]) -> ResidueFrame {
     ResidueFrame { chain: "C${i / 9000}", tip: if tipped { r.cb.add(gen_direction(mut t).scale(2.0)) } else { r.cb }, has_tip: tipped, ..r }
 }
 
-/// How many pairs of `residues` lie inside `window`, counted pair by pair. `residues` must be
-/// in the order of `lattice_residue`: 2000 to a layer, layers 5.5 Å apart.
-priv fn lattice_pairs(sites: [Site], tips: [Tip], window: PairWindow) -> u64 {
+/// How many pairs of `sites` lie inside `window`, counted pair by pair. The first `lattice` of
+/// them must be in the order of `lattice_residue`: 50 to a row 3.8 Å apart, 40 rows 5.0 Å
+/// apart to a layer, layers 5.5 Å apart, each residue up to 0.8 Å off its point. A residue of
+/// the lattice is tried against every later one that is at most 9 places along the row, 7 rows
+/// and 6 layers from it: one place more on any axis is over 32 Å away on that axis alone, and
+/// no window reaches that far (`MAX_PAIR_DIST` and two side chains). The residues after the
+/// lattice are tried against every residue.
+priv fn lattice_pairs(sites: [Site], tips: [Tip], lattice: u64, window: PairWindow) -> u64 {
     let pairs: u64 = 0
-    for i in 0..sites.len {
-        // Nothing six layers up (33 Å less the jitter and two side chains) is inside any window.
-        let last = std.num.min(sites.len, (i / 2000 + 6) * 2000)
-        for j in (i + 1)..last {
-            let dz = sites[j].ca.z - sites[i].ca.z
-            if dz > MAX_PAIR_DIST + 8.0 { continue }
+    let layers = lattice / 2000
+    for i in 0..lattice {
+        let col = i % 50
+        let row = (i / 50) % 40
+        let layer = i / 2000
+        for l in layer..std.num.min(layers, layer + 7) {
+            for r in (if row > 7 { row - 7 } else { 0 })..std.num.min(40, row + 8) {
+                for c in (if col > 9 { col - 9 } else { 0 })..std.num.min(50, col + 10) {
+                    let j = c + 50 * r + 2000 * l
+                    if j <= i { continue }
+                    if window.holds(tips[i].at.dist(tips[j].at), sites[i].ca.dist(sites[j].ca)) { pairs += 1 }
+                }
+            }
+        }
+    }
+    for j in lattice..sites.len {
+        for i in 0..j {
             if window.holds(tips[i].at.dist(tips[j].at), sites[i].ca.dist(sites[j].ca)) { pairs += 1 }
         }
     }
@@ -160,7 +176,7 @@ test "index: stored coordinates are within a thousandth of an Å for a structure
         let view = IndexView.open(image.view_of())?
         let sites: Vec<Site> = []
         let tips: Vec<Tip> = []
-        view.load_structure(0, mut sites, mut tips)?
+        stored_structure(view, 0, mut sites, mut tips)?
         assert sites.len() == 12
         // Half a 0.002 Å step on each axis at the most, wherever the structure lies.
         for i in 0..12 {
@@ -193,7 +209,7 @@ test "index: chains, odd residue names, insertion codes, negative numbers, tips 
     let range = view.structure_residues(1)?
     assert range.from == 4 && range.to == 11
     let labels: Vec<str> = []
-    for i in 0..7 { labels.push(view.residue_label(range.from + i)?) }
+    for i in 0..7 { labels.push(stored_label(view, range.from + i)?) }
     for i in 0..7 { assert labels[i] == residues[i].label() }
     assert labels[0] == "AAA:HIS-5"
     assert labels[1] == "AAA:MSE0B"
@@ -201,15 +217,15 @@ test "index: chains, odd residue names, insertion codes, negative numbers, tips 
     assert labels[3] == "b:LEU-2147483647"
     assert labels[4] == "AAA:SEC12A"
     assert labels[6] == "AAA:SER40001"
-    let place = view.residue_place(range.from + 6)?
+    let place = place_of(view, range.from + 6)?
     assert place.chain == "AAA" && place.seq == 40_001
     // The first structure's labels are untouched by its neighbour's odd names.
-    assert view.residue_label(2)? == "A:THR3"
-    assert view.structure_of(3)? == 0 && view.structure_of(4)? == 1 && view.structure_of(10)? == 1
+    assert stored_label(view, 2)? == "A:THR3"
+    assert structure_holding(view, 3)? == 0 && structure_holding(view, 4)? == 1 && structure_holding(view, 10)? == 1
 
     let sites: Vec<Site> = []
     let tips: Vec<Tip> = []
-    view.load_structure(1, mut sites, mut tips)?
+    stored_structure(view, 1, mut sites, mut tips)?
     assert sites[1].aa == 10 && sites[2].aa == AA_UNKNOWN && sites[4].aa == 1
     assert tips[0].present && tips[0].at.dist(Vec3.new(1.0, 2.0, 3.0)) < 0.002
     assert !tips[1].present && tips[1].at.dist(sites[1].cb) == 0.0
@@ -238,7 +254,7 @@ test "index: a key lists each structure once, in Elias-Fano bits, and names its 
     assert ef_bytes(300, 300) <= 76
     let sites: Vec<Site> = []
     let tips: Vec<Tip> = []
-    view.load_structure(7, mut sites, mut tips)?
+    stored_structure(view, 7, mut sites, mut tips)?
     let keys: Vec<u32> = []
     assert enumerate_pairs(sites, tips, BuildOptions {}.window(), mut keys) == 6
     keys.sort()
@@ -301,7 +317,7 @@ test "index: a 40,000-residue assembly is indexed in blocks, pair for pair, with
     assert view.n_structures == 2 && view.n_residues == n + 4
     let sites: Vec<Site> = []
     let tips: Vec<Tip> = []
-    view.load_structure(0, mut sites, mut tips)?
+    stored_structure(view, 0, mut sites, mut tips)?
     assert sites.len() == n
     for i in 0..n {
         let r = residues[i]
@@ -310,14 +326,14 @@ test "index: a 40,000-residue assembly is indexed in blocks, pair for pair, with
         assert sites[i].aa == r.aa && tips[i].present == r.has_tip
     }
     // Labels hold residue numbers far past 16 bits, and the right chain.
-    assert view.residue_label(0)? == residues[0].label()
-    assert view.residue_label(39_999)? == residues[39_999].label() && residues[39_999].res_seq == 99_997
-    assert view.residue_label(n - 1)? == "Z:LEU150004"
-    assert view.structure_of(n - 1)? == 0 && view.structure_of(n)? == 1
+    assert stored_label(view, 0)? == residues[0].label()
+    assert stored_label(view, 39_999)? == residues[39_999].label() && residues[39_999].res_seq == 99_997
+    assert stored_label(view, n - 1)? == "Z:LEU150004"
+    assert structure_holding(view, n - 1)? == 0 && structure_holding(view, n)? == 1
 
     // The grid finds every pair inside the window: as many as counting pair by pair.
-    let counted = lattice_pairs(sites.view_of(), tips.view_of(), opts.window())
-    assert view.structure_pairs(0)? == counted
+    let counted = lattice_pairs(sites.view_of(), tips.view_of(), 40_000, opts.window())
+    assert stored_pairs(view, 0)? == counted
     assert view.n_pairs == counted + 6
     // Linear in the length: about a hundred pairs to a residue, not twenty thousand.
     assert counted > 40 * n && counted < 400 * n

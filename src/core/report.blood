@@ -72,8 +72,9 @@ pub fn millis_text(ns: u64) -> str { fixed(ns.to_f64() / 1.0e6, 2) }
 
 /// The hit table `3dgrep query` prints. `evalue` is how many matches this good chance is
 /// expected to bring in an index of this size, `rmsd` is over the atoms the search aligned (CA,
-/// CB and functional tip unless `--atoms cacb`), `cacb` over CA and CB of the same residue
-/// pairs, `mode` and `hinge` say whether the query sits on the hit in one rigid piece.
+/// CB and functional tip unless `--atoms cacb`) with every atom counted whole, `fit` the same
+/// with far-off tips capped (what the RMSD limit and the E-value go by), `cacb` over CA and CB
+/// of the same residue pairs, `mode` and `hinge` say whether the query sits on the hit in one rigid piece.
 pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> str {
     let out: str = "query ${query.id}: ${query.residues.len()} residues: ${motif_labels(query)}\n"
     if report.hits.len() == 0 {
@@ -87,7 +88,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         out.push(pad_start("#", 4))
         out.push("  ")
         out.push(pad_end("structure", id_width))
-        out.push("    evalue    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
+        out.push("    evalue    rmsd     fit    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
         for i in 0..report.hits.len() {
             let h = report.hits[i]
             out.push(pad_start("${i + 1}", 4))
@@ -95,6 +96,7 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
             out.push(pad_end(h.structure_id, id_width))
             out.push(pad_start(evalue_text(h.evalue), 10))
             out.push(pad_start(fixed(h.rmsd, 3), 8))
+            out.push(pad_start(fixed(h.fit_rmsd, 3), 8))
             out.push(pad_start(fixed(h.cacb_rmsd, 3), 8))
             out.push(pad_start(fixed(h.max_dist_dev, 3), 8))
             out.push(pad_start("${h.matches.len()}/$n", 7))
@@ -151,10 +153,14 @@ pub struct HitJson {
     /// RMSD over the atoms the search aligned: CA, CB and functional tip (weighted), or CA and
     /// CB alone under `--atoms cacb`.
     pub rmsd: f64,
+    /// The robust RMSD the limit, the ranking and the E-value go by: tips further than the tip
+    /// cap (1.5 Å) from where the fit puts them are left out of the fit and count for the cap.
+    /// Equal to `rmsd` when no tip is that far off; `rmsd` counts every atom whole.
+    pub fit_rmsd: f64,
     /// RMSD of the same residue pairs over CA and CB alone, under their own best superposition.
     pub cacb_rmsd: f64,
-    /// `rmsd` plus the penalty for every query residue the hit left unmatched: what calibrated
-    /// partial matching ranks by.
+    /// `fit_rmsd` plus the penalty for every query residue the hit left unmatched: what
+    /// calibrated partial matching ranks by.
     pub eff_rmsd: f64,
     /// How many residues the query has.
     pub query_residues: u64,
@@ -170,13 +176,31 @@ pub struct HitJson {
     pub idf: f64,
     /// How many matches this good chance is expected to bring in an index of this size.
     pub evalue: f64,
-    /// `rigid`, `two_lobe` (the query sits on the hit in two rigid pieces) or `tethered` (a
-    /// rigid core and one residue swung away on its own stretch of chain).
+    /// `rigid` or `two_lobe` (the query sits on the hit in two rigid pieces).
     pub match_mode: str,
     /// For a hinged match, how far the hinged part is moved, in Å, and turned, in degrees,
     /// against the rest; 0 for a rigid one.
     pub hinge_shift_A: f64,
     pub hinge_deg: f64,
+    /// Matched query pairs that sit under one of their looked-up keys in the hit, and what
+    /// those are worth.
+    pub kept_pairs: u64,
+    pub kept_idf: f64,
+    /// The rarest spanning tree of query pairs over the matched residues: summed rarity of
+    /// its pairs' exact keys in the index, and its number of pairs.
+    pub tree_idf: f64,
+    pub tree_edges: u64,
+    /// Matched pairs whose tips touch in the query, and how far their tip-tip distances are
+    /// off in the hit (root mean square, Å).
+    pub contacts: u64,
+    pub contact_dev_A: f64,
+    /// Largest tip deviation after superposition, in Å.
+    pub tip_max_A: f64,
+    /// What the E-value was worked out from: ln of the chance placements a structure offers,
+    /// and the fit's degrees of freedom and points.
+    pub ln_trials: f64,
+    pub fit_nu: f64,
+    pub fit_points: f64,
     /// Residues the hit's structure holds in the index.
     pub target_residues: u64,
     /// `idf / (sqrt(target_residues) · (1 + rmsd))`: higher is better.
@@ -206,6 +230,12 @@ pub struct ReportJson {
     pub sigma0: f64,
     pub decoys: u64,
     pub elapsed_ms: f64,
+    /// Where the search spent its time: planning the lookups, gathering the structures worth
+    /// verifying, verifying them, writing the hits up.
+    pub plan_ms: f64,
+    pub gate_ms: f64,
+    pub verify_ms: f64,
+    pub report_ms: f64,
 }
 
 /// The rotation of `t` as nine numbers, row by row.
@@ -229,6 +259,7 @@ pub fn hit_json(hit: MotifHit) -> HitJson {
         structure: hit.structure_id.clone(),
         source: hit.source.clone(),
         rmsd: hit.rmsd,
+        fit_rmsd: hit.fit_rmsd,
         cacb_rmsd: hit.cacb_rmsd,
         eff_rmsd: hit.eff_rmsd,
         query_residues: hit.query_residues,
@@ -242,6 +273,16 @@ pub fn hit_json(hit: MotifHit) -> HitJson {
         match_mode: hit.match_mode.clone(),
         hinge_shift_A: hit.hinge_shift,
         hinge_deg: hit.hinge_deg,
+        kept_pairs: hit.kept_pairs,
+        kept_idf: hit.kept_idf,
+        tree_idf: hit.tree_idf,
+        tree_edges: hit.tree_edges,
+        contacts: hit.contacts,
+        contact_dev_A: hit.contact_dev,
+        tip_max_A: hit.tip_max,
+        ln_trials: hit.ln_trials,
+        fit_nu: hit.fit_nu,
+        fit_points: hit.fit_points,
         target_residues: hit.target_residues,
         score: hit.score,
         rotation: rotation_rows(hit.transform),
@@ -266,6 +307,10 @@ pub fn report_json(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         sigma0: report.sigma0,
         decoys: report.decoys,
         elapsed_ms: elapsed_ns.to_f64() / 1.0e6,
+        plan_ms: report.plan_ns.to_f64() / 1.0e6,
+        gate_ms: report.gate_ns.to_f64() / 1.0e6,
+        verify_ms: report.verify_ns.to_f64() / 1.0e6,
+        report_ms: report.report_ns.to_f64() / 1.0e6,
     }
 }
 

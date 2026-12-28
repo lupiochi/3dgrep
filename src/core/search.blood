@@ -41,9 +41,10 @@
 /// which charges every missing residue a fixed penalty.
 ///
 /// Hinged matching (`SearchOptions.flexible`) is tried on a structure that holds no rigid
-/// match. The query may then sit on the structure in two rigid pieces (`second_lobe`), or as a
-/// rigid core with one residue swung away on its own stretch of chain (`tether`). Such a hit
-/// says so (`MotifHit.match_mode`) and pays for the freedom it took in its E-value.
+/// match. The query may then sit on the structure in two rigid pieces (`second_lobe`). Such a
+/// hit says so (`MotifHit.match_mode`) and pays for the freedom it took in its E-value. (A
+/// rigid core with one residue swung away on its loop was tried in v2.0 and withdrawn: it found
+/// 93 true sites for 26,473 false ones.)
 namespace grep3d
 
 /// Why a query could not be run.
@@ -100,13 +101,51 @@ pub const DEFAULT_MISS_PENALTY: f64 = 0.35
 /// The share of the query's residue pairs a structure must hold, under the looked-up keys, to
 /// be decoded and verified (`SearchOptions.pair_share`).
 pub const DEFAULT_PAIR_SHARE: f64 = 0.5
+/// `SearchOptions.clique_miss` for a search that asks nothing of how the pairs a structure
+/// holds hang together.
+pub const CLIQUE_OFF: u64 = 99
+/// What stage 1 looks up and asks of a structure unless the query says otherwise, settled on
+/// the 189 development sites of M-CSA: the buckets inside an ellipsoid (`DEFAULT_PROBE_REACH`)
+/// whose axes are `DEFAULT_PROBE_SCALE` times the slacks, and query residues that hang
+/// together with at most `DEFAULT_CLIQUE_MISS` of their pairs unmet each. That verifies 55%
+/// of the structures where the box of slacks and a count of pairs verified 81%, for two true
+/// matches fewer of 490 and nine false ones fewer of 93.
+pub const DEFAULT_PROBE_REACH: f64 = 1.0
+pub const DEFAULT_PROBE_SCALE: f64 = 1.6
+pub const DEFAULT_CLIQUE_MISS: u64 = 1
+/// What `--fast` asks for instead: an ellipsoid a little inside the slacks and query residues
+/// that hold every pair between them. On the development sites it verifies 12% of the
+/// structures and finds 447 true matches where the default finds 488.
+pub const FAST_PROBE_SCALE: f64 = 0.9
+pub const FAST_CLIQUE_MISS: u64 = 0
+/// The share of a query of five residues or more a calibrated partial match keeps.
+pub const DEFAULT_PARTIAL_SHARE: f64 = 0.70
+/// The largest E-value at which a query of four residues is reported with one of them missing:
+/// three residues of four are what chance offers most of, so such a match has to be ten times
+/// rarer than the default `max_evalue` asks of the others.
+pub const DEFAULT_FOUR_EVALUE: f64 = 0.1
+/// Seed bounds on the CB-CB and the tip-tip distance of a residue pair, in Å.
+/// How far a functional tip may sit from where the query puts it before it stops counting,
+/// in Å: a side chain in another rotamer costs a fit this much and no more, and does not pull
+/// the superposition toward itself.
+pub const DEFAULT_TIP_CAP: f64 = 1.5
+/// How much further than `ff_share` allows the tip of a freely turning side chain may have
+/// moved for a pair to be looked up, in Å (scaled by `tip_flex` of the residue).
+pub const DEFAULT_ROT_SLACK: f64 = 0.5
+pub const DEFAULT_SEED_CB: f64 = 1.5
+pub const DEFAULT_SEED_FF: f64 = 2.0
+/// Two tips this close in the query are in contact (a hydrogen bond, a salt bridge, a shared
+/// metal): what `MotifHit.contact_dev` is taken over.
+pub const CONTACT_REACH: f64 = 4.5
+/// Structures are verified in batches of this many, each batch on one thread.
+pub const VERIFY_BATCH: u64 = 24
 /// The scale of chance deviations, in Å, when a search does not measure its own
 /// (`Calibration.Fixed`), and the least a measured one is taken to be when the mirror image
 /// matched nothing. Of 2.0, 2.5 and 3.0 it is the one at which the mirror images of the
 /// three-residue sites of the M-CSA development split (the only ones with chance matches to
 /// count) matched unrelated structures as often as their E-values said: 0.12 times a search
 /// at E <= 0.1 and 1.05 at E <= 1, against 0 and 0.10 at 2.0, and 0.83 and 3.4 at 3.0.
-pub const DEFAULT_SIGMA0: f64 = 2.5
+pub const DEFAULT_SIGMA0: f64 = 2.0
 /// How many of the mirror image's best matches the scale is fitted to: the scale is the one at
 /// which the last of them has an E-value equal to its rank.
 pub const CALIBRATION_RANK: u64 = 10
@@ -118,15 +157,11 @@ pub const CALIBRATION_RANK: u64 = 10
 /// E-values several times too large; see bench/PAPER_BENCHMARK.md.
 pub const POINT_SHARE: f64 = 0.72
 
-/// The largest RMSD of each rigid piece of a two-piece match, and of the rigid core of a match
-/// with one residue swung away, in Å.
+/// The largest RMSD of each rigid piece of a two-piece match, in Å.
 pub const LOBE_RMSD: f64 = 0.90
-pub const CORE_RMSD: f64 = 0.70
 /// How far the second piece may be turned, in degrees, and moved, in Å, against the first.
 pub const HINGE_MAX_DEG: f64 = 45.0
 pub const HINGE_MAX_SHIFT: f64 = 12.0
-/// How far a residue can move per residue of chain between it and the rigid core, in Å.
-pub const TETHER_PER_RESIDUE: f64 = 3.8
 
 /// How a search matches and what it keeps.
 @derive(Show)
@@ -158,7 +193,7 @@ pub struct SearchOptions {
     /// real site, so every hit is a chance match: what E-values are checked against.
     pub mirror: bool = false,
     /// Where the scale of chance deviations comes from.
-    pub calibration: Calibration = .Mirror,
+    pub calibration: Calibration = .Fixed,
     /// Hits with a larger E-value are not reported.
     pub max_evalue: f64 = std.f64.INFINITY,
     /// How far the CA-CA distance between two matched residues may differ from the query's, in
@@ -168,6 +203,38 @@ pub struct SearchOptions {
     /// share an atom may have moved by when the pair's angles are looked up.
     pub ff_share: f64 = FF_SLACK_SHARE,
     pub angle_share: f64 = ANGLE_SLACK_SHARE,
+    /// What a freely turning side chain's tip may move on top of that, in Å (`tip_flex`).
+    pub rot_slack: f64 = DEFAULT_ROT_SLACK,
+    /// The share of `rot_slack` a short side chain's tip gets (`tip_flex`).
+    pub rot_short: f64 = 0.0,
+    /// The radius of the ellipsoid the looked-up buckets are cut down to (`ProbeSlack.reach`);
+    /// 0 looks in the whole box of slacks.
+    pub probe_reach: f64 = DEFAULT_PROBE_REACH,
+    /// What the three slacks of the looked-up box (tip-tip, CA-CA, atom) are multiplied by.
+    pub probe_scale: f64 = DEFAULT_PROBE_SCALE,
+    /// How the query pairs a structure holds must hang together for it to be verified: the
+    /// residues of a match of the fewest residues allowed all pair with each other, so there
+    /// must be that many query residues each paired, under the looked-up keys, with all but
+    /// this many of the others (a pair outside the index's window counts as held). Three
+    /// residues must hold all three of their pairs whatever this says. `CLIQUE_OFF` asks for
+    /// nothing; a hinged search never asks.
+    pub clique_miss: u64 = DEFAULT_CLIQUE_MISS,
+    /// Tip deviations count up to this, in Å; 0 counts them whole, as v2.0 did.
+    pub tip_cap: f64 = DEFAULT_TIP_CAP,
+    /// How much of the index's own pair rarity goes into the chance placements of a match:
+    /// each edge of the rarest tree over its residues (`rarest_tree`) changes their logarithm
+    /// by `idf_mix * (idf_ref - rarity)`. 0 leaves the isotropic density alone.
+    pub idf_mix: f64 = 0.0,
+    pub idf_ref: f64 = 0.0,
+    /// How far each of CA, CB and the tip of a `conservative` stand-in may sit from where the
+    /// match puts the query residue it stands in for, in Å: a query residue left without a
+    /// partner of its own type takes such a stand-in, at no cost to stage 1. 0 for none.
+    pub swap_reach: f64 = 0.0,
+    /// The slack of the lookups a pair's `rarity` is counted over, as a share of the search's.
+    pub idf_slack: f64 = 0.0,
+    /// How much a match pays, in the logarithm of its E-value, for each Å² that the tip-tip
+    /// distance of a query contact is off (summed over its contacts). 0 for nothing.
+    pub contact_weight: f64 = 0.0,
     /// The share of the query's residue pairs a structure must hold to be verified, above 0
     /// and at most 1.
     pub pair_share: f64 = DEFAULT_PAIR_SHARE,
@@ -189,6 +256,22 @@ pub struct SearchOptions {
     pub tip_weight: f64 = DEFAULT_TIP_WEIGHT,
     /// What one unmatched query residue adds to `MotifHit.eff_rmsd`, in Å.
     pub miss_penalty: f64 = DEFAULT_MISS_PENALTY,
+    /// The smallest share of a query of five residues or more that a calibrated partial match
+    /// keeps (`least_matched`), and whether a query of four residues may leave one out.
+    pub partial_share: f64 = DEFAULT_PARTIAL_SHARE,
+    pub partial_four: bool = true,
+    /// With `partial_four`, the largest E-value of a match of three residues of four.
+    pub four_evalue: f64 = DEFAULT_FOUR_EVALUE,
+    /// How far the CB-CB and the tip-tip distance of two residues of a structure may differ
+    /// from the query's for the pair to seed an alignment, in Å.
+    pub seed_cb: f64 = DEFAULT_SEED_CB,
+    pub seed_ff: f64 = DEFAULT_SEED_FF,
+    /// Seed alignments only from residue pairs that sit under a looked-up key, as v2.0 did:
+    /// an ablation, a pair one bin off its query pair is then no seed.
+    pub key_seeds: bool = false,
+    /// Verify every structure and consult no key: the slow reference a search is measured
+    /// against.
+    pub exhaustive: bool = false,
 }
 
 /// `value` as a pLDDT floor for `SearchOptions.min_plddt`: a whole number from 0 to 100.
@@ -246,6 +329,19 @@ pub fn partial_rmsd_limit(max_rmsd: f64, matched: u64, n: u64) -> f64 {
     max_rmsd * ((matched - 2).to_f64() / (n - 2).to_f64()).sqrt()
 }
 
+/// The fewest residues of an `n`-residue query a calibrated partial match keeps: every residue
+/// of a query of three (and of four, unless `four` lets one go), and `share` of a larger one,
+/// rounded up and never fewer than four. A match of three residues of a larger site is what
+/// chance offers most of, so no query is ever cut down to one.
+pub fn least_matched(n: u64, share: f64, four: bool) -> u64 {
+    if n <= 3 { return n }
+    if n == 4 { return if four { 3 } else { 4 } }
+    let want = share * n.to_f64() - 1.0e-9
+    let k: u64 = 4
+    while k < n && k.to_f64() < want { k += 1 }
+    k
+}
+
 /// The outcome of one search.
 pub struct SearchReport {
     /// Hits in the order `SearchOptions.sort` asks for, at most `max_hits` of them.
@@ -270,6 +366,12 @@ pub struct SearchReport {
     /// it was fitted to (none when it is the fixed one).
     pub sigma0: f64,
     pub decoys: u64,
+    /// Where the time went, in nanoseconds: planning the lookups, gathering the structures
+    /// worth verifying, verifying them, and writing the hits up.
+    pub plan_ns: u64 = 0,
+    pub gate_ns: u64 = 0,
+    pub verify_ns: u64 = 0,
+    pub report_ns: u64 = 0,
 }
 
 /// One pair of query residues inside the index's pair window: residues `a < b` (canonical
@@ -280,10 +382,17 @@ priv struct QueryPair {
     a: u8,
     b: u8,
     dca: f64,
+    /// CB-CB and tip-tip distance, and whether both residues have a tip.
+    dcb: f64,
+    dff: f64,
+    tips: bool,
     from: u32,
     to: u32,
     df: u64,
     weight: f64,
+    /// `specificity` of the keys the pair has as it stands in the query, with no slack: how
+    /// rare this arrangement of these two residue types is in the index.
+    rarity: f64,
 }
 
 /// A query made ready: its residues in canonical order and what is looked up for them.
@@ -308,7 +417,6 @@ priv struct Seed {
 
 priv const MODE_RIGID: u8 = 0
 priv const MODE_TWO_LOBE: u8 = 1
-priv const MODE_TETHERED: u8 = 2
 
 /// An accepted alignment before it is turned into a `MotifHit`.
 priv struct Draft {
@@ -318,6 +426,11 @@ priv struct Draft {
     /// The matched residues in ascending order: what makes two drafts the same site.
     site: Vec<u64>,
     fit: Superposition,
+    /// The RMSD and the largest deviation of the same pairs under their own best superposition
+    /// with every tip counted whole (`whole_fit`): what a hit reports. `fit.rmsd`, with tips
+    /// capped, is what the limit, the ranking and the E-value go by.
+    whole_rmsd: f64,
+    whole_dev: f64,
     /// CA+CB RMSD of the same pairs under their own best CA+CB superposition.
     cacb_rmsd: f64,
     /// `fit.rmsd` plus the penalty for unmatched query residues.
@@ -329,14 +442,32 @@ priv struct Draft {
     pairs: u64,
     /// How many points the fit superposed, counted by their weights (`FitWeight.points`).
     points: f64,
-    /// How the query sits on the structure: in one piece, in two, or with one residue swung
-    /// away. For two pieces, `lobe` has a bit for every query residue of the second one and
-    /// `turn` is the motion that places it; `fit` places the first.
+    /// How the query sits on the structure: in one piece or in two. For two pieces, `lobe`
+    /// has a bit for every query residue of the second one and `turn` is the motion that
+    /// places it; `fit` places the first.
     mode: u8,
     lobe: u64,
     turn: Rigid,
     hinge_shift: f64,
     hinge_deg: f64,
+    /// How many of the matched query pairs sit under one of their looked-up keys in the
+    /// structure (distances, cone angles and handedness all agree), and what those are worth.
+    kept: u64,
+    kept_idf: f64,
+    /// Over the matched pairs whose tips touch in the query (`CONTACT_REACH`): how many there
+    /// are and the root mean square of how far their tip-tip distances are off, in Å.
+    contacts: u64,
+    contact_dev: f64,
+    /// The largest tip deviation under `fit`, in Å.
+    tip_max: f64,
+    /// What the E-value was worked out from (`Decoy`), filled in with it.
+    ln_trials: f64 = 0.0,
+    nu: f64 = 0.0,
+    /// The rarest tree over the matched residues (`rarest_tree`): its summed rarity and edges.
+    tree_idf: f64 = 0.0,
+    tree_edges: u64 = 0,
+    /// A bit for every query residue matched to a `conservative` stand-in of another type.
+    swapped: u64 = 0,
     /// Filled in once every draft is known.
     votes: u64,
     idf: f64,
@@ -352,6 +483,8 @@ priv struct Aligner {
     /// Weigh pairs by the structure's confidence.
     plddt: bool,
     tip_weight: f64,
+    /// Tip deviations count up to this, in Å; 0 for no limit.
+    tip_cap: f64,
 }
 
 /// The query and one structure, as an alignment sees them.
@@ -361,6 +494,18 @@ priv struct Frames {
     hs: [Site],
     ht: [Tip],
     al: Aligner,
+    /// The query's pairs and what was looked up for them.
+    pairs: [QueryPair],
+    lookups: [PairLookup],
+}
+
+/// The residues of one structure a query residue may match: `members[starts[t]..starts[t + 1]]`
+/// for the `t`-th residue type of the query; `slot[i]` is the type of query residue `i`.
+@derive(Copy)
+priv struct Pool {
+    members: [u32],
+    starts: [u64],
+    slot: [u64],
 }
 
 /// The structure an alignment is made on: its number, its first global residue and how many
@@ -373,16 +518,21 @@ priv struct Target {
 }
 
 /// What an alignment must satisfy.
-@derive(Copy)
 priv struct Rules {
     n: u64,
     mode: MatchMode,
     adaptive: bool,
+    /// The fewest residues a calibrated partial match keeps.
+    floor: u64,
     reach: f64,
     pair_tolerance: f64,
+    seed_cb: f64,
+    seed_ff: f64,
     max_rmsd: f64,
     miss_penalty: f64,
     min_plddt: f64,
+    /// `SearchOptions.swap_reach`.
+    swap_reach: f64,
 }
 
 priv const UNMATCHED: u64 = 0xffff_ffff_ffff_ffff
@@ -493,17 +643,29 @@ priv fn plan_query(index: IndexView, move q: Vec<Site>, move qt: Vec<Tip>, opts:
     let n = q.len()
     let window = PairWindow { max_ff: index.max_ff - WINDOW_PAD, max_ca: index.max_ca - WINDOW_PAD }
     let tol = if opts.tolerance > 0.0 { opts.tolerance } else { 0.0 }
-    let slack = ProbeSlack { ff: tol * opts.ff_share, ca: tol, atom: tol * opts.angle_share }
+    let rot = if opts.rot_slack > 0.0 { opts.rot_slack } else { 0.0 }
     let pairs: Vec<QueryPair> = []
     let lookups: Vec<PairLookup> = []
     let lists: Vec<KeyList> = []
+    let exact: Vec<PairLookup> = []
     let coverable: u64 = 0
     let one: u64 = 1
     for a in 0..n {
         for b in (a + 1)..n {
             let g = pair_geom(q[a].ca, qt[a].at, q[b].ca, qt[b].at)
             if !window.holds(g.dff, g.dca) { continue }
+            exact.clear()
+            let narrow = if opts.idf_slack > 0.0 { tol * opts.idf_slack } else { 0.0 }
+            pair_lookups(opts.mode, q[a].aa, q[b].aa, g, ProbeSlack { ff: narrow * opts.ff_share, ca: narrow, atom: narrow * opts.angle_share }, mut exact)
+            let seen: u64 = 0
+            for l in exact {
+                lists.clear()
+                index.probe_lists(l, mut lists)?
+                for list in lists { seen += list.count }
+            }
             let from = lookups.len()
+            let wide = if opts.probe_scale > 0.0 { tol * opts.probe_scale } else { tol }
+            let slack = ProbeSlack { ff: wide * opts.ff_share, ca: wide, atom: wide * opts.angle_share, tip_u: if qt[a].present { rot * tip_flex(q[a].aa, opts.rot_short) } else { 0.0 }, tip_v: if qt[b].present { rot * tip_flex(q[b].aa, opts.rot_short) } else { 0.0 }, reach: opts.probe_reach }
             pair_lookups(opts.mode, q[a].aa, q[b].aa, g, slack, mut lookups)
             let df: u64 = 0
             for l in from..lookups.len() {
@@ -513,7 +675,7 @@ priv fn plan_query(index: IndexView, move q: Vec<Site>, move qt: Vec<Tip>, opts:
                 for list in lists { df += list.count }
             }
             if df > index.n_structures { df = index.n_structures }
-            pairs.push(QueryPair { a: a.to_u8(), b: b.to_u8(), dca: g.dca, from: from.to_u32(), to: lookups.len().to_u32(), df, weight: specificity(index.n_structures, df) })
+            pairs.push(QueryPair { a: a.to_u8(), b: b.to_u8(), dca: g.dca, dcb: q[a].cb.dist(q[b].cb), dff: g.dff, tips: qt[a].present && qt[b].present, from: from.to_u32(), to: lookups.len().to_u32(), df, weight: specificity(index.n_structures, df), rarity: specificity(index.n_structures, seen) })
             coverable = coverable | (one << a) | (one << b)
         }
     }
@@ -535,34 +697,75 @@ priv fn first_live_at_least(live: [u32], from: u64, bound: u64) -> u64 {
 }
 
 /// What stage 1 knows about each structure: which query residues were met in it (a bit each),
-/// how many query pairs, what those are worth together, and the last pair it was met under.
+/// how many query pairs, what those are worth together, and which pairs they are (`words`
+/// words of bits for each structure, a bit for each pair of the plan).
 priv struct Tally {
     mask: Vec<u64>,
     hits: Vec<u16>,
     worth: Vec<f64>,
-    stamp: Vec<u16>,
+    met: Vec<u64>,
+    words: u64,
 }
 
-/// Notes that query pair `pair`, the `turn`-th one looked at (from 1), was met in structure `s`.
-priv fn note_pair(mut tally: Tally, s: u64, pair: QueryPair, turn: u16) {
-    if tally.stamp[s] == turn { return }
+/// Notes that query pair `pair`, the plan's `p`-th, was met in structure `s`.
+priv fn note_pair(mut tally: Tally, s: u64, pair: QueryPair, p: u64) {
     let one: u64 = 1
-    tally.stamp[s] = turn
+    let word = s * tally.words + p / 64
+    let bit = one << (p % 64)
+    if tally.met[word] & bit != 0 { return }
+    tally.met[word] = tally.met[word] | bit
     tally.hits[s] += 1
     tally.worth[s] += pair.weight
     tally.mask[s] = tally.mask[s] | (one << pair.a.to_u64()) | (one << pair.b.to_u64())
 }
 
+/// How the pairs a structure holds must hang together (`SearchOptions.clique_miss`): `size`
+/// query residues, each paired with at least `degree` of the others that qualify. A `size` of
+/// 0 asks for nothing.
+@derive(Copy)
+priv struct Clique {
+    size: u64,
+    degree: u64,
+}
+
+/// True when the pairs in `near` hang together as `want` asks: `near[i]` has a bit for every
+/// query residue that residue `i` is paired with. Residues paired with too few of the others
+/// are taken out until none is left to take out; enough must remain, and three residues that
+/// must hold all their pairs must be a triangle.
+priv fn hangs_together(near: [u64], want: Clique) -> bool {
+    let one: u64 = 1
+    let alive: u64 = 0
+    for i in 0..near.len { alive = alive | (one << i) }
+    loop {
+        let before = alive
+        for i in 0..near.len {
+            if (alive >> i) & 1 == 1 && std.u64.popcount(near[i] & alive) < want.degree { alive = alive & ~(one << i) }
+        }
+        if alive == before { break }
+    }
+    if std.u64.popcount(alive) < want.size { return false }
+    if want.size != 3 || want.degree != 2 { return true }
+    for a in 0..near.len {
+        if (alive >> a) & 1 == 0 { continue }
+        for b in (a + 1)..near.len {
+            if ((near[a] & alive) >> b) & 1 == 1 && (near[a] & near[b] & alive) != 0 { return true }
+        }
+    }
+    false
+}
+
 /// The structures worth decoding, ascending: those in which at least `need_residues` different
-/// query residues and `need_pairs` query pairs were met under the looked-up keys.
+/// query residues and `need_pairs` query pairs were met under the looked-up keys, and whose
+/// pairs hang together as `want` asks.
 ///
 /// The pairs are taken rarest first. A structure that is to hold `need_pairs` of them holds at
 /// least one of the first `pairs - need_pairs + 1`, so those are decoded whole and every other
 /// pair only adds to the structures already met: a long posting list is then stepped through
 /// for those structures alone (`EfCursor.next_geq`), which is what keeps a common pair cheap.
-priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: u64, max_structures: u64, mut report: SearchReport) -> Vec<u64> fails { IndexError } {
+priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: u64, want: Clique, max_structures: u64, mut report: SearchReport) -> Vec<u64> fails { IndexError } {
     let total = index.n_structures
-    let tally = Tally { mask: Vec.filled<u64>(total, 0), hits: Vec.filled<u16>(total, 0), worth: Vec.filled<f64>(total, 0.0), stamp: Vec.filled<u16>(total, 0) }
+    let words = (plan.pairs.len() + 63) / 64
+    let tally = Tally { mask: Vec.filled<u64>(total, 0), hits: Vec.filled<u16>(total, 0), worth: Vec.filled<f64>(total, 0.0), met: Vec.filled<u64>(total * words, 0), words }
     let order: Vec<u64> = [p for p in 0..plan.pairs.len()]
     order.sort_by { x, y => if plan.pairs[x].df != plan.pairs[y].df { plan.pairs[x].df.cmp(plan.pairs[y].df) } else { x.cmp(y) } }
     let head = plan.pairs.len() - need_pairs + 1
@@ -570,8 +773,8 @@ priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: 
     let found: Vec<u32> = []
     let live: Vec<u32> = []
     for r in 0..order.len() {
-        let pair = plan.pairs[order[r]]
-        let turn = (r + 1).to_u16()
+        let at_pair = order[r]
+        let pair = plan.pairs[at_pair]
         if r == head {
             for s in 0..total {
                 if tally.hits[s] > 0 { live.push(s.to_u32()) }
@@ -590,14 +793,14 @@ priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: 
                         if got == EF_END { break }
                         at = first_live_at_least(live, at, got)
                         if at < live.len() && live[at].to_u64() == got {
-                            note_pair(mut tally, got, pair, turn)
+                            note_pair(mut tally, got, pair, at_pair)
                             at += 1
                         }
                     }
                 } else {
                     found.clear()
                     index.list_structures(list, mut found)?
-                    for s in found { note_pair(mut tally, s.to_u64(), pair, turn) }
+                    for s in found { note_pair(mut tally, s.to_u64(), pair, at_pair) }
                 }
             }
         }
@@ -607,11 +810,38 @@ priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: 
             live = [s for s in live if tally.hits[s.to_u64()].to_u64() + left >= need_pairs]
         }
     }
+    // A pair outside the index's window is met by no lookup: it counts as held.
+    let n = plan.q.len()
+    let one: u64 = 1
+    let open: Vec<u64> = []
+    if want.size > 0 {
+        for i in 0..n { open.push(((one << n) - 1) & ~(one << i)) }
+        for pair in plan.pairs {
+            let a = pair.a.to_u64()
+            let b = pair.b.to_u64()
+            open[a] = open[a] & ~(one << b)
+            open[b] = open[b] & ~(one << a)
+        }
+    }
+    let near: Vec<u64> = []
     let passed: Vec<u64> = []
     for s in 0..total {
         if tally.hits[s] == 0 { continue }
         report.voted_structures += 1
-        if tally.hits[s].to_u64() >= need_pairs && std.u64.popcount(tally.mask[s]) >= need_residues { passed.push(s) }
+        if tally.hits[s].to_u64() < need_pairs || std.u64.popcount(tally.mask[s]) < need_residues { continue }
+        if want.size > 0 {
+            near.clear()
+            for i in 0..n { near.push(open[i]) }
+            for p in 0..plan.pairs.len() {
+                if (tally.met[s * words + p / 64] >> (p % 64)) & 1 == 0 { continue }
+                let a = plan.pairs[p].a.to_u64()
+                let b = plan.pairs[p].b.to_u64()
+                near[a] = near[a] | (one << b)
+                near[b] = near[b] | (one << a)
+            }
+            if !hangs_together(near, want) { continue }
+        }
+        passed.push(s)
     }
     report.gated = passed.len()
     if passed.len() > max_structures {
@@ -633,36 +863,78 @@ priv fn stage_one(index: IndexView, plan: Plan, need_residues: u64, need_pairs: 
 
 /// True when `key`, the key of a structure's residue pair, is one that was looked up for
 /// query pair `pair`.
-priv fn admitted(plan: Plan, pair: QueryPair, key: PairKey) -> bool {
+priv fn admitted(lookups: [PairLookup], pair: QueryPair, key: PairKey) -> bool {
     for l in pair.from.to_u64()..pair.to.to_u64() {
-        let look = plan.lookups[l]
+        let look = lookups[l]
         if look.id == key.shard() && look.probe.admits(key) { return true }
     }
     false
 }
 
 /// Finds the seeds of one structure: for every query pair, the pairs of the structure's
-/// residues of the right types that are as far apart (CA-CA) as the query's, to within
-/// `pair_tolerance`, and whose key is one the query pair was looked up under. With `direct`
-/// no key is consulted: every pair at the right distance is a seed.
-///
-/// `members[starts[t]..starts[t + 1]]` are the structure's residues a query residue of the
-/// `t`-th type may match, and `slot[i]` is the type of query residue `i`.
-priv fn find_seeds(plan: Plan, hs: [Site], ht: [Tip], members: [u32], starts: [u64], slot: [u64], pair_tolerance: f64, direct: bool, mut seeds: Vec<Seed>) {
-    for pair in plan.pairs {
-        let ta = slot[pair.a.to_u64()]
-        let tb = slot[pair.b.to_u64()]
-        for x in starts[ta]..starts[ta + 1] {
-            let ha = members[x].to_u64()
-            for y in starts[tb]..starts[tb + 1] {
-                let hb = members[y].to_u64()
+/// residues of the right types whose CA-CA, CB-CB and tip-tip distances are the query's to
+/// within `pair_tolerance`, `seed_cb` and `seed_ff`. The distances are taken from the decoded
+/// coordinates, not from the buckets the pair was hashed into, so a pair that fell one bin off
+/// its query pair is a seed like any other. With `by_keys` a pair must instead sit under a
+/// looked-up key (what v2.0 did); with `direct` every pair at the right CA-CA distance is a
+/// seed.
+priv fn find_seeds(fr: Frames, pool: Pool, rules: Rules, by_keys: bool, direct: bool, mut seeds: Vec<Seed>) {
+    let hs = fr.hs
+    let ht = fr.ht
+    for pair in fr.pairs {
+        let ta = pool.slot[pair.a.to_u64()]
+        let tb = pool.slot[pair.b.to_u64()]
+        for x in pool.starts[ta]..pool.starts[ta + 1] {
+            let ha = pool.members[x].to_u64()
+            for y in pool.starts[tb]..pool.starts[tb + 1] {
+                let hb = pool.members[y].to_u64()
                 if ha == hb { continue }
-                if (hs[ha].ca.dist(hs[hb].ca) - pair.dca).abs() > pair_tolerance { continue }
-                if !direct && !admitted(plan, pair, site_pair_key(hs[ha], ht[ha].at, hs[hb], ht[hb].at)) { continue }
+                if (hs[ha].ca.dist(hs[hb].ca) - pair.dca).abs() > rules.pair_tolerance { continue }
+                if !direct {
+                    if by_keys {
+                        if !admitted(fr.lookups, pair, site_pair_key(hs[ha], ht[ha].at, hs[hb], ht[hb].at)) { continue }
+                    } else {
+                        if (hs[ha].cb.dist(hs[hb].cb) - pair.dcb).abs() > rules.seed_cb { continue }
+                        if pair.tips && ht[ha].present && ht[hb].present && (ht[ha].at.dist(ht[hb].at) - pair.dff).abs() > rules.seed_ff { continue }
+                    }
+                }
                 seeds.push(Seed { qa: pair.a, qb: pair.b, ha: ha.to_u32(), hb: hb.to_u32() })
             }
         }
     }
+}
+
+/// True when a seed can still grow into a match of `least` query residues: beside its own
+/// two, enough other query residues have a residue of the right type in the structure that
+/// is as far from both seed residues (CA-CA) as the query says. Distances alone, no
+/// superposition: what throws most seeds out before one is computed.
+priv fn seed_feasible(fr: Frames, pool: Pool, tolerance: f64, seed: Seed, least: u64) -> bool {
+    let q = fr.q
+    let hs = fr.hs
+    let qa = seed.qa.to_u64()
+    let qb = seed.qb.to_u64()
+    let ha = seed.ha.to_u64()
+    let hb = seed.hb.to_u64()
+    let found: u64 = 2
+    let left = q.len - 2
+    for c in 0..q.len {
+        if c == qa || c == qb { continue }
+        if found >= least { return true }
+        if found + left < least { return false }
+        left -= 1
+        let da = q[c].ca.dist(q[qa].ca)
+        let db = q[c].ca.dist(q[qb].ca)
+        let t = pool.slot[c]
+        let met = for x in pool.starts[t]..pool.starts[t + 1] {
+            let h = pool.members[x].to_u64()
+            if h == ha || h == hb { continue }
+            if (hs[h].ca.dist(hs[ha].ca) - da).abs() > tolerance { continue }
+            if (hs[h].ca.dist(hs[hb].ca) - db).abs() > tolerance { continue }
+            break true
+        } else { false }
+        if met { found += 1 }
+    }
+    found >= least
 }
 
 // ── stages 3 and 4: alignments ───────────────────────────────────────────────────────────────
@@ -697,8 +969,49 @@ priv fn fit_backbone(fr: Frames, mapping: [u64]) -> Option<Superposition> {
 /// the search aligns with, or `.None` when nothing is matched. Every residue pair has a total
 /// weight of one (times the structure residue's confidence, when that is asked for): CA and CB
 /// share it evenly, after the tip has taken its share when both residues have one.
+///
+/// A tip further than `tip_cap` from where the fit puts it is a side chain in another rotamer:
+/// the fit is then made again without such tips, and in its RMSD every tip counts for its
+/// distance or for `tip_cap`, whichever is less.
 priv fn fit_mapping(fr: Frames, mapping: [u64]) -> Option<Superposition> {
     if !fr.al.func && !fr.al.plddt { return fit_backbone(fr, mapping) }
+    let .Some(first) = fit_points(fr, mapping, 0) else { return .None }
+    if !fr.al.func || !(fr.al.tip_cap > 0.0) { return .Some(first) }
+    let cap2 = fr.al.tip_cap * fr.al.tip_cap
+    let loose: u64 = 0
+    let one: u64 = 1
+    for i in 0..fr.q.len {
+        let h = mapping[i]
+        if h == UNMATCHED || i >= 64 || !(tip_share(fr, i, h) > 0.0) { continue }
+        let dt = first.transform.apply(fr.qt[i].at).sub(fr.ht[h].at)
+        if dt.dot(dt) > cap2 { loose = loose | (one << i) }
+    }
+    if loose == 0 { return .Some(first) }
+    let .Some(second) = fit_points(fr, mapping, loose) else { return .None }
+    let total: f64 = 0.0
+    let weight: f64 = 0.0
+    for i in 0..fr.q.len {
+        let h = mapping[i]
+        if h == UNMATCHED { continue }
+        let trust = if fr.al.plddt { confidence_weight(fr.ht[h].plddt) } else { 1.0 }
+        total += trust * pair_deviation(fr, second, i, h)
+        weight += trust
+    }
+    let rmsd = if weight > 0.0 { (total / weight).sqrt() } else { 0.0 }
+    .Some(Superposition { transform: second.transform, rmsd, max_dist_dev: second.max_dist_dev })
+}
+
+/// The best superposition of the matched part of `mapping` over the atoms the search aligns,
+/// every tip counted for its whole distance however far it sits: the plain least-squares fit
+/// a hit's `rmsd` is reported from. `fit` itself when no tip is capped.
+priv fn whole_fit(fr: Frames, mapping: [u64], fit: Superposition) -> Superposition {
+    if !fr.al.func || !(fr.al.tip_cap > 0.0) { return fit }
+    if fit_points(fr, mapping, 0) is .Some(plain) { plain } else { fit }
+}
+
+/// The weighted superposition `fit_mapping` describes, without the tips of the query residues
+/// that have a bit in `skip`.
+priv fn fit_points(fr: Frames, mapping: [u64], skip: u64) -> Option<Superposition> {
     let from: Vec<Vec3> = []
     let onto: Vec<Vec3> = []
     let weights: Vec<f64> = []
@@ -713,7 +1026,7 @@ priv fn fit_mapping(fr: Frames, mapping: [u64]) -> Option<Superposition> {
         from.push(fr.q[i].cb)
         onto.push(fr.hs[h].cb)
         weights.push(trust * (1.0 - tip) * 0.5)
-        if tip > 0.0 {
+        if tip > 0.0 && (i >= 64 || (skip >> i) & 1 == 0) {
             from.push(fr.qt[i].at)
             onto.push(fr.ht[h].at)
             weights.push(trust * tip)
@@ -728,7 +1041,8 @@ priv fn fit_mapping(fr: Frames, mapping: [u64]) -> Option<Superposition> {
 
 /// How badly query residue `i`, moved by `fit`, sits on structure residue `h`: the squared
 /// deviations of the aligned atoms, CA and CB summed when those are all that is aligned and
-/// weighted as in `fit_mapping` otherwise. Only compared with other values of the same search.
+/// weighted as in `fit_mapping` otherwise, the tip's capped at `tip_cap`. Only compared with
+/// other values of the same search.
 priv fn pair_deviation(fr: Frames, fit: Superposition, i: u64, h: u64) -> f64 {
     let dca = fit.transform.apply(fr.q[i].ca).sub(fr.hs[h].ca)
     let dcb = fit.transform.apply(fr.q[i].cb).sub(fr.hs[h].cb)
@@ -737,7 +1051,9 @@ priv fn pair_deviation(fr: Frames, fit: Superposition, i: u64, h: u64) -> f64 {
     let tip = tip_share(fr, i, h)
     if !(tip > 0.0) { return backbone * 0.5 }
     let dt = fit.transform.apply(fr.qt[i].at).sub(fr.ht[h].at)
-    backbone * (1.0 - tip) * 0.5 + dt.dot(dt) * tip
+    let off = dt.dot(dt)
+    let cap2 = fr.al.tip_cap * fr.al.tip_cap
+    backbone * (1.0 - tip) * 0.5 + (if cap2 > 0.0 && off > cap2 { cap2 } else { off }) * tip
 }
 
 /// True when every pair of matched residues is as far apart (CA-CA) in the structure as in the
@@ -842,6 +1158,34 @@ priv fn complete_mapping(fr: Frames, rules: Rules, whole: bool, allowed: u64, mu
             if !free { continue }
             best = h
             best_cost = cost
+        }
+        if best == UNMATCHED && rules.swap_reach > 0.0 {
+            // No residue of its own type: a conservative stand-in, if one sits right there.
+            let near2 = rules.swap_reach * rules.swap_reach
+            let at_cb = fit.transform.apply(q[pick].cb)
+            let at_tip = fit.transform.apply(fr.qt[pick].at)
+            for h in 0..hs.len {
+                if !conservative(want, hs[h].aa) || fr.ht[h].plddt < rules.min_plddt { continue }
+                let dca = hs[h].ca.sub(at_ca)
+                let dcb = hs[h].cb.sub(at_cb)
+                if dca.dot(dca) > near2 || dcb.dot(dcb) > near2 { continue }
+                if fr.qt[pick].present && fr.ht[h].present {
+                    let dt = fr.ht[h].at.sub(at_tip)
+                    if dt.dot(dt) > near2 { continue }
+                }
+                let cost = pair_deviation(fr, fit, pick, h)
+                if best != UNMATCHED && cost >= best_cost { continue }
+                let free = for m in 0..n {
+                    if mapping[m] == UNMATCHED { continue }
+                    if mapping[m] == h { break false }
+                    let dq = q[pick].ca.dist(q[m].ca)
+                    let dh = hs[h].ca.dist(hs[mapping[m]].ca)
+                    if (dq - dh).abs() > rules.pair_tolerance { break false }
+                } else { true }
+                if !free { continue }
+                best = h
+                best_cost = cost
+            }
         }
         if best == UNMATCHED {
             if whole { return .None }
@@ -956,14 +1300,45 @@ priv fn seeds_by_support(seeds: [Seed], n: u64, sites: u64) -> Vec<u64> {
 /// `fit`.
 priv fn draft_of(fr: Frames, on: Target, mapping: [u64], move fit: Superposition, eff: f64, badness: f64, points: f64) -> Draft {
     let cacb_rmsd = if !fr.al.func && !fr.al.plddt { fit.rmsd } else if fit_backbone(fr, mapping) is .Some(plain) { plain.rmsd } else { fit.rmsd }
+    let whole = whole_fit(fr, mapping, fit)
     let global: Vec<u64> = [if h == UNMATCHED { UNMATCHED } else { h + on.first } for h in mapping]
     let site: Vec<u64> = [g for g in global if g != UNMATCHED]
     site.sort()
+    let kept: u64 = 0
+    let kept_idf: f64 = 0.0
+    let contacts: u64 = 0
+    let contact_sq: f64 = 0.0
+    for pair in fr.pairs {
+        let ha = mapping[pair.a.to_u64()]
+        let hb = mapping[pair.b.to_u64()]
+        if ha == UNMATCHED || hb == UNMATCHED { continue }
+        if admitted(fr.lookups, pair, site_pair_key(fr.hs[ha], fr.ht[ha].at, fr.hs[hb], fr.ht[hb].at)) {
+            kept += 1
+            kept_idf += pair.weight
+        }
+        if pair.tips && pair.dff < CONTACT_REACH && fr.ht[ha].present && fr.ht[hb].present {
+            let off = fr.ht[ha].at.dist(fr.ht[hb].at) - pair.dff
+            contacts += 1
+            contact_sq += off * off
+        }
+    }
+    let tip_max: f64 = 0.0
+    let swapped: u64 = 0
+    let one: u64 = 1
+    for i in 0..fr.q.len {
+        let h = mapping[i]
+        if h != UNMATCHED && i < 64 && fr.q[i].aa != fr.hs[h].aa && conservative(fr.q[i].aa, fr.hs[h].aa) { swapped = swapped | (one << i) }
+        if h == UNMATCHED || !fr.qt[i].present || !fr.ht[h].present { continue }
+        let dev = fit.transform.apply(fr.qt[i].at).dist(fr.ht[h].at)
+        if dev > tip_max { tip_max = dev }
+    }
     Draft {
         s: on.s,
         mapping: global,
         site,
         fit,
+        whole_rmsd: whole.rmsd,
+        whole_dev: whole.max_dist_dev,
         cacb_rmsd,
         eff,
         badness,
@@ -975,6 +1350,12 @@ priv fn draft_of(fr: Frames, on: Target, mapping: [u64], move fit: Superposition
         turn: Rigid { rot: Mat3.identity(), shift: Vec3.zero() },
         hinge_shift: 0.0,
         hinge_deg: 0.0,
+        kept,
+        kept_idf,
+        swapped,
+        contacts,
+        contact_dev: if contacts > 0 { (contact_sq / contacts.to_f64()).sqrt() } else { 0.0 },
+        tip_max,
         votes: 0,
         idf: 0.0,
         score: 0.0,
@@ -987,8 +1368,9 @@ priv fn draft_of(fr: Frames, on: Target, mapping: [u64], move fit: Superposition
 ///
 /// With `whole` every seed is tried and every query residue must find a partner. Otherwise the
 /// best-supported seeds are grown and a hit may match as few as `need` residues; `calibrated`
-/// then allows a single residue to be left out and holds the result to `partial_rmsd_limit`.
-priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: bool, need: u64, calibrated: bool, first_draft: u64, mut drafts: Vec<Draft>, mut scored: Vec<f64>, mut report: SearchReport) {
+/// then gives residues up one at a time, the one whose loss helps most first, until what is
+/// left is within `partial_rmsd_limit` or only `need` are left.
+priv fn grow_seeds(fr: Frames, pool: Pool, rules: Rules, on: Target, seeds: [Seed], whole: bool, need: u64, calibrated: bool, first_draft: u64, mut found: Verified) {
     let n = rules.n
     let q = fr.q
     let hs = fr.hs
@@ -1000,8 +1382,8 @@ priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: b
     // matches found before a calibrated pass count: a seed inside one has nothing to add.
     let grown: Vec<Vec<u64>> = []
     if calibrated {
-        for d in first_draft..drafts.len() {
-            grown.push([if g == UNMATCHED { UNMATCHED } else { g - first } for g in drafts[d].mapping])
+        for d in first_draft..found.drafts.len() {
+            grown.push([if g == UNMATCHED { UNMATCHED } else { g - first } for g in found.drafts[d].mapping])
         }
     }
     let known_before = grown.len()
@@ -1015,8 +1397,8 @@ priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: b
         // A seed that is part of an alignment already accepted here (or, when alignments may
         // be partial, already grown here) adds nothing.
         let known = if whole {
-            for d in first_draft..drafts.len() {
-                let m = drafts[d].mapping
+            for d in first_draft..found.drafts.len() {
+                let m = found.drafts[d].mapping
                 if m[qa] == ha + first && m[qb] == hb + first { break true }
             } else { false }
         } else {
@@ -1025,6 +1407,7 @@ priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: b
             } else { false }
         }
         if known { continue }
+        if !seed_feasible(fr, pool, rules.pair_tolerance, seed, need) { continue }
         let mapping: Vec<u64> = [UNMATCHED for _ in 0..n]
         mapping[qa] = ha
         mapping[qb] = hb
@@ -1033,9 +1416,15 @@ priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: b
             grown.push(mapping.clone())
             if !calibrated {
                 trim_mapping(fr, rules.max_rmsd, need, move full, mut mapping)
-            } else if matched_count(mapping) == n && full.rmsd > rules.max_rmsd {
-                shed_one(fr, move full, mut mapping)
-            } else { full }
+            } else {
+                let held = full
+                loop {
+                    let left = matched_count(mapping)
+                    if left <= need || left <= 3 || held.rmsd <= partial_rmsd_limit(rules.max_rmsd, left, n) { break }
+                    held = shed_one(fr, move held, mut mapping)
+                }
+                held
+            }
         }
         if !pairs_consistent(q, hs, mapping, rules.pair_tolerance) { continue }
         let matched = matched_count(mapping)
@@ -1043,23 +1432,23 @@ priv fn grow_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], whole: b
         // The penalized RMSD under calibrated matching. Otherwise RMSD alone when every residue
         // is matched, and each residue past the fewest allowed counts as one whole RMSD limit.
         let badness = if rules.adaptive { eff } else if matched >= need { fit.rmsd - rules.max_rmsd * (matched - need).to_f64() } else { fit.rmsd + rules.max_rmsd * (need - matched).to_f64() }
-        report.candidates += 1
-        scored.push(badness)
+        found.candidates += 1
+        found.scored.push(badness)
         let limit = if calibrated { partial_rmsd_limit(rules.max_rmsd, matched, n) } else { rules.max_rmsd }
         if fit.rmsd > limit || matched < need { continue }
         let draft = draft_of(fr, on, mapping, move fit, eff, badness, fit_weight(fr, mapping).points())
         // The draft already kept for these residues of this structure, when there is one.
-        let twin: Option<u64> = for d in first_draft..drafts.len() {
-            if same_site(drafts[d].site, draft.site) { break .Some(d) }
-            if !whole && shared_pairs(drafts[d].mapping, draft.mapping) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
+        let twin: Option<u64> = for d in first_draft..found.drafts.len() {
+            if same_site(found.drafts[d].site, draft.site) { break .Some(d) }
+            if !whole && shared_pairs(found.drafts[d].mapping, draft.mapping) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
         } else { .None }
         if twin is .Some(d) {
             // Under calibrated matching a match of more residues is never given up for one of
             // fewer in the same place.
-            let better = if rules.adaptive && matched != drafts[d].site.len() { matched > drafts[d].site.len() } else { badness < drafts[d].badness }
-            if better { drafts[d] = draft }
+            let better = if rules.adaptive && matched != found.drafts[d].site.len() { matched > found.drafts[d].site.len() } else { badness < found.drafts[d].badness }
+            if better { found.drafts[d] = draft }
         } else {
-            drafts.push(draft)
+            found.drafts.push(draft)
         }
     }
 }
@@ -1089,80 +1478,6 @@ priv fn hinge_between(a: Rigid, b: Rigid, pivot: Vec3) -> Hinge {
         + a.rot.zx * b.rot.zx + a.rot.zy * b.rot.zy + a.rot.zz * b.rot.zz
     let cos = std.num.clamp((trace - 1.0) / 2.0, -1.0, 1.0)
     Hinge { deg: std.f64.acos(cos) * 180.0 / std.f64.PI, shift: a.apply(pivot).dist(b.apply(pivot)) }
-}
-
-/// True when every pair of matched residues that the query was looked up by sits under one of
-/// its looked-up keys in the structure: the pair matches on all six of the key's measures.
-priv fn pairs_admitted(plan: Plan, fr: Frames, mapping: [u64]) -> bool {
-    for pair in plan.pairs {
-        let ha = mapping[pair.a.to_u64()]
-        let hb = mapping[pair.b.to_u64()]
-        if ha == UNMATCHED || hb == UNMATCHED { continue }
-        if !admitted(plan, pair, site_pair_key(fr.hs[ha], fr.ht[ha].at, fr.hs[hb], fr.ht[hb].at)) { return false }
-    }
-    true
-}
-
-/// A match with one residue swung away: `mapping` places every query residue but one as a
-/// rigid core (fitted as `fit`), and the last one is looked for where a stretch of chain
-/// could have carried it. The core must fit within `CORE_RMSD` and match the query pair by
-/// pair. The swung residue is of the right type, on the chain of a core residue and no
-/// further from where the core puts it than `TETHER_PER_RESIDUE` for every residue of chain
-/// between the two (and never further than `HINGE_MAX_SHIFT`), and its side chain points
-/// towards the core. The nearest such residue is taken.
-priv fn tether(index: IndexView, plan: Plan, fr: Frames, rules: Rules, on: Target, move fit: Superposition, mapping: [u64]) -> Option<Draft> fails { IndexError } {
-    let n = fr.q.len
-    if fit.rmsd > CORE_RMSD || !pairs_admitted(plan, fr, mapping) { return .None }
-    let x = for i in 0..n {
-        if mapping[i] == UNMATCHED { break i }
-    } else { n }
-    if x == n { return .None }
-    let centre = Vec3.zero()
-    for h in mapping {
-        if h != UNMATCHED { centre = centre.add(fr.hs[h].ca) }
-    }
-    centre = centre.scale(1.0 / (n - 1).to_f64())
-    let at = fit.transform.apply(fr.q[x].ca)
-    let places: Vec<ResiduePlace> = []
-    let best = UNMATCHED
-    let best_shift: f64 = 0.0
-    for h in 0..fr.hs.len {
-        if !type_matches(rules.mode, fr.q[x].aa, fr.hs[h].aa) || fr.ht[h].plddt < rules.min_plddt { continue }
-        let shift = fr.hs[h].ca.dist(at)
-        if shift > HINGE_MAX_SHIFT || (best != UNMATCHED && shift >= best_shift) { continue }
-        if holds(mapping, h) { continue }
-        // The side chain points to the core's side of the residue.
-        if !(fr.ht[h].at.sub(fr.hs[h].ca).dot(centre.sub(fr.hs[h].ca)) > 0.0) { continue }
-        if places.len() == 0 {
-            for c in mapping {
-                if c != UNMATCHED { places.push(index.residue_place(on.first + c)?) }
-            }
-        }
-        let here = index.residue_place(on.first + h)?
-        let gap: i64 = -1
-        for place in places {
-            if place.chain != here.chain { continue }
-            let apart = if place.seq > here.seq { place.seq - here.seq } else { here.seq - place.seq }
-            if gap < 0 || apart < gap { gap = apart }
-        }
-        if gap < 0 || shift > TETHER_PER_RESIDUE * gap.to_f64() { continue }
-        best = h
-        best_shift = shift
-    }
-    if best == UNMATCHED { return .None }
-    // How far the side chain is turned from where the core puts it.
-    let asked = fit.transform.rot.apply(fr.qt[x].at.sub(fr.q[x].ca))
-    let found = fr.ht[best].at.sub(fr.hs[best].ca)
-    let arms = asked.norm() * found.norm()
-    let hinge_deg = if arms > 1.0e-9 { std.f64.acos(std.num.clamp(asked.dot(found) / arms, -1.0, 1.0)) * 180.0 / std.f64.PI } else { 0.0 }
-    let points = fit_weight(fr, mapping).points()
-    let rmsd = fit.rmsd
-    let core = draft_of(fr, on, mapping, move fit, rmsd, rmsd, points)
-    let whole: Vec<u64> = [g for g in core.mapping]
-    whole[x] = best + on.first
-    let site: Vec<u64> = [g for g in whole]
-    site.sort()
-    .Some(Draft { mapping: whole, site, mode: MODE_TETHERED, hinge_shift: best_shift, hinge_deg, ..core })
 }
 
 /// A match in two rigid pieces: `mapping` places some of the query's residues as one piece
@@ -1229,6 +1544,11 @@ priv fn second_lobe(fr: Frames, rules: Rules, on: Target, seeds: [Seed], tries: 
     let w2 = fit_weight(fr, best_map)
     // The two pieces as one fit: every point's deviation under its own piece's motion.
     let rmsd = ((w1.sum * fit.rmsd * fit.rmsd + w2.sum * second.rmsd * second.rmsd) / (w1.sum + w2.sum)).sqrt()
+    // The same with every tip counted whole, for the report.
+    let plain_a = whole_fit(fr, mapping, fit)
+    let plain_b = whole_fit(fr, best_map, second)
+    let whole_rmsd = ((w1.sum * plain_a.rmsd * plain_a.rmsd + w2.sum * plain_b.rmsd * plain_b.rmsd) / (w1.sum + w2.sum)).sqrt()
+    let whole_dev = std.num.max(plain_a.max_dist_dev, plain_b.max_dist_dev)
     let both: Vec<u64> = [if mapping[i] != UNMATCHED { mapping[i] } else { best_map[i] } for i in 0..n]
     let joined = Superposition { transform: fit.transform, rmsd, max_dist_dev: std.num.max(fit.max_dist_dev, second.max_dist_dev) }
     let whole = draft_of(fr, on, both, move joined, rmsd, rmsd, w1.points() + w2.points())
@@ -1240,19 +1560,20 @@ priv fn second_lobe(fr: Frames, rules: Rules, on: Target, seeds: [Seed], tries: 
             ((na * a.rmsd * a.rmsd + nb * b.rmsd * b.rmsd) / (na + nb)).sqrt()
         } else { rmsd }
     } else { rmsd }
-    .Some(Draft { cacb_rmsd, mode: MODE_TWO_LOBE, lobe: rest, turn: second.transform, hinge_shift: best_hinge.shift, hinge_deg: best_hinge.deg, ..whole })
+    .Some(Draft { whole_rmsd, whole_dev, cacb_rmsd, mode: MODE_TWO_LOBE, lobe: rest, turn: second.transform, hinge_shift: best_hinge.shift, hinge_deg: best_hinge.deg, ..whole })
 }
 
 /// Looks for hinged matches in a structure that holds no rigid one. The best-supported seeds
-/// are grown as far as they go rigidly. What places every residue but one is tried as a core
-/// with that residue swung away (`tether`), a full placement that fits too badly after giving
-/// up its worst residue; what places fewer is tried as the first of two pieces
-/// (`second_lobe`). One draft is kept per site.
-priv fn bend_seeds(index: IndexView, plan: Plan, fr: Frames, rules: Rules, on: Target, seeds: [Seed], mut drafts: Vec<Draft>, mut report: SearchReport) fails { IndexError } {
+/// are grown as far as they go rigidly; what they place is cut back until at least two query
+/// residues are left over, and tried as the first of two pieces (`second_lobe`). One draft is
+/// kept per site. (v2.0 also tried a rigid core with a single residue swung away; on the
+/// benchmark that brought 93 right hits for 26,473 wrong ones and is gone.)
+priv fn bend_seeds(fr: Frames, rules: Rules, on: Target, seeds: [Seed], mut found: Verified) {
     let n = rules.n
+    if n < 4 { return }
     let tries = seeds_by_support(seeds, n, fr.hs.len)
     let grown: Vec<Vec<u64>> = []
-    let first_draft = drafts.len()
+    let first_draft = found.drafts.len()
     for i in tries {
         if grown.len() >= SEEDS_GROWN_PER_STRUCTURE { break }
         let seed = seeds[i]
@@ -1267,33 +1588,36 @@ priv fn bend_seeds(index: IndexView, plan: Plan, fr: Frames, rules: Rules, on: T
         mapping[qb] = seed.hb.to_u64()
         let .Some(full) = complete_mapping(fr, rules, false, EVERY_RESIDUE, mut mapping) else { continue }
         grown.push(mapping.clone())
-        let fit = if matched_count(mapping) == n { shed_one(fr, move full, mut mapping) } else { full }
+        let fit = full
+        while matched_count(mapping) + 2 > n && matched_count(mapping) > 3 {
+            fit = shed_one(fr, move fit, mut mapping)
+        }
         let matched = matched_count(mapping)
-        let bent: Option<Draft> = if matched + 1 == n {
-            tether(index, plan, fr, rules, on, move fit, mapping)?
-        } else if matched >= 2 && matched + 2 <= n {
-            second_lobe(fr, rules, on, seeds, tries, move fit, mapping)
-        } else { .None }
-        let .Some(draft) = bent else { continue }
-        report.candidates += 1
-        let twin: Option<u64> = for d in first_draft..drafts.len() {
-            if same_site(drafts[d].site, draft.site) || shared_pairs(drafts[d].mapping, draft.mapping) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
+        if matched < 2 || matched + 2 > n { continue }
+        let .Some(draft) = second_lobe(fr, rules, on, seeds, tries, move fit, mapping) else { continue }
+        found.candidates += 1
+        let twin: Option<u64> = for d in first_draft..found.drafts.len() {
+            if same_site(found.drafts[d].site, draft.site) || shared_pairs(found.drafts[d].mapping, draft.mapping) >= SAME_PLACEMENT_PAIRS { break .Some(d) }
         } else { .None }
         if twin is .Some(d) {
-            if draft.badness < drafts[d].badness { drafts[d] = draft }
+            if draft.badness < found.drafts[d].badness { found.drafts[d] = draft }
         } else {
-            drafts.push(draft)
+            found.drafts.push(draft)
         }
     }
 }
 
 // ── one pass over the index ──────────────────────────────────────────────────────────────────
 
-/// What one pass over the index found.
-priv struct Scan {
+/// What verifying a run of structures found.
+priv struct Verified {
     drafts: Vec<Draft>,
     /// What the z-score is taken over: every full alignment scored, good or not.
     scored: Vec<f64>,
+    seeds: u64,
+    candidates: u64,
+    /// Why the index could not be read, when it could not.
+    failed: Option<str>,
 }
 
 /// The fewest query pairs a structure must hold to be verified: `share` of the pairs a match
@@ -1302,39 +1626,34 @@ priv struct Scan {
 /// match with one residue fewer.
 priv fn pairs_needed(pairs: u64, n: u64, need: u64, share: f64, flexible: bool) -> u64 {
     let all = (n * (n - 1)).to_f64()
-    let part = if flexible { 0.5 * ((need - 1) * (need - 2)).to_f64() } else { (need * (need - 1)).to_f64() }
+    let part = if flexible && need >= 3 { 0.5 * ((need - 1) * (need - 2)).to_f64() } else { (need * (need - 1)).to_f64() }
     let want = share * pairs.to_f64() * part / all - 1.0e-9
     let k: u64 = 1
     while k < pairs && k.to_f64() < want { k += 1 }
     k
 }
 
-/// Searches the index for the planned query: gathers the structures worth decoding (all of
-/// them with `direct`, which consults no key), then seeds, grows and scores alignments
-/// structure by structure.
-priv fn scan(index: IndexView, plan: Plan, opts: SearchOptions, direct: bool, mut report: SearchReport) -> Scan fails { IndexError } {
+/// What verifying needs to know beside the plan.
+priv struct Setup {
+    rules: Rules,
+    al: Aligner,
+    /// The fewest residues a hit of the first pass matches, and whether that is all of them.
+    need: u64,
+    whole: bool,
+    flexible: bool,
+    by_keys: bool,
+    direct: bool,
+    /// The different residue types of the query; `slot[i]` is the one of query residue `i`.
+    types: Vec<u8>,
+    slot: Vec<u64>,
+}
+
+priv fn setup_of(plan: Plan, opts: SearchOptions, direct: bool) -> Setup {
     let n = plan.q.len()
     let need = if opts.adaptive { n } else { residues_needed(n, opts.coverage) }
-    let whole = need == n
-    let rules = Rules { n, mode: opts.mode, adaptive: opts.adaptive, reach: 2.0 * opts.max_rmsd + opts.tolerance, pair_tolerance: opts.tolerance + PAIR_SLACK, max_rmsd: opts.max_rmsd, miss_penalty: opts.miss_penalty, min_plddt: opts.min_plddt.to_f64() }
-    let al = Aligner { func: opts.atoms == .Func && opts.tip_weight > 0.0, plddt: opts.plddt_weight, tip_weight: opts.tip_weight }
-
-    let picked: Vec<u64> = if direct {
-        report.voted_structures = index.n_structures
-        report.gated = index.n_structures
-        [s for s in 0..index.n_structures]
-    } else {
-        // Residues that are part of no pair cannot be met by a lookup, and a hinged match
-        // may have one residue whose every pair is bent.
-        let unseen = n - std.u64.popcount(plan.coverable) + (if opts.flexible { 1 } else { 0 })
-        // A calibrated partial match may leave one residue of four or more out: the gate
-        // must let through what the rescue below can still make a hit of.
-        let gate = if opts.adaptive && n >= 4 { n - 1 } else { need }
-        let need_residues: u64 = if gate > unseen + 2 { gate - unseen } else { 2 }
-        stage_one(index, plan, need_residues, pairs_needed(plan.pairs.len(), n, gate, opts.pair_share, opts.flexible), opts.max_seeds, mut report)?
-    }
-
-    // The different residue types of the query; slot[i] is the one of query residue i.
+    let floor = if opts.adaptive { least_matched(n, opts.partial_share, opts.partial_four) } else { need }
+    let rules = Rules { n, mode: opts.mode, adaptive: opts.adaptive, floor, reach: 2.0 * opts.max_rmsd + opts.tolerance, pair_tolerance: opts.tolerance + PAIR_SLACK, seed_cb: opts.seed_cb, seed_ff: opts.seed_ff, max_rmsd: opts.max_rmsd, swap_reach: if opts.swap_reach > 0.0 { opts.swap_reach } else { 0.0 }, miss_penalty: opts.miss_penalty, min_plddt: opts.min_plddt.to_f64() }
+    let al = Aligner { func: opts.atoms == .Func && opts.tip_weight > 0.0, plddt: opts.plddt_weight, tip_weight: opts.tip_weight, tip_cap: if opts.tip_cap > 0.0 { opts.tip_cap } else { 0.0 } }
     let types: Vec<u8> = []
     let slot: Vec<u64> = []
     for site in plan.q {
@@ -1344,9 +1663,36 @@ priv fn scan(index: IndexView, plan: Plan, opts: SearchOptions, direct: bool, mu
         if at == types.len() { types.push(site.aa) }
         slot.push(at)
     }
+    Setup { rules, al, need, whole: need == n, flexible: opts.flexible, by_keys: opts.key_seeds, direct, types, slot }
+}
 
-    let drafts: Vec<Draft> = []
-    let scored: Vec<f64> = []
+/// The structures worth decoding for the planned query: the ones that hold enough of its
+/// pairs, or all of them with `direct`, which consults no key.
+priv fn pick(index: IndexView, plan: Plan, opts: SearchOptions, setup: Setup, mut report: SearchReport) -> Vec<u64> fails { IndexError } {
+    if setup.direct {
+        report.voted_structures = index.n_structures
+        report.gated = index.n_structures
+        return [s for s in 0..index.n_structures]
+    }
+    let n = setup.rules.n
+    // Residues that are part of no pair cannot be met by a lookup, and a hinged match may
+    // have one residue whose every pair is bent.
+    let unseen = n - std.u64.popcount(plan.coverable) + (if opts.flexible { 1 } else { 0 })
+    // A calibrated partial match may leave residues out: the gate must let through what
+    // the second pass can still make a hit of.
+    let gate = setup.rules.floor
+    let need_residues: u64 = if gate > unseen + 2 { gate - unseen } else { 2 }
+    // The residues of a match all pair with each other; a hinged one's do not.
+    let asked = !opts.flexible && opts.clique_miss < CLIQUE_OFF && gate >= 3 && n < 64
+    let miss = if gate == 3 { 0 } else { opts.clique_miss }
+    let want = if asked && gate > miss + 1 { Clique { size: gate, degree: gate - 1 - miss } } else { Clique { size: 0, degree: 0 } }
+    stage_one(index, plan, need_residues, pairs_needed(plan.pairs.len(), n, gate, opts.pair_share, opts.flexible), want, opts.max_seeds, mut report)?
+}
+
+/// Seeds, grows and scores alignments on the structures `picked`, one after the other.
+priv fn verify_into(index: IndexView, plan: Plan, setup: Setup, picked: [u64], mut found: Verified) fails { IndexError } {
+    let rules = setup.rules
+    let n = rules.n
     let hs: Vec<Site> = []
     let ht: Vec<Tip> = []
     let members: Vec<u32> = []
@@ -1354,33 +1700,75 @@ priv fn scan(index: IndexView, plan: Plan, opts: SearchOptions, direct: bool, mu
     let seeds: Vec<Seed> = []
     for s in picked {
         let range = index.structure_residues(s)?
-        index.load_structure(s, mut hs, mut ht)?
+        let record = index.record(s)?
+        record.load(mut hs, mut ht)?
         members.clear()
         starts.clear()
-        for t in types {
+        for t in setup.types {
             starts.push(members.len())
             for h in 0..hs.len() {
-                if type_matches(opts.mode, t, hs[h].aa) && ht[h].plddt >= rules.min_plddt { members.push(h.to_u32()) }
+                if type_matches(rules.mode, t, hs[h].aa) && ht[h].plddt >= rules.min_plddt { members.push(h.to_u32()) }
             }
         }
         starts.push(members.len())
+        let fr = Frames { q: plan.q.view_of(), qt: plan.qt.view_of(), hs: hs.view_of(), ht: ht.view_of(), al: setup.al, pairs: plan.pairs.view_of(), lookups: plan.lookups.view_of() }
+        let pool = Pool { members: members.view_of(), starts: starts.view_of(), slot: setup.slot.view_of() }
         seeds.clear()
-        find_seeds(plan, hs, ht, members, starts, slot, rules.pair_tolerance, direct, mut seeds)
+        find_seeds(fr, pool, rules, setup.by_keys, setup.direct, mut seeds)
         if seeds.len() == 0 { continue }
         seeds.sort()
-        report.seeds += seeds.len()
-        let fr = Frames { q: plan.q.view_of(), qt: plan.qt.view_of(), hs: hs.view_of(), ht: ht.view_of(), al }
-        let on = Target { s, first: range.from, pairs: index.structure_pairs(s)? }
-        let first_draft = drafts.len()
-        grow_seeds(fr, rules, on, seeds, whole, need, false, first_draft, mut drafts, mut scored, mut report)
-        if opts.adaptive && n >= 4 {
-            grow_seeds(fr, rules, on, seeds, false, n - 1, true, first_draft, mut drafts, mut scored, mut report)
+        found.seeds += seeds.len()
+        let on = Target { s, first: range.from, pairs: record.pairs }
+        let first_draft = found.drafts.len()
+        grow_seeds(fr, pool, rules, on, seeds, setup.whole, setup.need, false, first_draft, mut found)
+        if rules.adaptive && rules.floor < n {
+            grow_seeds(fr, pool, rules, on, seeds, false, rules.floor, true, first_draft, mut found)
         }
-        if opts.flexible && drafts.len() == first_draft {
-            bend_seeds(index, plan, fr, rules, on, seeds, mut drafts, mut report)?
+        if setup.flexible && found.drafts.len() == first_draft {
+            bend_seeds(fr, rules, on, seeds, mut found)
         }
     }
-    Scan { drafts, scored }
+}
+
+/// Nothing verified yet.
+priv fn Verified.none() -> Verified { Verified { drafts: [], scored: [], seeds: 0, candidates: 0, failed: .None } }
+
+/// Adds what `part` found on the structures after the ones `all` covers.
+priv fn Verified.absorb(mut all: Verified, move part: Verified) {
+    all.seeds += part.seeds
+    all.candidates += part.candidates
+    if part.failed is .Some(why) {
+        if all.failed is .None { all.failed = .Some(why.clone()) }
+    }
+    let drafts = part.drafts
+    for d in move drafts { all.drafts.push(d) }
+    for r in part.scored { all.scored.push(r) }
+}
+
+/// `verify_into`, with what went wrong kept beside what was found.
+priv fn verify_range(index: IndexView, plan: Plan, setup: Setup, picked: [u64]) -> Verified {
+    let found = Verified.none()
+    try { verify_into(index, plan, setup, picked, mut found)? } catch {
+        IndexError { why } => { found.failed = .Some(why) },
+    }
+    found
+}
+
+/// `verify_range` on every thread there is: the structures are dealt out in batches of
+/// `VERIFY_BATCH` and what the batches found is put back in the structures' order, so the
+/// outcome is the one `verify_range` gives.
+priv fn verify_spread(index: IndexView, plan: Plan, setup: Setup, picked: [u64]) -> Verified needs { std.tasks.Tasks } {
+    if picked.len < 2 * VERIFY_BATCH { return verify_range(index, plan, setup, picked) }
+    let batches: Vec<u64> = []
+    let at: u64 = 0
+    while at < picked.len {
+        batches.push(at)
+        at += VERIFY_BATCH
+    }
+    let parts = std.tasks.par_map_dynamic(batches, 1) { from => verify_range(index, plan, setup, picked[from..(if from + VERIFY_BATCH < picked.len { from + VERIFY_BATCH } else { picked.len })]) }
+    let all = Verified.none()
+    for part in move parts { all.absorb(move part) }
+    all
 }
 
 // ── E-values ─────────────────────────────────────────────────────────────────────────────────
@@ -1416,6 +1804,52 @@ priv fn ln_trials(background: Background, mode: MatchMode, q: [Site], mapping: [
     total + ln_choose(q.len, m)
 }
 
+/// What `rarest_tree` finds.
+@derive(Copy)
+priv struct TreeWorth {
+    idf: f64,
+    edges: u64,
+}
+
+/// The spanning tree of greatest summed `rarity` over the query residues matched in `mapping`,
+/// its edges the query pairs among them: the `m - 1` pairs that place every matched residue
+/// against another one, each as rarely as the index allows. Residues that no pair joins to the
+/// others add no edge.
+priv fn rarest_tree(pairs: [QueryPair], mapping: [u64]) -> TreeWorth {
+    let n = mapping.len
+    let worth: Vec<f64> = [-1.0 for _ in 0..(n * n)]
+    for pair in pairs {
+        let a = pair.a.to_u64()
+        let b = pair.b.to_u64()
+        if mapping[a] == UNMATCHED || mapping[b] == UNMATCHED { continue }
+        worth[a * n + b] = pair.rarity
+        worth[b * n + a] = pair.rarity
+    }
+    let best: Vec<f64> = [-1.0 for _ in 0..n]
+    let done: Vec<bool> = [mapping[i] == UNMATCHED for i in 0..n]
+    let idf: f64 = 0.0
+    let edges: u64 = 0
+    for _ in 0..n {
+        // The residue outside the tree with the rarest pair into it; any one left when none
+        // has a pair into it.
+        let pick = n
+        for i in 0..n {
+            if done[i] { continue }
+            if pick == n || best[i] > best[pick] { pick = i }
+        }
+        if pick == n { break }
+        done[pick] = true
+        if best[pick] >= 0.0 {
+            idf += best[pick]
+            edges += 1
+        }
+        for i in 0..n {
+            if !done[i] && worth[pick * n + i] > best[i] { best[i] = worth[pick * n + i] }
+        }
+    }
+    TreeWorth { idf, edges }
+}
+
 /// One chance match, as the E-value model sees it.
 @derive(Copy)
 priv struct Decoy {
@@ -1425,15 +1859,27 @@ priv struct Decoy {
     rmsd: f64,
 }
 
-/// How many degrees of freedom a hinge takes from a draft's fit: three for a residue swung
-/// away, six for a second rigid piece.
+/// How many degrees of freedom a hinge takes from a draft's fit: six for a second rigid piece.
 priv fn hinge_freedom(mode: u8) -> f64 {
-    if mode == MODE_TWO_LOBE { 6.0 } else if mode == MODE_TETHERED { 3.0 } else { 0.0 }
+    if mode == MODE_TWO_LOBE { 6.0 } else { 0.0 }
 }
 
 priv fn decoy_of(background: Background, mode: MatchMode, q: [Site], draft: Draft) -> Decoy {
     let points = draft.points * POINT_SHARE
-    Decoy { ln_trials: ln_trials(background, mode, q, draft.mapping, draft.pairs), nu: fit_freedom(points, hinge_freedom(draft.mode)), points, rmsd: draft.fit.rmsd }
+    // A residue that took a conservative stand-in could have taken either type.
+    let wider: f64 = 0.0
+    if draft.swapped != 0 {
+        for i in 0..q.len {
+            if i >= 64 || (draft.swapped >> i) & 1 == 0 { continue }
+            let own = type_chance(background, mode, q[i].aa)
+            let both = own
+            for code in 0..TYPE_CODES {
+                if conservative(q[i].aa, code.to_u8()) && !type_matches(mode, q[i].aa, code.to_u8()) { both += background.type_share(code.to_u8()) }
+            }
+            wider += std.f64.ln(both / own)
+        }
+    }
+    Decoy { ln_trials: wider + ln_trials(background, mode, q, draft.mapping, draft.pairs), nu: fit_freedom(points, hinge_freedom(draft.mode)), points, rmsd: draft.fit.rmsd }
 }
 
 /// How many matches as good as `decoy` chance is expected to bring in `structures` structures
@@ -1525,7 +1971,7 @@ priv fn fragment_accession(id: str) -> Option<str> {
 }
 
 priv fn mode_name(mode: u8) -> str {
-    if mode == MODE_TWO_LOBE { "two_lobe" } else if mode == MODE_TETHERED { "tethered" } else { "rigid" }
+    if mode == MODE_TWO_LOBE { "two_lobe" } else { "rigid" }
 }
 
 /// Finds every placement of `query` in the structures of `index`.
@@ -1552,12 +1998,69 @@ pub fn search(index: IndexView, query: MotifQuery, opts: SearchOptions) -> Searc
     search_by(index, query, opts, false)?
 }
 
+/// `search`, with the structures verified on every thread `std.tasks.Tasks` offers. The
+/// outcome is the same hit for hit.
+pub fn search_parallel(index: IndexView, query: MotifQuery, opts: SearchOptions) -> SearchReport needs { std.tasks.Tasks } fails { IndexError, QueryError } {
+    let report = blank_report()
+    let head = search_head(index, query, opts, opts.exhaustive, mut report)?
+    let started = std.perf.now_ns()
+    let found = verify_spread(index, head.main.plan, head.main.setup, head.main.picked)
+    let mirrored: Vec<Verified> = []
+    for side in head.mirror { mirrored.push(verify_spread(index, side.plan, side.setup, side.picked)) }
+    report.verify_ns = std.perf.now_ns() - started
+    finish_search(index, query, opts, head, move found, move mirrored, mut report)?
+    report
+}
+
 /// `search`, with the choice of which structures are verified and how their seeds are found:
 /// from the index's keys, or, with `direct`, every structure and every residue pair at the
 /// right distance, consulting no key of the index for either. The second finds every hit the
 /// first finds and is the slow reference the first is measured against.
 priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, direct: bool) -> SearchReport fails { IndexError, QueryError } {
+    let report = blank_report()
+    let head = search_head(index, query, opts, direct || opts.exhaustive, mut report)?
+    let started = std.perf.now_ns()
+    let found = verify_range(index, head.main.plan, head.main.setup, head.main.picked)
+    let mirrored: Vec<Verified> = []
+    for side in head.mirror { mirrored.push(verify_range(index, side.plan, side.setup, side.picked)) }
+    report.verify_ns = std.perf.now_ns() - started
+    finish_search(index, query, opts, head, move found, move mirrored, mut report)?
+    report
+}
+
+/// Ranks what was verified and writes the hits into `report`.
+priv fn finish_search(index: IndexView, query: MotifQuery, opts: SearchOptions, head: Head, move found: Verified, move mirrored: Vec<Verified>, mut report: SearchReport) fails { IndexError } {
+    let ranked = rank_drafts(index, opts, head, mut report, move found, move mirrored)?
+    let started = std.perf.now_ns()
+    let labels: Vec<str> = [r.label() for r in query.residues]
+    write_hits(index, opts, labels, head, ranked, mut report)?
+    report.report_ns += std.perf.now_ns() - started
+}
+
+priv fn blank_report() -> SearchReport {
+    SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, gated: 0, candidates: 0, truncated: false, skipped_structures: 0, sigma0: DEFAULT_SIGMA0, decoys: 0 }
+}
+
+/// A query made ready and the structures it is to be verified on.
+priv struct Side {
+    plan: Plan,
+    setup: Setup,
+    picked: Vec<u64>,
+}
+
+/// A search before anything is verified: `rank[i]` is the canonical number of the query
+/// residue given `i`-th, `main` the query, and `mirror` its mirror image when the scale of
+/// chance deviations is fitted to that (one entry, or none).
+priv struct Head {
+    rank: Vec<u64>,
+    main: Side,
+    mirror: Vec<Side>,
+}
+
+/// Checks the query, plans it and gathers the structures to verify.
+priv fn search_head(index: IndexView, query: MotifQuery, opts: SearchOptions, direct: bool, mut report: SearchReport) -> Head fails { IndexError, QueryError } {
     check_query(query, opts)?
+    let started = std.perf.now_ns()
     // order[c]: input position of the residue searched as number c; rank is its inverse.
     let order = canonical_order(query.residues)
     let q: Vec<Site> = [Site.of(query.residues[i]) for i in order]
@@ -1569,15 +2072,48 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
     let n = q.len()
     let rank: Vec<u64> = [0 for _ in 0..n]
     for c in 0..n { rank[order[c]] = c }
-    let report = SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, gated: 0, candidates: 0, truncated: false, skipped_structures: 0, sigma0: DEFAULT_SIGMA0, decoys: 0 }
-    let background = index.background()
-    let al = Aligner { func: opts.atoms == .Func && opts.tip_weight > 0.0, plddt: opts.plddt_weight, tip_weight: opts.tip_weight }
-
     // What the mirror image looks like, before the query is handed over to its plan.
     let mirror_q: Vec<Site> = [Site { ca: reflected(site.ca), cb: reflected(site.cb), ..site } for site in q]
     let mirror_qt: Vec<Tip> = [Tip { at: reflected(tip.at), ..tip } for tip in qt]
     let plan = plan_query(index, move q, move qt, opts, mut report)?
-    let found = scan(index, plan, opts, direct, mut report)?
+    let planned = std.perf.now_ns()
+    let setup = setup_of(plan, opts, direct)
+    let picked = pick(index, plan, opts, setup, mut report)?
+    let mirror: Vec<Side> = []
+    if opts.calibration == .Mirror {
+        let scratch = blank_report()
+        let mirror_plan = plan_query(index, move mirror_q, move mirror_qt, opts, mut scratch)?
+        let mirror_setup = setup_of(mirror_plan, opts, direct)
+        let mirror_picked = pick(index, mirror_plan, opts, mirror_setup, mut scratch)?
+        mirror.push(Side { plan: mirror_plan, setup: mirror_setup, picked: mirror_picked })
+    }
+    report.plan_ns = planned - started
+    report.gate_ns = std.perf.now_ns() - planned
+    Head { rank, main: Side { plan, setup, picked }, mirror }
+}
+
+/// The hits of a search in the order they are reported in, and what their z-scores are
+/// taken against.
+priv struct Ranked {
+    drafts: Vec<Draft>,
+    enough: bool,
+    mean: f64,
+    spread: f64,
+}
+
+/// Turns what was verified into hits in order: E-values, what the options leave out, the sort.
+priv fn rank_drafts(index: IndexView, opts: SearchOptions, head: Head, mut report: SearchReport, move found: Verified, move mirrored: Vec<Verified>) -> Ranked fails { IndexError } {
+    let started = std.perf.now_ns()
+    let plan = head.main.plan
+    let n = plan.q.len()
+    let background = index.background()
+    let al = head.main.setup.al
+    if found.failed is .Some(why) { fail IndexError { why: why.clone() } }
+    for side in mirrored {
+        if side.failed is .Some(why) { fail IndexError { why: why.clone() } }
+    }
+    report.seeds += found.seeds
+    report.candidates += found.candidates
     let drafts = found.drafts
     let scored = found.scored
 
@@ -1596,10 +2132,10 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
     match opts.calibration {
         .Fixed => {},
         .Mirror => {
-            let scratch = SearchReport { hits: [], total_hits: 0, probes: 0, seeds: 0, voted_structures: 0, gated: 0, candidates: 0, truncated: false, skipped_structures: 0, sigma0: 0.0, decoys: 0 }
-            let mirror_plan = plan_query(index, move mirror_q, move mirror_qt, opts, mut scratch)?
-            let mirrored = scan(index, mirror_plan, opts, direct, mut scratch)?
-            let decoys: Vec<Decoy> = [decoy_of(background, opts.mode, mirror_plan.q, d) for d in mirrored.drafts]
+            let decoys: Vec<Decoy> = []
+            for at in 0..mirrored.len() {
+                for d in mirrored[at].drafts { decoys.push(decoy_of(background, opts.mode, head.mirror[at].plan.q, d)) }
+            }
             report.decoys = decoys.len()
             report.sigma0 = fit_sigma(move decoys, structures, limit)
         },
@@ -1643,12 +2179,25 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
         draft.votes = votes
         draft.idf = idf
         draft.score = hit_score(idf, draft.residues, if opts.adaptive { draft.eff } else { draft.fit.rmsd })
-        draft.evalue = decoy_of(background, opts.mode, plan.q, draft).expected(structures, report.sigma0)
+        let tree = rarest_tree(plan.pairs, draft.mapping)
+        draft.tree_idf = tree.idf
+        draft.tree_edges = tree.edges
+        let decoy = decoy_of(background, opts.mode, plan.q, draft)
+        // The index's own word on how rare the matched arrangement is, and what the contacts
+        // of the query lost; both off unless asked for.
+        let rare = opts.idf_mix * (opts.idf_ref * tree.edges.to_f64() - tree.idf)
+        let strain = opts.contact_weight * draft.contacts.to_f64() * draft.contact_dev * draft.contact_dev
+        draft.ln_trials = decoy.ln_trials + rare
+        draft.nu = decoy.nu
+        draft.evalue = decoy.expected(structures, report.sigma0) * std.f64.exp(rare + strain)
     }
-    if std.f64.is_finite(opts.max_evalue) {
+    let gate_four = n == 4 && opts.adaptive && opts.partial_four && std.f64.is_finite(opts.four_evalue)
+    if std.f64.is_finite(opts.max_evalue) || gate_four {
         let kept: Vec<Draft> = []
         for d in move drafts {
-            if d.evalue <= opts.max_evalue { kept.push(d) }
+            if d.evalue > opts.max_evalue { continue }
+            if gate_four && d.site.len() < 4 && d.evalue > opts.four_evalue { continue }
+            kept.push(d)
         }
         drafts = kept
     }
@@ -1660,17 +2209,29 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
         .Evalue => drafts.sort_by { a, b => evalue_order(a, b, by_eff) },
     }
     report.total_hits = drafts.len()
+    report.report_ns += std.perf.now_ns() - started
+    Ranked { drafts, enough, mean, spread }
+}
+
+/// Writes the hits of `ranked` into `report`, in order.
+priv fn write_hits(index: IndexView, opts: SearchOptions, labels: [str], head: Head, ranked: Ranked, mut report: SearchReport) fails { IndexError } {
+    let plan = head.main.plan
+    let rank = head.rank
+    let n = plan.q.len()
+    let enough = ranked.enough
+    let mean = ranked.mean
+    let spread = ranked.spread
     let hs: Vec<Site> = []
     let ht: Vec<Tip> = []
     // The sites of fragmented proteins already reported: accession and matched residues.
     let reported: Map<str, bool> = Map.new()
-    for d in 0..drafts.len() {
-        let draft = drafts[d]
-        let structure_id = index.structure_id(draft.s)?
+    for draft in ranked.drafts {
+        let record = index.record(draft.s)?
+        let structure_id = record.id()?
         let accession = fragment_accession(structure_id)
         if report.hits.len() >= opts.max_hits && accession is .None { continue }
         let range = index.structure_residues(draft.s)?
-        index.load_structure(draft.s, mut hs, mut ht)?
+        record.load(mut hs, mut ht)?
         let matches: Vec<MatchedResidue> = []
         let same: u64 = 0
         let site_key: str = ""
@@ -1683,11 +2244,11 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
             let tip = ht[g - range.from]
             if h.aa == plan.q[c].aa { same += 1 }
             let placed = if (draft.lobe >> c) & 1 == 1 { draft.turn } else { draft.fit.transform }
-            let hit_label = index.residue_label(g)?
+            let hit_label = record.label(g - range.from)?
             site_key.push("|$hit_label")
             matches.push(MatchedResidue {
                 query_index: i,
-                query_label: query.residues[i].label(),
+                query_label: labels[i].clone(),
                 hit_label,
                 query_aa: plan.q[c].aa,
                 hit_aa: h.aa,
@@ -1709,12 +2270,13 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
         }
         report.hits.push(MotifHit {
             structure_id,
-            source: index.structure_source(draft.s)?,
-            rmsd: draft.fit.rmsd,
+            source: record.source()?,
+            rmsd: draft.whole_rmsd,
+            fit_rmsd: draft.fit.rmsd,
             cacb_rmsd: draft.cacb_rmsd,
             eff_rmsd: draft.eff,
             query_residues: n,
-            max_dist_dev: draft.fit.max_dist_dev,
+            max_dist_dev: draft.whole_dev,
             seq_identity: same.to_f64() / n.to_f64(),
             votes: draft.votes,
             zscore: if !enough { .None } else if spread > 1.0e-12 { .Some((mean - draft.badness) / spread) } else { .Some(0.0) },
@@ -1723,11 +2285,20 @@ priv fn search_by(index: IndexView, query: MotifQuery, opts: SearchOptions, dire
             match_mode: mode_name(draft.mode),
             hinge_shift: draft.hinge_shift,
             hinge_deg: draft.hinge_deg,
+            kept_pairs: draft.kept,
+            kept_idf: draft.kept_idf,
+            tree_idf: draft.tree_idf,
+            tree_edges: draft.tree_edges,
+            contacts: draft.contacts,
+            contact_dev: draft.contact_dev,
+            tip_max: draft.tip_max,
+            ln_trials: draft.ln_trials,
+            fit_nu: draft.nu,
+            fit_points: draft.points * POINT_SHARE,
             target_residues: draft.residues,
             score: draft.score,
             transform: draft.fit.transform,
             matches,
         })
     }
-    report
 }

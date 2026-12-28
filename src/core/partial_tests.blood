@@ -118,9 +118,9 @@ test "partial: a motif of six may miss one residue and no more, and a full match
     assert found.hits[1].rmsd < STORED_SLACK
     for h in found.hits {
         let missing = (6 - h.matches.len()).to_f64()
-        assert (h.eff_rmsd - (h.rmsd + DEFAULT_MISS_PENALTY * missing)).abs() < 1.0e-12
+        assert (h.eff_rmsd - (h.fit_rmsd + DEFAULT_MISS_PENALTY * missing)).abs() < 1.0e-12
         assert h.query_residues == 6
-        assert h.rmsd <= partial_rmsd_limit(opts.max_rmsd, h.matches.len(), 6)
+        assert h.fit_rmsd <= partial_rmsd_limit(opts.max_rmsd, h.matches.len(), 6)
     }
     for i in 1..found.hits.len() { assert found.hits[i - 1].eff_rmsd <= found.hits[i].eff_rmsd }
     assert !matched_label(found.hits[1], "A:GLU6") && maps_onto_itself(found.hits[1])
@@ -204,7 +204,7 @@ test "partial: a full match one residue spoils is rescued without that residue, 
     assert roomy.hits[1].rmsd > 0.2 && roomy.hits[1].eff_rmsd == roomy.hits[1].rmsd
 }
 
-test "partial: three residues must all match, four may match as three" {
+test "partial: three residues must all match, four match as three only when asked" {
     let image = partial_index()?
     let index = IndexView.open(image.view_of())?
 
@@ -213,16 +213,31 @@ test "partial: three residues must all match, four may match as three" {
     let strict = by_rmsd()
     let auto = by_rmsd()
     auto.adaptive = true
+    auto.partial_four = false
     let plain = search(index, triad, strict)?
     assert plain.total_hits == 14
     assert report_difference(plain, search(index, triad, auto)?) == ""
 
-    // k = 4 (His, Asp, Ser, Leu): the four structures that hold all four, and then the ten that
-    // hold three, each 0.35 Å behind on a perfect fit.
+    // k = 4 (His, Asp, Ser, Leu): the four structures that hold all four. Calibrated partial
+    // matching without `partial_four` leaves it at that; with it, and no limit on their
+    // E-values, the ten that hold three follow, each 0.35 Å behind on a perfect fit.
     let four = MotifQuery { id: "four", residues: fixed_site("SER") }
     assert search(index, four, strict)?.total_hits == 4
+    assert report_difference(search(index, four, strict)?, search(index, four, auto)?) == ""
+    auto.partial_four = true
+    auto.four_evalue = std.f64.INFINITY
+    assert report_difference(plain, search(index, triad, auto)?) == ""
     let found = search(index, four, auto)?
     assert found.total_hits == 14
+    // As it comes, a match of three of the four is reported only at an E-value of
+    // `DEFAULT_FOUR_EVALUE` or less; a full match at any.
+    let gated = SearchOptions { four_evalue: DEFAULT_FOUR_EVALUE, ..auto }
+    let fewer = search(index, four, gated)?
+    assert fewer.total_hits >= 4 && fewer.total_hits <= found.total_hits
+    for h in fewer.hits { assert h.matches.len() == 4 || h.evalue <= DEFAULT_FOUR_EVALUE }
+    // (These copies fit exactly, so their E-values are 0: only a limit below that cuts them.)
+    let strictest = SearchOptions { four_evalue: -1.0, ..auto }
+    assert search(index, four, strictest)?.total_hits == 4
     for i in 0..found.hits.len() {
         let h = found.hits[i]
         // Full matches first here: none of them is as far off as the penalty.
@@ -333,7 +348,9 @@ test "query: tips are read from the file, aligned, and reported beside the CA+CB
         std.sys.Fs.write("/db/c_cut.pdb", bytes_of(pdb_text_with_tips(cut)))?
         let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
 
-        let found = exec_query(cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None))?
+        let every = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        every.strict = true
+        let found = exec_query(every)?
         assert found.query.residues.len() == 4
         for r in found.query.residues { assert r.has_tip }
         assert found.report.hits.len() == 2
@@ -343,7 +360,7 @@ test "query: tips are read from the file, aligned, and reported beside the CA+CB
         assert turned.structure_id == "a_swung" && turned.rmsd > 0.05 && turned.cacb_rmsd < STORED_SLACK
 
         let text = render_text(found.query, found.report, 0)
-        assert text.contains("    evalue    rmsd    cacb  maxdev  match")
+        assert text.contains("    evalue    rmsd     fit    cacb  maxdev  match")
         let back = std.json.decode<ReportJson>(render_json(found.query, found.report, 0))?
         assert back.hits.len() == 2
         assert back.hits[1].structure == "a_swung"
@@ -355,15 +372,21 @@ test "query: tips are read from the file, aligned, and reported beside the CA+CB
         // On CA and CB the swung side chain is as good as the true one.
         let plain = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
         plain.atoms = .CaCb
+        plain.strict = true
         let blind = exec_query(plain)?
         assert blind.report.hits.len() == 2 && blind.report.hits[0].structure_id == "a_swung"
         assert blind.report.hits[0].rmsd == blind.report.hits[0].cacb_rmsd && blind.report.hits[1].rmsd < STORED_SLACK
 
-        // Calibrated partial matching brings in the copy that holds three of the four; its
+        // Calibrated partial matching, which is how a query comes, brings in the copy that
+        // holds three of the four unless told that four residues may not match as three; its
         // lysine has no tip in the file and is aligned on CA and CB.
         let auto = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
         auto.partial = .Some("auto")
+        auto.knobs = .Some("partial_four=0")
+        assert exec_query(auto)?.report.hits.len() == 2
+        auto.knobs = .None
         let rescued = exec_query(auto)?
+        assert exec_query(cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None))?.report.hits.len() == 3
         assert rescued.report.hits.len() == 3
         let .Some(partial) = only_hit_in(rescued.report, "c_cut") else {
             assert false

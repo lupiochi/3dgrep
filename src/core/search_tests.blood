@@ -2,6 +2,101 @@ namespace grep3d
 
 // ---- helpers --------------------------------------------------------------------------------
 
+/// Puts `parts` in the order an index stores them, by id, and refuses two with the same id.
+priv fn sort_parts(mut parts: Vec<HashedStructure>) fails { IndexError } {
+    parts.sort_by { a, b => a.id.cmp(b.id) }
+    for i in 1..parts.len() {
+        if parts[i].id == parts[i - 1].id {
+            fail IndexError { why: "two structures share the id '${parts[i].id}'" }
+        }
+    }
+}
+
+/// Writes the image of `parts` (in `sort_parts` order) and their `KEY_SHARDS` shards, shard `i`
+/// being `encode_shard(parts, i)`.
+priv fn assemble_index(parts: [HashedStructure], shards: [ShardImage], opts: BuildOptions) -> std.bytes.Bytes fails { IndexError } {
+    opts.validate()?
+    if shards.len != KEY_SHARDS {
+        fail IndexError { why: "an index is written from $KEY_SHARDS shards, got ${shards.len}" }
+    }
+    let records = std.bytes.Bytes.new()
+    let record_sizes: Vec<RecordSize> = []
+    let type_counts: Vec<u64> = Vec.filled<u64>(TYPE_CODES, 0)
+    let n_pairs: u64 = 0
+    for i in 0..parts.len {
+        if i > 0 && !(parts[i - 1].id.cmp(parts[i].id) is .Less) {
+            fail IndexError { why: "two structures share the id '${parts[i].id}'" }
+        }
+        let record = structure_record(parts[i])?
+        record_sizes.push(RecordSize { bytes: record.len(), residues: parts[i].residue_count() })
+        records.push_bytes(record.view_of())
+        count_types(parts[i].rows, mut type_counts)
+        n_pairs += parts[i].pairs
+    }
+    let head = layout_head(record_sizes, type_counts, n_pairs)?
+    let sizes: Vec<u64> = []
+    let n_keys: u64 = 0
+    let n_postings: u64 = 0
+    let key_bytes: u64 = 0
+    for shard in shards {
+        sizes.push(shard.bytes.len())
+        n_keys += shard.keys
+        n_postings += shard.listed
+        key_bytes += shard.bytes.len()
+    }
+    let out = head.header(opts, n_keys, n_postings, key_bytes)
+    out.push_bytes(records.view_of())
+    out.push_bytes(head.directory.view_of())
+    out.push_bytes(head.stats.view_of())
+    out.push_bytes(shard_table(head.off_keys(), sizes).view_of())
+    for shard in shards { out.push_bytes(shard.bytes) }
+    out
+}
+
+/// The id of structure `s`.
+priv fn stored_id(v: IndexView, s: u64) -> str fails { IndexError } { v.record(s)?.id()? }
+
+/// The file structure `s` was indexed from; empty when unknown.
+priv fn stored_source(v: IndexView, s: u64) -> str fails { IndexError } { v.record(s)?.source()? }
+
+/// How many residue pairs of structure `s` lie inside the index's pair window.
+priv fn stored_pairs(v: IndexView, s: u64) -> u64 fails { IndexError } { v.record(s)?.pairs }
+
+/// The structure that global residue `g` belongs to.
+priv fn structure_holding(v: IndexView, g: u64) -> u64 fails { IndexError } {
+    if g >= v.n_residues || v.n_structures == 0 {
+        fail IndexError { why: "index is damaged: residue $g does not exist" }
+    }
+    let lo: u64 = 0
+    let hi: u64 = v.n_structures
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if v.structure_residues(mid)?.from <= g { lo = mid } else { hi = mid }
+    }
+    let range = v.structure_residues(lo)?
+    if g < range.from || g >= range.to {
+        fail IndexError { why: "index is damaged: residue $g lies in no structure" }
+    }
+    lo
+}
+
+/// The residues of structure `s`, one entry per residue in the structure's order.
+priv fn stored_structure(v: IndexView, s: u64, mut sites: Vec<Site>, mut tips: Vec<Tip>) fails { IndexError } {
+    v.record(s)?.load(mut sites, mut tips)?
+}
+
+/// The label of global residue `g`, e.g. `A:HIS57`.
+priv fn stored_label(v: IndexView, g: u64) -> str fails { IndexError } {
+    let s = structure_holding(v, g)?
+    v.record(s)?.label(g - v.structure_residues(s)?.from)?
+}
+
+/// The chain, residue number and insertion code of global residue `g`.
+priv fn place_of(v: IndexView, g: u64) -> ResiduePlace fails { IndexError } {
+    let s = structure_holding(v, g)?
+    v.record(s)?.place(g - v.structure_residues(s)?.from)?
+}
+
 /// Hashes and encodes `structures` with the indexer's own steps (`hash_structure` on each,
 /// `sort_parts`, `encode_shard` for every shard, `assemble_index`), on the calling thread and
 /// without a file system or a worker pool. The bytes depend only on the set of structures and the
@@ -289,8 +384,11 @@ test "test_chirality_rejection: search never reports a mirror image as a match o
     let strict_image = build_index([MotifQuery { id: "mirror", residues: mirror.clone() }], BuildOptions {})?
     let strict_index = IndexView.open(strict_image.view_of())?
     assert strict_index.n_postings >= 1
+    // No cap on a tip's deviation here: the cost below is that of one superposition of every
+    // point, which a cap would understate (the capped search has its own bound, in 2).
     let usual = by_rmsd()
     usual.tip_weight = 1.0 / 3.0
+    usual.tip_cap = 0.0
     let strict = usual
     strict.tolerance = 0.0
     let none = search(strict_index, query, strict)?
@@ -325,6 +423,21 @@ test "test_chirality_rejection: search never reports a mirror image as a match o
     }
     plain.max_rmsd = expected / 2.0
     assert search(index, query, plain)?.hits.len() == 0
+    // As a search comes, a tip counts for `DEFAULT_TIP_CAP` at most, which lowers the RMSD a
+    // mirror image is reported at but never below what its CA and CB atoms cost: they carry
+    // two thirds of the weight here, under a proper rotation that suits them no better than
+    // their own best one.
+    let capped = usual
+    capped.tip_cap = DEFAULT_TIP_CAP
+    let share: f64 = 2.0 / 3.0
+    let least = share.sqrt() * expected
+    for h in search(index, query, capped)?.hits {
+        assert (h.transform.rot.det() - 1.0).abs() < 1.0e-9
+        assert h.rmsd > least - STORED_SLACK && h.rmsd > 0.15
+        assert (h.cacb_rmsd - expected).abs() < STORED_SLACK
+    }
+    capped.max_rmsd = 0.9 * least
+    assert search(index, query, capped)?.hits.len() == 0
 
     // 3. Control: next to the mirror image, the true copy is found at 0 Å and ranked first.
     let both = build_index([
@@ -519,7 +632,7 @@ test "search: a z-score needs ten scored alignments, and then runs best hit firs
     }
     // The table has a number in the z column of every row, and the JSON a number too.
     let table = render_text(query, report, 0)
-    assert table.contains("    evalue    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n") && !table.contains("ident")
+    assert table.contains("    evalue    rmsd     fit    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n") && !table.contains("ident")
     assert !table.contains("n/a")
     let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
     assert json.hits.len() == 12 && json.hits[0].zscore is .Some(z) && z > 0.0
@@ -836,7 +949,7 @@ test "index: bad windows and duplicate ids are refused, an empty index is fine" 
     let index = IndexView.open(image.view_of())?
     assert index.n_structures == 0 && index.n_residues == 0 && index.n_postings == 0 && index.n_pairs == 0
     assert search_outcome(index, MotifQuery { id: "q", residues: site.clone() }, SearchOptions.new()) == "hits 0"
-    let gone = try index.structure_id(0)
+    let gone = try stored_id(index, 0)
     assert gone is .Err(_)
 
     let short = try IndexView.open(b"3DGIDX05")
@@ -887,18 +1000,18 @@ test "index: the image does not depend on input order and gives back what went i
     let type_counts: Vec<u64> = [0 for _ in 0..TYPE_CODES]
     for s in 0..k {
         // Ids s0..s3 are already in sorted order.
-        let id = view.structure_id(s)?
+        let id = stored_id(view, s)?
         assert id == structures[s].id
         let range = view.structure_residues(s)?
         assert range.from == g
         assert range.to - range.from == structures[s].residues.len()
-        view.load_structure(s, mut sites, mut tips)?
+        stored_structure(view, s, mut sites, mut tips)?
         assert sites.len() == structures[s].residues.len() && tips.len() == sites.len()
         for i in 0..sites.len() {
             let r = structures[s].residues[i]
-            let label = view.residue_label(g)?
+            let label = stored_label(view, g)?
             assert label == r.label()
-            let place = view.residue_place(g)?
+            let place = place_of(view, g)?
             assert place.chain == r.chain && place.seq == r.res_seq
             assert sites[i].aa == r.aa
             type_counts[r.aa.to_u64()] += 1
@@ -907,14 +1020,14 @@ test "index: the image does not depend on input order and gives back what went i
             assert sites[i].cb.dist(r.cb) < 0.002
             assert tips[i].present == r.has_tip
             assert tips[i].at.dist(if r.has_tip { r.tip } else { r.cb }) < 0.002
-            let owner = view.structure_of(g)?
+            let owner = structure_holding(view, g)?
             assert owner == s
             g += 1
         }
         // Every pair of the structure as stored lists the structure under its key, once.
         let keys: Vec<u32> = []
         let pairs = enumerate_pairs(sites, tips, opts.window(), mut keys)
-        assert pairs == keys.len() && view.structure_pairs(s)? == pairs
+        assert pairs == keys.len() && stored_pairs(view, s)? == pairs
         hashed_total += pairs
         keys.sort()
         keys.dedup()
@@ -1009,7 +1122,7 @@ test "index fuzz: a truncated or corrupted image ends in a typed error or a sane
             if outcome is .Some(report) {
                 assert report.hits.len() <= opts.max_hits
                 for h in report.hits {
-                    assert std.f64.is_finite(h.rmsd) && h.rmsd <= opts.max_rmsd
+                    assert std.f64.is_finite(h.rmsd) && h.fit_rmsd <= opts.max_rmsd
                     assert h.matches.len() == n || (opts.adaptive && h.matches.len() + 1 == n)
                     assert (h.transform.rot.det() - 1.0).abs() < 1.0e-9
                 }
@@ -1019,17 +1132,17 @@ test "index fuzz: a truncated or corrupted image ends in a typed error or a sane
             let _layout = view.layout()
             let shown = std.num.min(view.n_structures, 4)
             for s in 0..shown {
-                let _id: Option<str> = try view.structure_id(s)
+                let _id: Option<str> = try stored_id(view, s)
                 let range: Option<RowRange> = try view.structure_residues(s)
                 if range is .Some(r) {
                     let last = std.num.min(r.to, r.from + 4)
                     for g in r.from..last {
-                        let _label: Option<str> = try view.residue_label(g)
+                        let _label: Option<str> = try stored_label(view, g)
                     }
                 }
                 let sites: Vec<Site> = []
                 let tips: Vec<Tip> = []
-                let loaded: Option<()> = try view.load_structure(s, mut sites, mut tips)
+                let loaded: Option<()> = try stored_structure(view, s, mut sites, mut tips)
                 if loaded is .Some(_) {
                     for v in sites { assert v.ca.is_finite() && v.cb.is_finite() }
                     for tip in tips { assert tip.at.is_finite() }

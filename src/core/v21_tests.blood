@@ -1,0 +1,347 @@
+namespace grep3d
+
+// What v2.1 adds to a search: modified residues read as their parents, a lookup that follows a
+// side chain into another rotamer, the rarest spanning tree of a match's pairs, and a
+// conservative stand-in for a residue the structure does not have.
+
+test "v2.1: a modified residue is read as the amino acid it was made from" {
+    for name in ["CSO", "CSX", "OCS", "CSD", "CME", "CSS", "SCY"] { assert aa_index(name) == aa_index("CYS") }
+    for name in ["LLP", "KCX", "MLY", "ALY"] { assert aa_index(name) == aa_index("LYS") }
+    assert aa_index("SEP") == aa_index("SER") && aa_index("TPO") == aa_index("THR") && aa_index("PTR") == aa_index("TYR")
+    assert aa_index("MSE") == aa_index("MET")
+    // And nothing else is: a ligand stays unknown.
+    assert aa_index("BEN") == AA_UNKNOWN && aa_index("HOH") == AA_UNKNOWN
+}
+
+test "v2.1: tip_flex is 1 for the ten long side chains, the given share for the short ones, 0 without a free tip; three pairs are conservative" {
+    let none = ["ALA", "GLY", "PRO"]
+    let short = ["CYS", "SER", "THR", "VAL", "ASP", "ASN", "ILE"]
+    let long = ["ARG", "LYS", "GLU", "GLN", "MET", "HIS", "LEU", "PHE", "TYR", "TRP"]
+    for share in [0.0f64, 0.5, 1.0] {
+        for name in none { assert tip_flex(aa_index(name), share) == 0.0 }
+        for name in short { assert tip_flex(aa_index(name), share) == share }
+        for name in long { assert tip_flex(aa_index(name), share) == 1.0 }
+        // A metal and an unknown residue have no side chain to turn.
+        for code in 20..28 { assert tip_flex(code.to_u8(), share) == 0.0 }
+    }
+    assert none.len + short.len + long.len == 20
+
+    let pairs: u64 = 0
+    for a in 0..28 {
+        for b in 0..28 {
+            let yes = conservative(a.to_u8(), b.to_u8())
+            assert yes == conservative(b.to_u8(), a.to_u8())
+            if a == b { assert !yes }
+            if yes && a < b { pairs += 1 }
+        }
+    }
+    assert pairs == 3
+    assert conservative(aa_index("SER"), aa_index("THR"))
+    assert conservative(aa_index("ASP"), aa_index("GLU"))
+    assert conservative(aa_index("LYS"), aa_index("ARG"))
+    assert !conservative(aa_index("HIS"), aa_index("LYS")) && !conservative(aa_index("ASP"), aa_index("ASN"))
+}
+
+test "v2.1 pair lookups: a tip that moved by up to its rotamer slack on top of the atom slack is always found" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let amount = 0.02 + t.pick(400).to_f64() / 1000.0
+    let turn_u = t.pick(1501).to_f64() / 1000.0
+    let turn_v = if t.bool() { 0.0 } else { t.pick(1501).to_f64() / 1000.0 }
+    let moved = TwoEnds {
+        ca_u: e.ca_u.add(gen_step(mut t, amount)),
+        f_u: e.f_u.add(gen_step(mut t, amount)).add(gen_step(mut t, turn_u)),
+        ca_v: e.ca_v.add(gen_step(mut t, amount)),
+        f_v: e.f_v.add(gen_step(mut t, amount)).add(gen_step(mut t, turn_v)),
+    }
+    let geom = pair_geom(e.ca_u, e.f_u, e.ca_v, e.f_v)
+    let slack = ProbeSlack { ff: 2.0 * amount + 1.0e-9, ca: 2.0 * amount + 1.0e-9, atom: amount + 1.0e-9, tip_u: turn_u + 1.0e-9, tip_v: turn_v + 1.0e-9 }
+    let other = slack.swapped()
+    assert other.tip_u == slack.tip_v && other.tip_v == slack.tip_u && other.ff == slack.ff && other.ca == slack.ca && other.atom == slack.atom
+    let ta = t.pick(20).to_u8()
+    let tb = if t.pick(3) == 0 { ta } else { t.pick(20).to_u8() }
+    let a = Site { aa: ta, ca: moved.ca_u, cb: moved.f_u }
+    let b = Site { aa: tb, ca: moved.ca_v, cb: moved.f_v }
+    let stored = if t.bool() { site_pair_key(a, moved.f_u, b, moved.f_v) } else { site_pair_key(b, moved.f_v, a, moved.f_u) }
+    let lookups: Vec<PairLookup> = []
+    pair_lookups(.Exact, ta, tb, geom, slack, mut lookups)
+    assert looked_up(lookups, stored)
+
+    // The rotamer slack only ever widens what is looked up, and no key is named twice.
+    let plain = pair_probe(geom, ProbeSlack { ff: slack.ff, ca: slack.ca, atom: slack.atom })
+    let wide = pair_probe(geom, slack)
+    assert wide.ff_lo <= plain.ff_lo && wide.ff_hi >= plain.ff_hi
+    assert wide.ca_lo == plain.ca_lo && wide.ca_hi == plain.ca_hi
+    assert wide.cu_lo <= plain.cu_lo && wide.cu_hi >= plain.cu_hi
+    assert wide.cv_lo <= plain.cv_lo && wide.cv_hi >= plain.cv_hi
+    assert wide.tau & plain.tau == plain.tau
+    assert wide.count() >= plain.count()
+    let named: Vec<PairKey> = []
+    let total: u64 = 0
+    for l in lookups {
+        probe_keys(l.probe, l.id, mut named)
+        total += l.probe.count()
+    }
+    assert named.len() == total
+    if ta != tb {
+        named.sort()
+        for i in 1..named.len() { assert named[i - 1] != named[i] }
+    }
+}
+
+priv fn tree_pair(a: u8, b: u8, rarity: f64) -> QueryPair {
+    QueryPair { a, b, dca: 6.0, dcb: 6.0, dff: 6.0, tips: true, from: 0, to: 0, df: 1, weight: 1.0, rarity }
+}
+
+test "v2.1: the rarest tree joins the matched residues by their rarest pairs, one edge fewer than residues joined" {
+    let pairs: Vec<QueryPair> = [tree_pair(0, 1, 5.0), tree_pair(1, 2, 3.0), tree_pair(0, 2, 4.0), tree_pair(2, 3, 1.0)]
+    let all = rarest_tree(pairs, [10, 11, 12, 13])
+    assert all.edges == 3 && (all.idf - 10.0).abs() < 1.0e-12
+    // Without residue 3 its pair is not in the tree; without residue 0 the two that are left
+    // of the triangle meet over their own pair.
+    let three = rarest_tree(pairs, [10, 11, 12, UNMATCHED])
+    assert three.edges == 2 && (three.idf - 9.0).abs() < 1.0e-12
+    let tail = rarest_tree(pairs, [UNMATCHED, 11, 12, 13])
+    assert tail.edges == 2 && (tail.idf - 4.0).abs() < 1.0e-12
+    // A matched residue that no pair joins to the others adds no edge, and neither do one
+    // residue or none.
+    let apart = rarest_tree(pairs, [10, 11, UNMATCHED, 13])
+    assert apart.edges == 1 && (apart.idf - 5.0).abs() < 1.0e-12
+    let one = rarest_tree(pairs, [UNMATCHED, UNMATCHED, 12, UNMATCHED])
+    assert one.edges == 0 && one.idf == 0.0
+    let nothing = rarest_tree(pairs, [UNMATCHED, UNMATCHED, UNMATCHED, UNMATCHED])
+    assert nothing.edges == 0 && nothing.idf == 0.0
+    // The order the pairs come in changes nothing.
+    let turned: Vec<QueryPair> = [pairs[3], pairs[2], pairs[1], pairs[0]]
+    let again = rarest_tree(turned, [10, 11, 12, 13])
+    assert again.edges == 3 && (again.idf - 10.0).abs() < 1.0e-12
+}
+
+test "v2.1: a hit carries its rarest tree, and weighing it scales the E-value by exactly what the tree says" {
+    let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let image = build_index([
+        MotifQuery { id: "copy", residues: moved_pocket(site, fixed_motion()) },
+        MotifQuery { id: "other", residues: with_residue_renamed(site, 3, "ALA") },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    // A query a little off the copy, so that the match has an E-value above nothing.
+    let query = MotifQuery { id: "query", residues: nudged(site, 1, Vec3.new(0.25, 0.2, 0.0)) }
+    let plain = search(index, query, by_rmsd())?
+    assert plain.hits.len() == 1 && plain.hits[0].structure_id == "copy"
+    let hit = plain.hits[0]
+    assert hit.matches.len() == 4 && hit.tree_edges == 3
+    assert hit.tree_idf > 0.0 && hit.evalue > 0.0
+
+    // Off by default: `idf_ref` alone changes nothing.
+    let unused = by_rmsd()
+    unused.idf_ref = 5.0
+    assert report_difference(plain, search(index, query, unused)?) == ""
+
+    let weighed = by_rmsd()
+    weighed.idf_mix = 0.5
+    weighed.idf_ref = 5.0
+    let other = search(index, query, weighed)?
+    assert other.hits.len() == 1 && other.hits[0].tree_edges == 3 && other.hits[0].tree_idf == hit.tree_idf
+    let factor = std.f64.exp(0.5 * (5.0 * 3.0 - hit.tree_idf))
+    assert (other.hits[0].evalue / hit.evalue - factor).abs() < 1.0e-9 * factor
+    assert other.hits[0].rmsd == hit.rmsd
+}
+
+test "v2.1: a conservative stand-in right where the missing residue belongs completes a match, only when asked, and costs its wider type chance" {
+    let site = with_tips(six_site(), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let motion = fixed_motion()
+    let image = build_index([
+        MotifQuery { id: "exact", residues: moved_pocket(site, motion) },
+        MotifQuery { id: "stand_in", residues: moved_pocket(with_residue_renamed(site, 6, "ASP"), motion) },
+        MotifQuery { id: "far", residues: moved_pocket(with_residue_pushed(with_residue_renamed(site, 6, "ASP"), 6, Vec3.new(2.0, 0.0, 0.0)), motion) },
+        MotifQuery { id: "unlike", residues: moved_pocket(with_residue_renamed(site, 6, "GLN"), motion) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: nudged(site, 1, Vec3.new(0.25, 0.2, 0.0)) }
+
+    // As it comes, a residue is matched by one of its own type or left out: the exact copy
+    // with all six, the other three with five.
+    let auto = by_rmsd()
+    auto.adaptive = true
+    let usual = search(index, query, auto)?
+    assert usual.hits.len() == 4 && usual.hits[0].structure_id == "exact" && usual.hits[0].matches.len() == 6
+    for i in 1..4 { assert usual.hits[i].matches.len() == 5 && !matched_label(usual.hits[i], "A:GLU6") }
+
+    // With a reach of 1.1 Å the aspartate standing where the glutamate belongs is taken; the
+    // one 2 Å away and the glutamine are not.
+    let opts = by_rmsd()
+    opts.adaptive = true
+    opts.swap_reach = 1.1
+    let found = search(index, query, opts)?
+    assert found.hits.len() == 4 && found.gated == usual.gated && found.probes == usual.probes
+    assert found.hits[0].structure_id == "exact" && found.hits[1].structure_id == "stand_in"
+    let exact = found.hits[0]
+    let swapped = found.hits[1]
+    assert same_hit(exact, usual.hits[0], 0.0) && exact.evalue == usual.hits[0].evalue
+    assert swapped.matches.len() == 6
+    let stood = for m in swapped.matches {
+        if m.query_label == "A:GLU6" { break m.hit_label == "A:ASP6" && m.query_aa == aa_index("GLU") && m.hit_aa == aa_index("ASP") }
+    } else { false }
+    assert stood
+    for m in exact.matches { assert m.query_aa == m.hit_aa }
+    for i in 2..4 { assert found.hits[i].matches.len() == 5 && !matched_label(found.hits[i], "A:GLU6") }
+    // The same fit, at the chance of a glutamate or an aspartate there in place of a
+    // glutamate's.
+    assert (swapped.rmsd - exact.rmsd).abs() < 1.0e-9
+    let background = index.background()
+    let own = background.type_share(aa_index("GLU"))
+    let both = own + background.type_share(aa_index("ASP"))
+    assert own > 0.0 && both > own && exact.evalue > 0.0
+    assert (swapped.evalue / exact.evalue - both / own).abs() < 1.0e-9 * (both / own)
+
+    // A reach shorter than the nudge leaves between the two takes no stand-in at all.
+    opts.swap_reach = 1.0e-4
+    assert report_difference(usual, search(index, query, opts)?) == ""
+
+    // It costs no lookup: a stand-in completes a match the index let through, and when every
+    // residue must match, the index lets through only the structure that has them all.
+    let strict = by_rmsd()
+    strict.swap_reach = 1.1
+    let whole = search(index, query, strict)?
+    assert whole.hits.len() == 1 && whole.hits[0].structure_id == "exact" && whole.gated == 1
+}
+
+test "v2.1 pair lookups: an ellipsoid names part of its box, the query's own bucket always, as many keys as it counts, and the same from either end" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let geom = pair_geom(e.ca_u, e.f_u, e.ca_v, e.f_v)
+    let amount = 0.2 + t.pick(1200).to_f64() / 1000.0
+    let boxed = ProbeSlack { ff: 0.6 * amount, ca: amount, atom: 0.4 * amount, tip_u: t.pick(600).to_f64() / 1000.0, tip_v: t.pick(600).to_f64() / 1000.0 }
+    let reach = [0.6f64, 1.0, 1.6][t.pick(3)]
+    let cut = ProbeSlack { reach, ..boxed }
+    assert cut.swapped().reach == reach
+    let whole = pair_probe(geom, boxed)
+    let part = pair_probe(geom, cut)
+    let wider = pair_probe(geom, ProbeSlack { reach: reach + 0.5, ..boxed })
+    // The same box, whatever the radius.
+    assert part.ff_lo == whole.ff_lo && part.ff_hi == whole.ff_hi && part.ca_lo == whole.ca_lo && part.ca_hi == whole.ca_hi
+    assert part.cu_lo == whole.cu_lo && part.cu_hi == whole.cu_hi && part.cv_lo == whole.cv_lo && part.cv_hi == whole.cv_hi && part.tau == whole.tau
+    let id: u64 = t.pick(210)
+    let other = pair_probe(geom.swapped(), cut.swapped())
+    let keys: Vec<PairKey> = []
+    probe_keys(whole, id, mut keys)
+    assert keys.len() == whole.count()
+    let named: u64 = 0
+    for k in keys {
+        assert whole.admits(k)
+        let bits = k.bits.to_u64()
+        let turned = pack_pair_key(id, (bits >> 13) & 31, (bits >> 10) & 7, (bits >> 4) & 7, (bits >> 7) & 7, bits & 15)
+        assert other.admits(turned) == part.admits(k)
+        if part.admits(k) {
+            named += 1
+            // A larger radius never loses a key.
+            assert wider.admits(k)
+        }
+    }
+    assert named == part.count() && named <= whole.count() && named >= 1
+    assert part.count() <= wider.count()
+    // Where the pair itself sits costs nothing.
+    assert part.admits(geom.key(id))
+    // Nothing outside the box is named.
+    for _ in 0..32 {
+        let stray = pack_pair_key(id, t.pick(32), t.pick(8), t.pick(8), t.pick(8), t.pick(16))
+        if part.admits(stray) { assert whole.admits(stray) }
+    }
+}
+
+/// The pairs of `pairs` as what `hangs_together` reads: a bit in `near[a]` for every `b`.
+priv fn near_of(n: u64, pairs: [(u64, u64)]) -> Vec<u64> {
+    let near: Vec<u64> = [0 for _ in 0..n]
+    let one: u64 = 1
+    for (a, b) in pairs {
+        near[a] = near[a] | (one << b)
+        near[b] = near[b] | (one << a)
+    }
+    near
+}
+
+test "v2.1 stage 1: residues hang together when enough of them each pair with enough of the others, and three only as a triangle" {
+    let triangle = near_of(3, [(0, 1), (0, 2), (1, 2)])
+    let path = near_of(3, [(0, 1), (1, 2)])
+    assert hangs_together(triangle, Clique { size: 3, degree: 2 })
+    assert !hangs_together(path, Clique { size: 3, degree: 2 })
+    // A ring of four: every residue has two pairs, and no three of them all three.
+    let ring = near_of(4, [(0, 1), (1, 2), (2, 3), (3, 0)])
+    assert !hangs_together(ring, Clique { size: 3, degree: 2 })
+    assert hangs_together(ring, Clique { size: 4, degree: 2 })
+    assert !hangs_together(ring, Clique { size: 4, degree: 3 })
+    // A triangle with a tail holds its triangle.
+    let tailed = near_of(4, [(0, 1), (0, 2), (1, 2), (2, 3)])
+    assert hangs_together(tailed, Clique { size: 3, degree: 2 })
+    assert !hangs_together(tailed, Clique { size: 4, degree: 2 })
+    // Four residues with every pair, and a fifth that pairs with one of them: the fifth is
+    // taken out, and what is left is still four.
+    let hung = near_of(5, [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3), (3, 4)])
+    assert hangs_together(hung, Clique { size: 4, degree: 3 })
+    assert !hangs_together(hung, Clique { size: 5, degree: 3 })
+    assert hangs_together(hung, Clique { size: 5, degree: 1 })
+    // Taking one out can leave another with too few: a chain comes apart from its ends.
+    let chain = near_of(5, [(0, 1), (1, 2), (2, 3), (3, 4)])
+    assert !hangs_together(chain, Clique { size: 2, degree: 2 })
+    assert hangs_together(chain, Clique { size: 5, degree: 1 })
+}
+
+/// The residues of `site` numbered in `keep`, numbered `by` higher.
+priv fn site_part(site: Vec<ResidueFrame>, keep: [i64], by: i64) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for r in site {
+        for seq in keep {
+            if r.res_seq == seq { out.push(ResidueFrame { res_seq: r.res_seq + by, ..r.clone() }) }
+        }
+    }
+    out
+}
+
+test "v2.1 stage 1: a structure that holds the site's pairs on residues that do not hang together is not verified; --fast asks for every pair" {
+    let site = with_tips(six_site(), Vec3.new(0.3, -0.5, 0.8), 2.4)
+    let here = fixed_motion()
+    let there = Rigid { rot: Mat3.from_quat(0.3, 0.5, -0.2, 0.7), shift: Vec3.new(270.0, -45.0, 300.0) }
+    // `nearly` holds every pair but the one of residues 1 and 6, which sit in two copies of
+    // the rest 150 Å apart; `threads` holds nine pairs of the fifteen, in two pieces that
+    // share one residue.
+    let nearly = moved_pocket(site_part(site, [1, 2, 3, 4, 5], 0), here)
+    for r in moved_pocket(site_part(site, [2, 3, 4, 5, 6], 100), there) { nearly.push(r.clone()) }
+    let threads = moved_pocket(site_part(site, [1, 2, 3, 4], 0), here)
+    for r in moved_pocket(site_part(site, [4, 5, 6], 100), there) { threads.push(r.clone()) }
+    let image = build_index([
+        MotifQuery { id: "nearly", residues: nearly },
+        MotifQuery { id: "threads", residues: threads },
+        MotifQuery { id: "whole", residues: moved_pocket(site, here) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "query", residues: site.clone() }
+
+    // Every residue asked for: six residues that each pair with four of the other five.
+    let usual = by_rmsd()
+    assert usual.clique_miss == DEFAULT_CLIQUE_MISS && usual.probe_reach == DEFAULT_PROBE_REACH && usual.probe_scale == DEFAULT_PROBE_SCALE
+    let found = search(index, query, usual)?
+    assert found.voted_structures == 3 && found.gated == 2
+    assert found.hits.len() == 1 && found.hits[0].structure_id == "whole" && found.hits[0].matches.len() == 6
+
+    // A count of pairs alone lets all three through, and finds the same hit.
+    let counted = by_rmsd()
+    counted.clique_miss = CLIQUE_OFF
+    let loose = search(index, query, counted)?
+    assert loose.gated == 3 && loose.probes == found.probes
+    assert loose.hits.len() == 1 && same_hit(found.hits[0], loose.hits[0], 0.0) && loose.hits[0].evalue == found.hits[0].evalue
+
+    // --fast: every pair, in a narrower range of geometries.
+    let quick = by_rmsd()
+    set_fast(mut quick)
+    assert quick.clique_miss == FAST_CLIQUE_MISS && quick.probe_scale == FAST_PROBE_SCALE
+    let fast = search(index, query, quick)?
+    assert fast.gated == 1 && fast.probes < found.probes
+    assert fast.hits.len() == 1 && fast.hits[0].structure_id == "whole" && (fast.hits[0].rmsd - found.hits[0].rmsd).abs() < 1.0e-12
+
+    // A hinged search and a pocket are never asked how their pairs hang together.
+    let pocket = SearchOptions.new()
+    set_partial(mut pocket, .None, .None, true)?
+    assert pocket.clique_miss == CLIQUE_OFF
+    set_fast(mut pocket)
+    assert pocket.clique_miss == CLIQUE_OFF && pocket.probe_scale == FAST_PROBE_SCALE
+    let audit = audit_search_options()
+    assert audit.clique_miss == CLIQUE_OFF && audit.tip_cap == 0.0
+}
