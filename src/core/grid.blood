@@ -1,0 +1,95 @@
+/// A voxel hash grid over a set of points: every point is filed under the cube it falls in, and
+/// a lookup reads the 27 cubes around a position. Building it and reading it are both linear in
+/// the number of points, whatever the structure's diameter, so pairing the residues of a
+/// 40,000-residue assembly costs what its neighbour count says and not its square. Pure.
+///
+/// The 27-cube neighbourhood reaches exactly one cell width: every point within `cell` Å of a
+/// position is among what `near` returns. Contact-range lookups (a metal's ligands, a ligand's
+/// first shell) use `VOXEL_CELL`; pair indexing builds its grid with a cell as wide as the
+/// pair cutoff, so that the same 27 cubes hold every partner.
+namespace grep3d
+
+/// The cell width of a contact-range grid, in Å.
+pub const VOXEL_CELL: f64 = 5.5
+
+/// Cells per axis a grid can tell apart (21 bits). Points further out share the last cell: a
+/// lookup still returns them, only less selectively.
+priv const GRID_SPAN: u64 = 2_097_151
+
+pub struct VoxelGrid {
+    pub cell: f64,
+    priv low: Vec3,
+    /// Point numbers, cell by cell.
+    priv order: Vec<u32>,
+    /// A cell's key to its range of `order`: `from << 32 | to`.
+    priv cells: Map<u64, u64>,
+}
+
+priv fn grid_axis(x: f64, low: f64, cell: f64) -> u64 {
+    let steps = ((x - low) / cell).floor()
+    if !(steps > 0.0) { return 0 }
+    if !(steps < GRID_SPAN.to_f64()) { return GRID_SPAN }
+    steps.to_u64()
+}
+
+priv fn grid_key(ix: u64, iy: u64, iz: u64) -> u64 { ix | (iy << 21) | (iz << 42) }
+
+/// Files `points` under cubes `cell` Å wide (at least 0.5 Å).
+pub fn VoxelGrid.build(points: [Vec3], cell: f64) -> VoxelGrid {
+    let width = if cell > 0.5 { cell } else { 0.5 }
+    let low = if points.len > 0 { points[0] } else { Vec3.zero() }
+    for p in points {
+        if p.x < low.x { low = Vec3 { x: p.x, ..low } }
+        if p.y < low.y { low = Vec3 { y: p.y, ..low } }
+        if p.z < low.z { low = Vec3 { z: p.z, ..low } }
+    }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(points.len)
+    let counts: Map<u64, u64> = Map.new()
+    for p in points {
+        let key = grid_key(grid_axis(p.x, low.x, width), grid_axis(p.y, low.y, width), grid_axis(p.z, low.z, width))
+        keys.push(key)
+        let seen = counts.lookup(key) ?? 0
+        counts.insert(key, seen + 1)
+    }
+    // A cell's range starts where the cells met before it end: cells in order of first
+    // appearance, points in input order inside each.
+    let cells: Map<u64, u64> = Map.new()
+    let fill: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    let order: Vec<u32> = Vec.filled<u32>(points.len, 0)
+    for i in 0..points.len {
+        let key = keys[i]
+        let at = if fill.lookup(key) is .Some(slot) { slot } else {
+            let from = next
+            next += counts.lookup(key) ?? 0
+            cells.insert(key, (from << 32) | next)
+            from
+        }
+        order[at] = i.to_u32()
+        fill.insert(key, at + 1)
+    }
+    VoxelGrid { cell: width, low, order, cells }
+}
+
+/// The numbers of the points in the 27 cells around `p` into `out` (emptied first): every point
+/// within `cell` Å of `p`, and others up to two cells away. The caller measures.
+pub fn VoxelGrid.near(g: VoxelGrid, p: Vec3, mut out: Vec<u32>) {
+    out.clear()
+    let cx = grid_axis(p.x, g.low.x, g.cell)
+    let cy = grid_axis(p.y, g.low.y, g.cell)
+    let cz = grid_axis(p.z, g.low.z, g.cell)
+    // A position more than a cell below the lowest point has nothing within reach.
+    if p.x < g.low.x - g.cell || p.y < g.low.y - g.cell || p.z < g.low.z - g.cell { return }
+    for dx in 0..3 {
+        if cx + dx < 1 || cx + dx - 1 > GRID_SPAN { continue }
+        for dy in 0..3 {
+            if cy + dy < 1 || cy + dy - 1 > GRID_SPAN { continue }
+            for dz in 0..3 {
+                if cz + dz < 1 || cz + dz - 1 > GRID_SPAN { continue }
+                let key = grid_key(cx + dx - 1, cy + dy - 1, cz + dz - 1)
+                let .Some(range) = g.cells.lookup(key) else { continue }
+                for at in (range >> 32)..(range & 0xffff_ffff) { out.push(g.order[at]) }
+            }
+        }
+    }
+}

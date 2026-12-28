@@ -420,64 +420,92 @@ priv fn with_tip_missing(site: Vec<ResidueFrame>, seq: i64) -> Vec<ResidueFrame>
     [if r.res_seq == seq { ResidueFrame { tip: r.cb, has_tip: false, ..r.clone() } } else { r.clone() } for r in site]
 }
 
-test "func: a side chain turned away ranks below the true site though CA and CB are the same" {
+/// `site` with the tip of residue `seq` moved by `by`, CA and CB where they were.
+priv fn with_tip_swung(site: Vec<ResidueFrame>, seq: i64, by: Vec3) -> Vec<ResidueFrame> {
+    [if r.res_seq == seq { ResidueFrame { tip: r.tip.add(by), ..r.clone() } } else { r.clone() } for r in site]
+}
+
+test "func: a side chain swung aside ranks below the true site though CA and CB are the same, and one turned away is met through its other residues" {
     let site = with_tips(fixed_site("SER"), Vec3.new(0.3, -0.5, 0.8), 2.4)
     let motion = fixed_motion()
     let image = build_index([
-        MotifQuery { id: "a_turned", residues: moved_pocket(with_tip_turned(site, 3), motion) },
+        MotifQuery { id: "a_swung", residues: moved_pocket(with_tip_swung(site, 3, Vec3.new(0.0, 0.45, 0.0)), motion) },
         MotifQuery { id: "b_true", residues: moved_pocket(site, motion) },
+        MotifQuery { id: "c_away", residues: moved_pocket(with_tip_turned(site, 3), motion) },
     ], BuildOptions {})?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "query", residues: site.clone() }
 
-    // On CA and CB the two cannot be told apart: both fit exactly, and the id decides.
-    let plain = SearchOptions.new()
+    // On CA and CB the swung copy and the true one cannot be told apart: both fit exactly,
+    // and the id decides. The copy whose side chain points the other way is not among them:
+    // the pair keys are made of the tips, whatever is aligned, and every pair with its
+    // serine has another key than the query's.
+    let plain = by_rmsd()
     plain.atoms = .CaCb
     let blind = search(index, query, plain)?
-    assert blind.hits.len() == 2
-    assert blind.hits[0].structure_id == "a_turned" && blind.hits[0].rmsd < STORED_SLACK
+    assert blind.hits.len() == 2 && blind.gated == 2
+    assert blind.hits[0].structure_id == "a_swung" && blind.hits[0].rmsd < STORED_SLACK
     assert blind.hits[1].structure_id == "b_true" && blind.hits[1].rmsd < STORED_SLACK
     assert blind.hits[0].cacb_rmsd == blind.hits[0].rmsd
 
-    // With the tip the true site is first at 0 Å and the turned one pays for its 4.8 Å.
-    let seen = search(index, query, SearchOptions.new())?
+    // With the tip the true site is first at 0 Å and the swung one pays for its 0.45 Å.
+    let seen = search(index, query, by_rmsd())?
     assert seen.hits.len() == 2
     assert seen.hits[0].structure_id == "b_true" && seen.hits[0].rmsd < STORED_SLACK
-    let turned = seen.hits[1]
-    assert turned.structure_id == "a_turned"
-    assert turned.rmsd > 0.5
-    assert turned.cacb_rmsd < turned.rmsd
-    assert turned.matches.len() == 4
-    for m in turned.matches {
+    let swung = seen.hits[1]
+    assert swung.structure_id == "a_swung"
+    assert swung.rmsd > 0.05 && swung.rmsd < 0.2
+    assert swung.cacb_rmsd < STORED_SLACK && swung.cacb_rmsd < swung.rmsd
+    assert swung.matches.len() == 4
+    for m in swung.matches {
         let dev = if m.tip_dev is .Some(d) { d } else { -1.0 }
-        if m.query_label == "A:SER3" { assert dev > 3.0 } else { assert dev >= 0.0 && dev < 2.0 }
+        if m.query_label == "A:SER3" { assert dev > 0.3 && dev < 0.5 } else { assert dev >= 0.0 && dev < 0.1 }
     }
 
-    // A tighter limit drops the turned one; CA and CB alone would have kept it.
-    let tight = SearchOptions.new()
-    tight.max_rmsd = 0.5
+    // A tighter limit drops the swung one; CA and CB alone would have kept it.
+    let tight = by_rmsd()
+    tight.max_rmsd = 0.05
     let kept = search(index, query, tight)?
     assert kept.hits.len() == 1 && kept.hits[0].structure_id == "b_true"
     tight.atoms = .CaCb
     assert search(index, query, tight)?.hits.len() == 2
 
     // A tip weight of zero is CA and CB.
-    let weightless = SearchOptions.new()
+    let weightless = by_rmsd()
     weightless.tip_weight = 0.0
     let flat = search(index, query, weightless)?
-    assert flat.hits.len() == 2 && flat.hits[0].structure_id == "a_turned"
+    assert flat.hits.len() == 2 && flat.hits[0].structure_id == "a_swung"
     assert flat.hits[0].rmsd == blind.hits[0].rmsd && flat.hits[1].rmsd == blind.hits[1].rmsd
-    // A heavier tip makes the turned side chain cost more.
-    let heavy = SearchOptions.new()
+    // A heavier tip makes the swung side chain cost more.
+    let heavy = by_rmsd()
     heavy.tip_weight = 0.6
-    heavy.max_rmsd = 4.0
-    let light = SearchOptions.new()
+    let light = by_rmsd()
     light.tip_weight = 0.2
-    light.max_rmsd = 4.0
     let heavy_hits = search(index, query, heavy)?
     let light_hits = search(index, query, light)?
     assert heavy_hits.hits.len() == 2 && light_hits.hits.len() == 2
     assert heavy_hits.hits[1].rmsd > light_hits.hits[1].rmsd
+
+    // The copy turned away holds the three pairs among its other residues. A search that
+    // asks stage 1 for three residues of the four reaches it, and the alignment grown from
+    // them takes the serine in where its CA and CB are: all four residues, at the price of
+    // a tip 4.8 Å off. Calibrated partial matching and a coverage of 0.75 both do.
+    let part = by_rmsd()
+    part.coverage = 0.75
+    let adaptive = by_rmsd()
+    adaptive.adaptive = true
+    for opts in [part, adaptive] {
+        let wide = search(index, query, opts)?
+        assert wide.hits.len() == 3 && wide.gated == 3
+        assert wide.hits[0].structure_id == "b_true" && wide.hits[1].structure_id == "a_swung"
+        let away = wide.hits[2]
+        assert away.structure_id == "c_away" && away.matches.len() == 4
+        assert away.rmsd > 0.5 && away.cacb_rmsd < STORED_SLACK
+        for m in away.matches {
+            let dev = if m.tip_dev is .Some(d) { d } else { -1.0 }
+            if m.query_label == "A:SER3" { assert dev > 3.0 } else { assert dev >= 0.0 && dev < 2.0 }
+        }
+    }
 }
 
 test "func: a residue without a tip, in the query or in the structure, is aligned on CA and CB and never dropped" {
@@ -490,7 +518,7 @@ test "func: a residue without a tip, in the query or in the structure, is aligne
     let index = IndexView.open(image.view_of())?
 
     // The structure lacks a tip the query has.
-    let found = search(index, MotifQuery { id: "query", residues: site.clone() }, SearchOptions.new())?
+    let found = search(index, MotifQuery { id: "query", residues: site.clone() }, by_rmsd())?
     assert found.hits.len() == 2
     for h in found.hits {
         assert h.matches.len() == 4 && h.rmsd < STORED_SLACK && h.cacb_rmsd < STORED_SLACK
@@ -502,7 +530,7 @@ test "func: a residue without a tip, in the query or in the structure, is aligne
     }
 
     // The query lacks a tip the structures have.
-    let asked = search(index, MotifQuery { id: "query", residues: with_tip_missing(site, 4) }, SearchOptions.new())?
+    let asked = search(index, MotifQuery { id: "query", residues: with_tip_missing(site, 4) }, by_rmsd())?
     assert asked.hits.len() == 2
     for h in asked.hits {
         assert h.matches.len() == 4 && h.rmsd < STORED_SLACK
@@ -516,8 +544,8 @@ test "func: a residue without a tip, in the query or in the structure, is aligne
     let bare_image = build_index([MotifQuery { id: "bare", residues: moved_pocket(fixed_site("SER"), motion) }], BuildOptions {})?
     let bare_index = IndexView.open(bare_image.view_of())?
     let bare_query = MotifQuery { id: "query", residues: fixed_site("SER") }
-    let by_func = search(bare_index, bare_query, SearchOptions.new())?
-    let plain = SearchOptions.new()
+    let by_func = search(bare_index, bare_query, by_rmsd())?
+    let plain = by_rmsd()
     plain.atoms = .CaCb
     let by_cacb = search(bare_index, bare_query, plain)?
     assert by_func.hits.len() == 1 && by_cacb.hits.len() == 1
@@ -538,12 +566,12 @@ test "plddt weight: a residue the model is unsure of counts for less, and full c
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "query", residues: site.clone() }
 
-    let unweighted = search(index, query, SearchOptions.new())?
+    let unweighted = search(index, query, by_rmsd())?
     assert unweighted.hits.len() == 2
     assert (unweighted.hits[0].rmsd - unweighted.hits[1].rmsd).abs() < STORED_SLACK
     assert unweighted.hits[0].rmsd > 0.2
 
-    let weighted = SearchOptions.new()
+    let weighted = by_rmsd()
     weighted.plddt_weight = true
     let report = search(index, query, weighted)?
     assert report.hits.len() == 2
@@ -573,13 +601,13 @@ test "min plddt: a hit that matches a residue below the floor is dropped, and a 
     let query = MotifQuery { id: "query", residues: site.clone() }
 
     // No floor, and a floor the unsure residue still clears: both structures are hits.
-    assert search(index, query, SearchOptions.new())?.hits.len() == 2
-    let low = SearchOptions.new()
+    assert search(index, query, by_rmsd())?.hits.len() == 2
+    let low = by_rmsd()
     low.min_plddt = 40
     assert search(index, query, low)?.hits.len() == 2
 
     // A floor of 50 leaves the confident copy alone and drops the other.
-    let floor = SearchOptions.new()
+    let floor = by_rmsd()
     floor.min_plddt = 50
     let kept = search(index, query, floor)?
     assert kept.hits.len() == 1 && kept.total_hits == 1
@@ -589,7 +617,7 @@ test "min plddt: a hit that matches a residue below the floor is dropped, and a 
     assert plain.hits.len() == 1 && plain.hits[0].structure_id == "sure"
 
     // With partial matching the unsure structure comes back without the residue below the floor.
-    let partial = SearchOptions.new()
+    let partial = by_rmsd()
     partial.min_plddt = 50
     partial.coverage = 0.5
     let some = search(index, query, partial)?
@@ -598,7 +626,7 @@ test "min plddt: a hit that matches a residue below the floor is dropped, and a 
     assert some.hits[1].structure_id == "unsure" && some.hits[1].matches.len() < site.len()
 
     // The floor is a pLDDT: 0 to 100.
-    let wrong = SearchOptions.new()
+    let wrong = by_rmsd()
     wrong.min_plddt = 101
     let over: Option<SearchReport> = try search(index, query, wrong)
     assert over is .None

@@ -774,7 +774,9 @@ pub fn ViewerState.load_open(mut s: ViewerState) needs { std.sys.Fs } {
     let source = s.hits[at].source.clone()
     if source.len() == 0 { return }
     let .Some(query) = s.query else { return }
-    let .Ok(target) = try read_structure_guarded(.None, source) else { return }
+    let .Ok(read) = try read_structure_guarded(.None, source) else { return }
+    // A fragment of a long AlphaFold protein is indexed under the protein's numbering.
+    let target = fragment_numbered(move read, s.hits[at].structure_id)
     let found = hit_atoms_of(query, target, s.hits[at])
     s.atoms[at] = found
 }
@@ -906,18 +908,32 @@ pub fn compact_mapping(hit: MotifHit) -> str {
     out
 }
 
-/// The table line of hit `at`: rank, structure, RMSD, share of motif residues whose amino acid
-/// is the same in the hit, residue mapping.
+/// The heading over the hit table's lines, column for column with `hit_row_text`.
+pub const HIT_TABLE_HEADING: str = "    # structure   evalue  rmsd  mapping"
+
+/// The table line of hit `at`: rank, structure, E-value, RMSD, residue mapping. A hinged match
+/// is marked `~` before its mapping.
 pub fn hit_row_text(s: ViewerState, at: u64) -> str {
     let h = s.hits[at]
     let out: str = if at == s.selected { "> " } else { "  " }
     out.push(pad_start("${at + 1}", 3))
     out.push_byte(' ')
     out.push(pad_end(h.structure_id, 10))
+    out.push(pad_start(evalue_text(h.evalue), 8))
     out.push(pad_start(fixed(h.rmsd, 3), 6))
-    out.push(pad_start("${fixed(h.seq_identity * 100.0, 0)}%", 6))
-    out.push("  ")
+    out.push(if h.match_mode == "rigid" { "  " } else { " ~" })
     out.push(compact_mapping(h))
+    out
+}
+
+/// The line under the open hit's mapping: the share of motif residues whose amino acid is the
+/// same in the hit, and how the hit superposes: `rigid`, or the kind of hinge and how far it
+/// moves and turns the hinged part, `aa_id 100%  mode two_lobe  hinge 4.2 Å, 31°`.
+pub fn mode_line(hit: MotifHit) -> str {
+    let out: str = "    aa_id ${fixed(hit.seq_identity * 100.0, 0)}%  mode ${hit.match_mode}"
+    if hit.match_mode != "rigid" {
+        out.push("  hinge ${fixed(hit.hinge_shift, 1)} Å, ${fixed(hit.hinge_deg, 0)}°")
+    }
     out
 }
 
@@ -960,12 +976,13 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
         v.text_untrusted("3dgrep  query ${s.query_id}  $n hits", .{ bold: true })
         v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             v.col(tui.Box { width: .fixed(left.to_u16()), height: .Fill, border: .Single }) { mut v =>
-                v.text("    # structure   rmsd aa_id  mapping", .{ dim: true })
+                v.text(HIT_TABLE_HEADING, .{ dim: true })
                 if n == 0 {
                     v.text("  no hits")
                 } else {
-                    // The mapping of the open hit takes one line per residue plus a heading.
-                    let detail = s.hits[s.selected].matches.len() + 1
+                    // The mapping of the open hit takes one line per residue, a heading above
+                    // them and the line of its mode below.
+                    let detail = s.hits[s.selected].matches.len() + 2
                     let room: u64 = if pane_rows > detail + 1 { pane_rows - detail - 1 } else { 1 }
                     let first: u64 = if s.selected >= room { s.selected + 1 - room } else { 0 }
                     let last = if first + room < n { first + room } else { n }
@@ -984,6 +1001,7 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                         line.push(pad_start(if m.tip_dev is .Some(dev) { fixed(dev, 2) } else { "-" }, 6))
                         v.text_untrusted(line)
                     }
+                    v.text_untrusted(mode_line(open))
                 }
             }
             v.col(tui.Box { width: .Fill, height: .Fill, border: .Single }) { mut v =>
@@ -991,7 +1009,7 @@ pub fn draw_viewer(s: ViewerState, mut v: tui.View<ViewerMsg>) {
                     v.text("nothing to show")
                 } else {
                     let open = s.hits[s.selected]
-                    v.text_untrusted("${open.structure_id}  rmsd ${fixed(open.rmsd, 3)} Å  cacb ${fixed(open.cacb_rmsd, 3)} Å  ${open.matches.len()}/${open.query_residues}  max ${fixed(open.max_dist_dev, 3)} Å  zoom ${fixed(s.zoom, 2)}", .{ bold: true })
+                    v.text_untrusted("${open.structure_id}  rmsd ${fixed(open.rmsd, 3)} Å  E ${evalue_text(open.evalue)}  cacb ${fixed(open.cacb_rmsd, 3)} Å  ${open.matches.len()}/${open.query_residues}  max ${fixed(open.max_dist_dev, 3)} Å  zoom ${fixed(s.zoom, 2)}", .{ bold: true })
                     v.rich { mut v =>
                         v.span("⣿ query ", .{ foreground: ink_color(INK_QUERY, DEPTH_MID) })
                         v.span("⣿ hit", .{ foreground: ink_color(INK_HIT, DEPTH_MID) })

@@ -42,11 +42,38 @@ pub fn motif_labels(query: MotifQuery) -> str {
     out
 }
 
+/// An E-value for people: `3.2e-07`, and plain digits from 0.001 to 1000.
+pub fn evalue_text(e: f64) -> str {
+    if !(e > 0.0) { return "0" }
+    if !std.f64.is_finite(e) { return "inf" }
+    if e >= 0.001 && e < 1000.0 {
+        return if e >= 100.0 { fixed(e, 0) } else if e >= 10.0 { fixed(e, 1) } else if e >= 1.0 { fixed(e, 2) } else { fixed(e, 4) }
+    }
+    let exponent = (std.f64.ln(e) / std.f64.ln(10.0)).floor()
+    let lead = e / std.f64.pow(10.0, exponent)
+    // 9.96 would print as 10.0: carry it into the exponent.
+    if lead >= 9.95 {
+        lead = lead / 10.0
+        exponent += 1.0
+    }
+    let digits = fixed(exponent.abs(), 0)
+    "${fixed(lead, 1)}e${if exponent < 0.0 { "-" } else { "+" }}${if digits.len() < 2 { "0" } else { "" }}$digits"
+}
+
+/// How a hit's hinge reads in the hit table: `-` for a rigid match, else how far the hinged
+/// part moved and turned, `4.2A/31deg`.
+pub fn hinge_text(hit: MotifHit) -> str {
+    if hit.match_mode == "rigid" { return "-" }
+    "${fixed(hit.hinge_shift, 1)}A/${fixed(hit.hinge_deg, 0)}deg"
+}
+
 /// A duration in nanoseconds as milliseconds with two decimals.
 pub fn millis_text(ns: u64) -> str { fixed(ns.to_f64() / 1.0e6, 2) }
 
-/// The hit table `3dgrep query` prints. `rmsd` is over the atoms the search aligned (CA, CB and
-/// functional tip unless `--atoms cacb`), `cacb` over CA and CB of the same residue pairs.
+/// The hit table `3dgrep query` prints. `evalue` is how many matches this good chance is
+/// expected to bring in an index of this size, `rmsd` is over the atoms the search aligned (CA,
+/// CB and functional tip unless `--atoms cacb`), `cacb` over CA and CB of the same residue
+/// pairs, `mode` and `hinge` say whether the query sits on the hit in one rigid piece.
 pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> str {
     let out: str = "query ${query.id}: ${query.residues.len()} residues: ${motif_labels(query)}\n"
     if report.hits.len() == 0 {
@@ -60,12 +87,13 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         out.push(pad_start("#", 4))
         out.push("  ")
         out.push(pad_end("structure", id_width))
-        out.push("    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mapping\n")
+        out.push("    evalue    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
         for i in 0..report.hits.len() {
             let h = report.hits[i]
             out.push(pad_start("${i + 1}", 4))
             out.push("  ")
             out.push(pad_end(h.structure_id, id_width))
+            out.push(pad_start(evalue_text(h.evalue), 10))
             out.push(pad_start(fixed(h.rmsd, 3), 8))
             out.push(pad_start(fixed(h.cacb_rmsd, 3), 8))
             out.push(pad_start(fixed(h.max_dist_dev, 3), 8))
@@ -75,16 +103,18 @@ pub fn render_text(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
             out.push(pad_start(if h.zscore is .Some(z) { fixed(z, 2) } else { "n/a" }, 8))
             out.push(pad_start(fixed(h.score, 3), 8))
             out.push("  ")
+            out.push(pad_end(h.match_mode, 8))
+            out.push(pad_start(hinge_text(h), 14))
+            out.push("  ")
             out.push(hit_mapping(h))
             out.push_byte('\n')
         }
     }
     out.push("${report.hits.len()} of ${report.total_hits} hits shown, ${millis_text(elapsed_ns)} ms")
-    out.push(" (${report.probes} probes, ${report.seeds} seeds, ${report.voted_structures} structures voted, ${report.candidates} alignments scored)\n")
-    if report.skipped_triplets > 0 {
-        out.push("warning: the seed limit was reached: the ${report.skipped_triplets} most common query triplets were not used as seeds, so a match of part of the query may be missing\n")
-    } else if report.truncated {
-        out.push("warning: the seed limit was reached, so some hits may be missing\n")
+    out.push(" (${report.probes} probes, ${report.voted_structures} structures hold a query pair, ${report.gated} hold enough, ${report.seeds} seeds, ${report.candidates} alignments scored)\n")
+    out.push("E-values: chance deviations of ${fixed(report.sigma0, 3)} Å, ${if report.decoys > 0 { "fitted to ${report.decoys} matches of the mirror-image query" } else { "no mirror-image match to fit to" }}\n")
+    if report.truncated {
+        out.push("warning: the candidate limit was reached: ${report.skipped_structures} structures that hold enough of the query's pairs were not verified, so some hits may be missing\n")
     }
     out
 }
@@ -136,8 +166,17 @@ pub struct HitJson {
     pub votes: u64,
     /// `null` when fewer than 10 alignments were scored.
     pub zscore: Option<f64>,
-    /// Specificity of the matched triplets (summed inverse document frequency).
+    /// Specificity of the matched residue pairs (summed inverse document frequency).
     pub idf: f64,
+    /// How many matches this good chance is expected to bring in an index of this size.
+    pub evalue: f64,
+    /// `rigid`, `two_lobe` (the query sits on the hit in two rigid pieces) or `tethered` (a
+    /// rigid core and one residue swung away on its own stretch of chain).
+    pub match_mode: str,
+    /// For a hinged match, how far the hinged part is moved, in Å, and turned, in degrees,
+    /// against the rest; 0 for a rigid one.
+    pub hinge_shift_A: f64,
+    pub hinge_deg: f64,
     /// Residues the hit's structure holds in the index.
     pub target_residues: u64,
     /// `idf / (sqrt(target_residues) · (1 + rmsd))`: higher is better.
@@ -157,9 +196,15 @@ pub struct ReportJson {
     pub probes: u64,
     pub seeds: u64,
     pub voted_structures: u64,
+    /// Structures that held enough of the query's residue pairs to be verified.
+    pub gated: u64,
     pub candidates: u64,
     pub truncated: bool,
-    pub skipped_triplets: u64,
+    pub skipped_structures: u64,
+    /// The scale of chance deviations the E-values rest on, in Å, and how many matches of the
+    /// mirror-image query it was fitted to.
+    pub sigma0: f64,
+    pub decoys: u64,
     pub elapsed_ms: f64,
 }
 
@@ -193,6 +238,10 @@ pub fn hit_json(hit: MotifHit) -> HitJson {
         votes: hit.votes,
         zscore: hit.zscore,
         idf: hit.idf,
+        evalue: hit.evalue,
+        match_mode: hit.match_mode.clone(),
+        hinge_shift_A: hit.hinge_shift,
+        hinge_deg: hit.hinge_deg,
         target_residues: hit.target_residues,
         score: hit.score,
         rotation: rotation_rows(hit.transform),
@@ -210,9 +259,12 @@ pub fn report_json(query: MotifQuery, report: SearchReport, elapsed_ns: u64) -> 
         probes: report.probes,
         seeds: report.seeds,
         voted_structures: report.voted_structures,
+        gated: report.gated,
         candidates: report.candidates,
         truncated: report.truncated,
-        skipped_triplets: report.skipped_triplets,
+        skipped_structures: report.skipped_structures,
+        sigma0: report.sigma0,
+        decoys: report.decoys,
         elapsed_ms: elapsed_ns.to_f64() / 1.0e6,
     }
 }

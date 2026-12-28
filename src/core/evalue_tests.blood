@@ -1,0 +1,205 @@
+namespace grep3d
+
+// E-values: how the scale of chance deviations is fitted, what the calibration modes report,
+// the E-value limit, and the one-hit-per-site rule for proteins modelled in fragments.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// A four-residue site that is nearly flat: its mirror image fits it to well under 1.5 Å, so
+/// the mirror-image query has matches wherever the query has.
+priv fn flat_site() -> Vec<ResidueFrame> {
+    [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.3, 0.2)),
+        placed_frame("ASP", 2, Vec3.new(6.5, 0.0, 0.3), Vec3.new(-0.5, 1.0, 0.1)),
+        placed_frame("SER", 3, Vec3.new(2.0, 7.0, -0.3), Vec3.new(0.4, -1.0, 0.15)),
+        placed_frame("LEU", 4, Vec3.new(7.5, 6.0, 0.5), Vec3.new(-1.0, -0.2, 0.1)),
+    ]
+}
+
+/// `site` with residue `i` pushed `by` Å along x: a copy that fits the site less well the
+/// larger `by` is.
+priv fn off_by(site: Vec<ResidueFrame>, i: u64, by: f64) -> Vec<ResidueFrame> {
+    nudged(site, i, Vec3.new(by, 0.0, 0.0))
+}
+
+/// `site` with every residue number raised by `by`.
+priv fn renumbered(site: Vec<ResidueFrame>, by: i64) -> Vec<ResidueFrame> {
+    [ResidueFrame { res_seq: r.res_seq + by, ..r.clone() } for r in site]
+}
+
+/// How many matches as good as `d` chance is expected to bring at scale `sigma`.
+priv fn expected_at(d: Decoy, structures: f64, sigma: f64) -> f64 {
+    structures * std.f64.exp(d.ln_trials) * fit_chance(d.nu, d.points, d.rmsd, sigma)
+}
+
+// ---- the fitted scale -----------------------------------------------------------------------
+
+test "E-values: the fitted scale expects the tenth best chance match ten times, or the last one as often as there are" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let count = t.uint_span(1, 30)
+    let structures = 10.0 + t.pick(2000).to_f64()
+    let decoys: Vec<Decoy> = []
+    for _ in 0..count {
+        let points = 6.0 + t.pick(19).to_f64()
+        decoys.push(Decoy { ln_trials: 0.0 - t.pick(80).to_f64() / 10.0, nu: fit_freedom(points, 0.0), points, rmsd: 0.2 + t.pick(131).to_f64() / 100.0 })
+    }
+    let limit = Decoy { ln_trials: -6.0, nu: fit_freedom(12.0, 0.0), points: 12.0, rmsd: 1.5 }
+    let sigma = fit_sigma(move [d for d in decoys], structures, limit)
+    assert sigma >= 0.000_999 && sigma <= 1000.1
+    let rank = if count < CALIBRATION_RANK { count } else { CALIBRATION_RANK }
+    let expected: Vec<f64> = [expected_at(d, structures, sigma) for d in decoys]
+    expected.sort_by { a, b => a.cmp(b) }
+    if sigma > 0.0011 && sigma < 999.0 {
+        assert (expected[rank - 1] - rank.to_f64()).abs() < 1.0e-6 * rank.to_f64()
+    } else if sigma <= 0.0011 {
+        // Even with no room for chance deviations, chance brings fewer than were seen.
+        assert expected[rank - 1] <= rank.to_f64()
+    }
+    // A larger scale expects fewer matches this good, a smaller one more.
+    for d in decoys {
+        assert expected_at(d, structures, sigma * 2.0) <= expected_at(d, structures, sigma) * (1.0 + 1.0e-12)
+        assert expected_at(d, structures, sigma / 2.0) >= expected_at(d, structures, sigma) * (1.0 - 1.0e-12)
+    }
+
+    // No chance match at all: the prior, or more when even the prior would have expected half
+    // a full match at the RMSD limit.
+    let none: Vec<Decoy> = []
+    let unseen = fit_sigma(move none, structures, limit)
+    assert unseen >= DEFAULT_SIGMA0
+    if unseen > DEFAULT_SIGMA0 { assert (expected_at(limit, structures, unseen) - 0.5).abs() < 1.0e-6 }
+    assert expected_at(limit, structures, unseen) <= 0.5 * (1.0 + 1.0e-6)
+}
+
+// ---- calibration modes ----------------------------------------------------------------------
+
+test "E-values: hits come by ascending E-value, a worse fit is the likelier accident, and the limit cuts the list" {
+    let site = fixed_site("SER")
+    // Six copies, each fitting a little worse than the one before.
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "c$i", residues: moved_pocket(off_by(site, 2, 0.1 + 0.15 * i.to_f64()), fixed_motion()) } for i in 0..6]
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "q", residues: site.clone() }
+
+    let fixed = SearchOptions.new()
+    fixed.calibration = .Fixed
+    let report = search(index, query, fixed)?
+    assert report.sigma0 == DEFAULT_SIGMA0 && report.decoys == 0
+    assert report.hits.len() == 6 && report.total_hits == 6
+    for i in 0..6 {
+        assert report.hits[i].structure_id == "c$i"
+        assert report.hits[i].evalue > 0.0 && std.f64.is_finite(report.hits[i].evalue)
+        if i > 0 {
+            assert report.hits[i - 1].evalue < report.hits[i].evalue
+            assert report.hits[i - 1].rmsd < report.hits[i].rmsd
+        }
+    }
+    let table = render_text(query, report, 0)
+    assert table.contains("E-values: chance deviations of 2.500 Å, no mirror-image match to fit to\n")
+    let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
+    assert json.sigma0 == DEFAULT_SIGMA0 && json.decoys == 0 && json.hits[0].evalue == report.hits[0].evalue
+
+    // A limit between the second and the third hit keeps two.
+    let limited = fixed
+    limited.max_evalue = (report.hits[1].evalue + report.hits[2].evalue) / 2.0
+    let kept = search(index, query, limited)?
+    assert kept.hits.len() == 2 && kept.total_hits == 2
+    assert kept.hits[0].structure_id == "c0" && kept.hits[1].structure_id == "c1"
+    // The same hits ordered by RMSD or by score carry the same E-values.
+    let by_score = fixed
+    by_score.sort = .Score
+    for h in search(index, query, by_score)?.hits {
+        let at = first_hit_in(report, h.structure_id)
+        assert at is .Some(i) && report.hits[i].evalue == h.evalue
+    }
+
+    // Fitted on the even-numbered structures, reported from the odd-numbered, and the reverse.
+    let even = SearchOptions.new()
+    even.calibration = .EvenHalf
+    let odd_hits = search(index, query, even)?
+    assert odd_hits.decoys == 3 && odd_hits.hits.len() == 3 && odd_hits.total_hits == 3
+    for h in odd_hits.hits { assert h.structure_id == "c1" || h.structure_id == "c3" || h.structure_id == "c5" }
+    let odd = SearchOptions.new()
+    odd.calibration = .OddHalf
+    let even_hits = search(index, query, odd)?
+    assert even_hits.decoys == 3 && even_hits.hits.len() == 3
+    for h in even_hits.hits { assert h.structure_id == "c0" || h.structure_id == "c2" || h.structure_id == "c4" }
+    // The matches the scale was fitted to are real ones here, so it is a tight one.
+    assert odd_hits.sigma0 < DEFAULT_SIGMA0 && even_hits.sigma0 < DEFAULT_SIGMA0
+}
+
+test "E-values: the matches of the mirror-image query are what the scale is fitted to, and the mirror search sees it the other way round" {
+    let site = flat_site()
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "c$i", residues: moved_pocket(off_by(site, 2, 0.05 * i.to_f64()), fixed_motion()) } for i in 0..5]
+    // And two mirror images of the site.
+    structures.push(MotifQuery { id: "m0", residues: mirrored_pocket(off_by(site, 1, 0.1)) })
+    structures.push(MotifQuery { id: "m1", residues: mirrored_pocket(off_by(site, 3, 0.2)) })
+    let image = build_index(structures, BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "q", residues: site.clone() }
+    let opts = SearchOptions.new()
+    opts.max_hits = 100
+    let report = search(index, query, opts)?
+    // The flat site is close to its own mirror image: both searches match all seven.
+    assert report.total_hits == 7 && report.decoys == 7
+    assert report.sigma0 != DEFAULT_SIGMA0 && report.sigma0 > 0.0
+    for i in 1..report.hits.len() { assert report.hits[i - 1].evalue <= report.hits[i].evalue }
+    let table = render_text(query, report, 0)
+    assert table.contains("fitted to 7 matches of the mirror-image query")
+
+    // The mirror-image search reports what the first one fitted to, and fits to what it reported.
+    let flipped = opts
+    flipped.mirror = true
+    let seen = search(index, query, flipped)?
+    assert seen.total_hits == report.decoys && seen.decoys == report.total_hits
+    // Its best matches are the two mirror images, as the first search's are the true copies.
+    assert seen.hits[0].structure_id == "m0" && seen.hits[1].structure_id == "m1"
+    assert report.hits[0].structure_id == "c0"
+    // With a fixed scale the two searches agree on everything but the hand.
+    let plain = opts
+    plain.calibration = .Fixed
+    let plain_flipped = flipped
+    plain_flipped.calibration = .Fixed
+    let a = search(index, query, plain)?
+    let b = search(index, query, plain_flipped)?
+    assert a.decoys == 0 && b.decoys == 0 && a.total_hits == b.total_hits
+    assert a.hits[0].structure_id == "c0" && b.hits[0].structure_id == "m0"
+}
+
+// ---- proteins in fragments ------------------------------------------------------------------
+
+test "fragments: a site that two AlphaFold fragments of one protein both hold is reported once, from the better one" {
+    let site = fixed_site("SER")
+    let image = build_index([
+        // The same residues of one protein in two overlapping fragments.
+        MotifQuery { id: "AF-P12345-F1-model_v4", residues: off_by(site, 2, 0.3) },
+        MotifQuery { id: "AF-P12345-F2-model_v4", residues: off_by(site, 2, 0.1) },
+        // The same protein again, other residues: another site.
+        MotifQuery { id: "AF-P12345-F3-model_v4", residues: renumbered(off_by(site, 2, 0.2), 1400) },
+        // Another protein, and a structure that is no AlphaFold model.
+        MotifQuery { id: "AF-Q99999-F1-model_v4", residues: off_by(site, 2, 0.4) },
+        MotifQuery { id: "plain", residues: off_by(site, 2, 0.5) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "q", residues: site.clone() }
+    let opts = SearchOptions.new()
+    opts.calibration = .Fixed
+    let report = search(index, query, opts)?
+    assert report.total_hits == 4 && report.hits.len() == 4
+    let ids: Vec<str> = [h.structure_id.clone() for h in report.hits]
+    assert ids == ["AF-P12345-F2-model_v4", "AF-P12345-F3-model_v4", "AF-Q99999-F1-model_v4", "plain"]
+    assert report.hits[1].matches[0].hit_label == "A:HIS1401"
+    // The count of hits is right when the list is cut short, too.
+    opts.max_hits = 1
+    let cut = search(index, query, opts)?
+    assert cut.hits.len() == 1 && cut.total_hits == 4 && cut.hits[0].structure_id == "AF-P12345-F2-model_v4"
+    // By RMSD the same four.
+    opts.max_hits = 50
+    opts.sort = .Rmsd
+    let by = search(index, query, opts)?
+    assert by.total_hits == 4 && by.hits[0].structure_id == "AF-P12345-F2-model_v4"
+
+    assert fragment_accession("AF-Q8WZ42-F12-model_v4") == .Some("Q8WZ42")
+    assert fragment_accession("AF-Q8WZ42-model_v4") is .None
+    assert fragment_accession("AF-Q8WZ42-Fx-model_v4") is .None
+    assert fragment_accession("1abc") is .None
+}

@@ -114,8 +114,13 @@ pub struct Rigid {
 
 pub fn Rigid.apply(t: Rigid, p: Vec3) -> Vec3 { t.rot.apply(p).add(t.shift) }
 
-/// The 20 standard amino acids in a fixed order; index 20 (`AA_UNKNOWN`) is anything else.
-pub const AA_UNKNOWN: u8 = 20
+/// Residue type codes: the 20 standard amino acids in a fixed order (0..19), then the bound
+/// catalytic metal ions an index keeps as residues of their own (20..25: `METAL_NAMES`), then
+/// `AA_UNKNOWN` for anything else.
+pub const AA_UNKNOWN: u8 = 26
+/// The first metal code, and how many type codes there are in all.
+pub const METAL_FIRST: u8 = 20
+pub const TYPE_CODES: u64 = 27
 
 /// One-letter codes by amino-acid index, `X` last.
 pub const AA_LETTERS: str = "ACDEFGHIKLMNPQRSTVWYX"
@@ -153,12 +158,42 @@ pub fn aa_letter(aa: u8) -> u8 {
 
 priv const AA_NAMES: str = "ALACYSASPGLUPHEGLYHISILELYSLEUMETASNPROGLNARGSERTHRVALTRPTYR"
 
-/// The three-letter name of amino-acid index `aa`: `ALA` for 0. `UNK` for anything past the
-/// twenty. A residue indexed under another name (`MSE` counted as methionine) keeps that name
+/// The residue name of type code `aa`: `ALA` for 0, `ZN` for 20, `UNK` for `AA_UNKNOWN` and
+/// beyond. A residue indexed under another name (`MSE` counted as methionine) keeps that name
 /// elsewhere; this is the name the index does not need to store.
 pub fn aa_name(aa: u8) -> str {
-    if aa >= 20 { return "UNK" }
+    if aa >= AA_UNKNOWN { return "UNK" }
+    if aa >= METAL_FIRST { return metal_name(aa) }
     text_range(AA_NAMES, aa.to_u64() * 3, aa.to_u64() * 3 + 3)
+}
+
+/// True for the type code of a bound metal ion.
+pub fn is_metal(aa: u8) -> bool { aa >= METAL_FIRST && aa < AA_UNKNOWN }
+
+/// The residue name a metal code is written under: `ZN`, `MG`, `MN`, `FE`, `CU`, `CA`.
+pub fn metal_name(aa: u8) -> str {
+    match aa {
+        20 => "ZN",
+        21 => "MG",
+        22 => "MN",
+        23 => "FE",
+        24 => "CU",
+        25 => "CA",
+        _ => "UNK",
+    }
+}
+
+/// The metal code of a hetero residue name, by element: zinc, magnesium, manganese (`MN`,
+/// `MN3`), iron (`FE`, `FE2`), copper (`CU`, `CU1`) and calcium. None for anything else, a
+/// metal inside a cofactor (the iron of a haem) included: only free ions are residues.
+pub fn metal_code(res_name: str) -> Option<u8> {
+    if res_name == "ZN" { return .Some(20) }
+    if res_name == "MG" { return .Some(21) }
+    if res_name == "MN" || res_name == "MN3" { return .Some(22) }
+    if res_name == "FE" || res_name == "FE2" { return .Some(23) }
+    if res_name == "CU" || res_name == "CU1" { return .Some(24) }
+    if res_name == "CA" { return .Some(25) }
+    .None
 }
 
 /// Physicochemical groups: a partition of the 20 amino acids used by group-level keys.
@@ -303,12 +338,6 @@ pub struct MotifQuery {
     pub residues: Vec<ResidueFrame>,
 }
 
-/// The key of one residue triplet: 40 bits in a `u64`. See `geom_hash.blood` for the layout.
-@derive(Copy, Eq, Ord, Hash, Show)
-pub struct TripletKey {
-    pub bits: u64,
-}
-
 /// One query residue matched to one residue of the hit structure.
 pub struct MatchedResidue {
     /// Position in the query's residue list.
@@ -346,15 +375,25 @@ pub struct MotifHit {
     pub max_dist_dev: f64,
     /// Share of the query's residues matched with the same amino acid.
     pub seq_identity: f64,
-    /// Triplet votes the structure collected.
+    /// How many of the query's residue pairs the index holds for the structure.
     pub votes: u64,
     /// How many standard deviations this RMSD sits below the mean of all candidate alignments;
     /// none when too few alignments were scored for that to mean anything (`MIN_Z_SAMPLE`).
     pub zscore: Option<f64>,
-    /// How specific what was matched is: the sum of `specificity` over the query's triplets
-    /// whose three residues all found a partner. A triplet met in few structures counts for
+    /// How specific what was matched is: the sum of `specificity` over the query's residue
+    /// pairs whose two residues both found a partner. A pair met in few structures counts for
     /// much, one met in most of them for almost nothing.
     pub idf: f64 = 0.0,
+    /// How many hits this good the whole index is expected to hold by chance (`search.blood`):
+    /// what hits are ranked by. Smaller is better; 1 means one such hit is expected at random.
+    pub evalue: f64 = 0.0,
+    /// How the match superposes: `rigid` as one body, `two_lobe` as two bodies joined by a
+    /// hinge, `tethered` as one body plus a single residue on a mobile loop.
+    pub match_mode: str = "rigid",
+    /// For a match that is not rigid, how far the hinge moves the second body, in Å, and by
+    /// what angle it turns it, in degrees. Both 0 for a rigid match.
+    pub hinge_shift: f64 = 0.0,
+    pub hinge_deg: f64 = 0.0,
     /// How many residues the hit's structure holds in the index.
     pub target_residues: u64 = 0,
     /// `idf` held against the structure's size and the fit: `hit_score`. Higher is better.

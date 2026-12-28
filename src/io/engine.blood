@@ -10,7 +10,7 @@ pub enum MotifSource {
     /// Hand-picked residues: `A:57,A:102,A:195`.
     Residues { selectors: str },
     /// Every residue within `radius` Å of the first copy of ligand `het_id`.
-    Ligand { het_id: str, radius: f64 },
+    Ligand { het_id: str, radius: f64, max_residues: u64 },
 }
 
 /// The pocket radius used when none is given, in Å.
@@ -70,11 +70,24 @@ pub fn set_partial(mut opts: SearchOptions, partial: Option<str>, coverage: Opti
     }
 }
 
-/// The hit order called `name`: `rmsd` (residues matched, then RMSD) or `score` (specificity).
+/// The hit order called `name`: `evalue` (fewest expected by chance), `rmsd` (residues matched,
+/// then RMSD) or `score` (specificity).
 pub fn sort_named(name: str) -> SortBy fails { QueryError } {
+    if name == "evalue" { return .Evalue }
     if name == "rmsd" { return .Rmsd }
     if name == "score" { return .Score }
-    fail QueryError { why: "hits can be sorted by rmsd or by score, not by \"$name\"" }
+    fail QueryError { why: "hits can be sorted by evalue, by rmsd or by score, not by \"$name\"" }
+}
+
+/// Where E-values take their scale of chance deviations from, by name: `mirror` (the query's
+/// mirror image, searched alongside), `fixed` (a constant), or `even` / `odd` (the search's
+/// own hits in that half of the index, reporting only the other half).
+pub fn calibration_named(name: str) -> Calibration fails { QueryError } {
+    if name == "mirror" { return .Mirror }
+    if name == "fixed" { return .Fixed }
+    if name == "even" { return .EvenHalf }
+    if name == "odd" { return .OddHalf }
+    fail QueryError { why: "E-values are calibrated by mirror, fixed, even or odd, not by \"$name\"" }
 }
 
 /// The motif `source` names in a structure that is already in memory.
@@ -84,7 +97,7 @@ pub fn motif_of(structure: Structure, source: MotifSource) -> MotifQuery fails {
             let picked = parse_selectors(selectors)?
             select_residues(structure, picked)?
         },
-        .Ligand { het_id, radius } => try { extract_pocket_around_ligand(structure, het_id, radius)? } catch {
+        .Ligand { het_id, radius, max_residues } => try { extract_pocket_around_ligand(structure, het_id, radius, max_residues)? } catch {
             PocketError { why } => fail QueryError { why },
         },
     }
@@ -120,9 +133,11 @@ pub struct IndexSummary {
     pub residues: u64,
     pub keys: u64,
     pub postings: u64,
-    pub groups: bool,
-    pub min_dist: f64,
-    pub max_dist: f64,
+    /// Residue pairs inside the window below, over all structures.
+    pub pairs: u64,
+    /// The largest tip-tip and CA-CA distance of an indexed residue pair, in Å.
+    pub max_ff: f64,
+    pub max_ca: f64,
 }
 
 /// Opens the index at `index_path` just long enough to read its header.
@@ -135,9 +150,9 @@ pub fn summarize_index(index_path: str) -> IndexSummary needs { std.sys.Fs } fai
         residues: index.n_residues,
         keys: index.n_keys,
         postings: index.n_postings,
-        groups: index.groups,
-        min_dist: index.min_dist,
-        max_dist: index.max_dist,
+        pairs: index.n_pairs,
+        max_ff: index.max_ff,
+        max_ca: index.max_ca,
     }
 }
 

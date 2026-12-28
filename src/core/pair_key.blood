@@ -1,0 +1,459 @@
+/// Scaffold-free functional-frame pair keys. Pure: no `needs`, no I/O.
+///
+/// A residue is two points here, its CA and its functional tip F (`functional_tip` in
+/// `cif.blood`; the CB where there is no tip, the ion itself for a bound metal). No N, C or O
+/// enters a key: two sites that put the same chemistry in the same place on unrelated backbones
+/// get the same keys. Every unordered pair of residues close enough to matter (`PairWindow`)
+/// gets one 26-bit key built from six quantities a rigid motion cannot change:
+///
+/// ```text
+/// bits 18..25  pair id     which two residue types: the shard (one of 256) that holds the key
+/// bits 13..17  d(F, F)     32 bins: 0.35 Å wide from 1.8 to 6 Å, 0.6 Å to 10.2 Å, 1.05 Å to
+///                          16.5 Å, 2 Å beyond; one bin below 1.8 Å
+/// bits 10..12  d(CA, CA)   8 bins, 2 Å wide from 2.5 Å: coarse on purpose, the backbone is
+///                          what drifts between unrelated folds
+/// bits 7..9    cos θ_u     8 bins: the angle at F_u between CA_u -> F_u and F_u -> F_v
+/// bits 4..6    cos θ_v     8 bins: the same at the other end
+/// bits 0..3    τ           the dihedral CA_u, F_u, F_v, CA_v in 16 signed bins of 22.5°
+/// ```
+///
+/// The pair is ordered before it is measured: the residue with the lower type code is `u`, and
+/// between two of one type the one with the lower cone cosine. θ_u and θ_v swap when the order
+/// does; τ does not (a dihedral reads the same from either end), and a mirror image negates it,
+/// which is what tells a site from its reflection.
+///
+/// τ turns about the F-F axis, so it means nothing when either CA lies on that axis: where
+/// `sin θ < TAU_MIN_SIN` at either end, and for a metal (which has no CA apart from itself), the
+/// key holds `TAU_GUARD` instead: the bin that starts at τ = 0, shared with the pairs that
+/// really measure that.
+///
+/// A key is a coarse bucket, not the match test. A query pair is looked up under every bucket a
+/// stored pair could fall in when its atoms sit up to a slack away from the query's
+/// (`pair_probe`); what really matches is decided on exact geometry in `search.blood`.
+namespace grep3d
+
+/// How many shards an index splits its keys over: one per pair id.
+pub const KEY_SHARDS: u64 = 256
+/// How many keys one shard can hold: the 18 bits below the pair id.
+pub const LOCAL_KEYS: u64 = 262_144
+/// The τ field of a pair whose dihedral is not defined: the bin of τ = 0.
+pub const TAU_GUARD: u64 = 8
+/// Below this sine of either cone angle the dihedral is not trusted (10.4° off the axis).
+pub const TAU_MIN_SIN: f64 = 0.18
+priv const TAU_BINS: u64 = 16
+priv const TAU_BIN_RAD: f64 = 0.39269908169872414
+/// Default distance tolerance of a query, in Å: how much a CA-CA distance between two matched
+/// residues may differ from the query's. 1.25 Å spans the backbone drift between convergently
+/// evolved active sites (1.08 Å between the His-Asp pairs of trypsin and subtilisin).
+pub const DEFAULT_TOLERANCE: f64 = 1.25
+/// Default pair window of an index, in Å: residues are paired when their tips are within the
+/// first or their CA atoms within the second.
+pub const DEFAULT_MAX_FF: f64 = 15.0
+pub const DEFAULT_MAX_CA: f64 = 16.0
+/// The widest window an index accepts.
+pub const MAX_PAIR_DIST: f64 = 24.0
+/// How far inside an index's window a query pair must lie to be looked up, in Å: a stored pair
+/// that drifts this far past the query's distance is then still inside the window.
+pub const WINDOW_PAD: f64 = 1.0
+/// The slack on the tip-tip distance and on atom positions (for the two cone angles and the
+/// dihedral), as shares of the query's tolerance: tips move less than backbones do.
+pub const FF_SLACK_SHARE: f64 = 0.6
+pub const ANGLE_SLACK_SHARE: f64 = 0.4
+
+/// One residue as hashing sees it: a type and two points.
+@derive(Copy, Show)
+pub struct Site {
+    /// Type code: amino acids 0..19, bound metals 20..25, `AA_UNKNOWN` for anything else.
+    pub aa: u8,
+    pub ca: Vec3,
+    pub cb: Vec3,
+}
+
+pub fn Site.of(r: ResidueFrame) -> Site { Site { aa: r.aa, ca: r.ca, cb: r.cb } }
+
+/// How residue identity is matched.
+@derive(Copy, Eq, Show)
+pub enum MatchMode {
+    /// The same amino acid at every position.
+    Exact,
+    /// The same physicochemical group at every position (`aa_group`).
+    Group,
+}
+
+/// True when a residue of type `have` can stand for a query residue of type `want`: the same
+/// type, or under `.Group` two amino acids of one physicochemical group. A metal only ever
+/// matches the same metal.
+pub fn type_matches(mode: MatchMode, want: u8, have: u8) -> bool {
+    if want == have { return true }
+    mode == .Group && want < 20 && have < 20 && aa_group(want) == aa_group(have)
+}
+
+/// The key of one residue pair: 26 bits in a `u32`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PairKey {
+    pub bits: u32,
+}
+
+/// Which of the index's `KEY_SHARDS` shards holds the key: its pair id.
+pub fn PairKey.shard(k: PairKey) -> u64 { (k.bits >> 18).to_u64() & 255 }
+
+/// The class of amino acid `aa` as a metal's neighbour, 0..6: its physicochemical group, with
+/// histidine in a class of its own. Histidine and cysteine are both "catalytic" as a group and
+/// are the two commonest metal ligands, so a zinc held by histidines is told from one held by
+/// cysteines.
+pub fn metal_partner(aa: u8) -> u64 {
+    if aa == 6 { GROUP_OTHER.to_u64() } else { aa_group(aa).to_u64() }
+}
+
+/// The pair id of type codes `a <= b`: 0..209 for two amino acids, 210..251 for an amino acid
+/// (by `metal_partner` class) beside a metal, 252 for two metals, and 253..255 for pairs with a
+/// residue of unknown type (beside an amino acid, a metal, another unknown).
+pub fn pair_id(a: u8, b: u8) -> u64 {
+    let x = a.to_u64()
+    let y = b.to_u64()
+    if b < 20 { return y * (y + 1) / 2 + x }
+    if b < AA_UNKNOWN {
+        if a < 20 { return 210 + (y - 20) * 7 + metal_partner(a) }
+        return 252
+    }
+    if a < 20 { return 253 }
+    if a < AA_UNKNOWN { return 254 }
+    255
+}
+
+/// The bin of a tip-tip distance.
+pub fn ff_bin(d: f64) -> u64 {
+    if !(d >= 1.8) { return 0 }
+    if d < 6.0 { return std.num.min(1 + ((d - 1.8) / 0.35).floor().to_u64(), 12) }
+    if d < 10.2 { return std.num.min(13 + ((d - 6.0) / 0.6).floor().to_u64(), 19) }
+    if d < 16.5 { return std.num.min(20 + ((d - 10.2) / 1.05).floor().to_u64(), 25) }
+    if !(d < 28.0) { return 31 }
+    std.num.min(26 + ((d - 16.5) / 2.0).floor().to_u64(), 31)
+}
+
+/// The bin of a CA-CA distance.
+pub fn dca_bin(d: f64) -> u64 {
+    if !(d >= 2.5) { return 0 }
+    if !(d < 18.5) { return 7 }
+    std.num.min(((d - 2.5) / 2.0).floor().to_u64(), 7)
+}
+
+/// The bin of a cone cosine.
+pub fn cos_bin(c: f64) -> u64 {
+    if !(c > -1.0) { return 0 }
+    if !(c < 1.0) { return 7 }
+    std.num.min(((c + 1.0) / 0.25).floor().to_u64(), 7)
+}
+
+/// The bin of a dihedral in radians, -π to π.
+pub fn tau_bin(tau: f64) -> u64 {
+    let turned = tau + std.f64.PI
+    if !(turned > 0.0) { return 0 }
+    std.num.min((turned / TAU_BIN_RAD).floor().to_u64(), TAU_BINS - 1)
+}
+
+/// Packs the fields of a key; each is masked to its width.
+pub fn pack_pair_key(id: u64, ff: u64, ca: u64, cos_u: u64, cos_v: u64, tau: u64) -> PairKey {
+    let bits = ((id & 255) << 18) | ((ff & 31) << 13) | ((ca & 7) << 10) | ((cos_u & 7) << 7) | ((cos_v & 7) << 4) | (tau & 15)
+    PairKey { bits: bits.to_u32() }
+}
+
+/// What a pair of residues measures, `u` first.
+@derive(Show)
+pub struct PairGeom {
+    /// Tip to tip and CA to CA, in Å.
+    pub dff: f64,
+    pub dca: f64,
+    /// The cone at each end: cosine and sine of the angle between CA -> F and the line to the
+    /// other tip, and the length of CA -> F. All zero for an end without a cone (a metal, or two
+    /// tips in one place).
+    pub cos_u: f64,
+    pub cos_v: f64,
+    pub sin_u: f64,
+    pub sin_v: f64,
+    pub arm_u: f64,
+    pub arm_v: f64,
+    pub cone_u: bool,
+    pub cone_v: bool,
+    /// The dihedral CA_u, F_u, F_v, CA_v in radians; meaningful when `tau_ok`.
+    pub tau: f64,
+    pub tau_ok: bool,
+}
+
+priv const ARM_MIN: f64 = 1.0e-6
+
+/// Measures the pair of residues with CA and tip `(ca_u, f_u)` and `(ca_v, f_v)`.
+pub fn pair_geom(ca_u: Vec3, f_u: Vec3, ca_v: Vec3, f_v: Vec3) -> PairGeom {
+    let b1 = f_u.sub(ca_u)
+    let b2 = f_v.sub(f_u)
+    let b3 = ca_v.sub(f_v)
+    let l1 = b1.norm()
+    let l2 = b2.norm()
+    let l3 = b3.norm()
+    let cone_u = l1 > ARM_MIN && l2 > ARM_MIN
+    let cone_v = l3 > ARM_MIN && l2 > ARM_MIN
+    let n1 = b1.cross(b2)
+    let n2 = b2.cross(b3)
+    let cos_u = if cone_u { std.num.clamp(b1.dot(b2) / (l1 * l2), -1.0, 1.0) } else { 0.0 }
+    let cos_v = if cone_v { std.num.clamp(b3.dot(b2) / (l3 * l2), -1.0, 1.0) } else { 0.0 }
+    let sin_u = if cone_u { std.num.min(n1.norm() / (l1 * l2), 1.0) } else { 0.0 }
+    let sin_v = if cone_v { std.num.min(n2.norm() / (l3 * l2), 1.0) } else { 0.0 }
+    let tau_ok = cone_u && cone_v && sin_u >= TAU_MIN_SIN && sin_v >= TAU_MIN_SIN
+    let tau = if tau_ok { std.f64.atan2(n1.cross(b2.scale(1.0 / l2)).dot(n2), n1.dot(n2)) } else { 0.0 }
+    PairGeom { dff: l2, dca: ca_u.dist(ca_v), cos_u, cos_v, sin_u, sin_v, arm_u: l1, arm_v: l3, cone_u, cone_v, tau, tau_ok }
+}
+
+/// The same pair measured from the other end.
+pub fn PairGeom.swapped(g: PairGeom) -> PairGeom {
+    PairGeom { cos_u: g.cos_v, cos_v: g.cos_u, sin_u: g.sin_v, sin_v: g.sin_u, arm_u: g.arm_v, arm_v: g.arm_u, cone_u: g.cone_v, cone_v: g.cone_u, ..g }
+}
+
+/// The key of a pair already in canonical order, of pair id `id`.
+pub fn PairGeom.key(g: PairGeom, id: u64) -> PairKey {
+    pack_pair_key(id, ff_bin(g.dff), dca_bin(g.dca), if g.cone_u { cos_bin(g.cos_u) } else { 0 }, if g.cone_v { cos_bin(g.cos_v) } else { 0 }, if g.tau_ok { tau_bin(g.tau) } else { TAU_GUARD })
+}
+
+/// The key of the pair of residues `a` and `b` (in either order), whose tips are `fa` and `fb`.
+pub fn site_pair_key(a: Site, fa: Vec3, b: Site, fb: Vec3) -> PairKey {
+    let g = pair_geom(a.ca, fa, b.ca, fb)
+    if a.aa < b.aa || (a.aa == b.aa && g.cos_u <= g.cos_v) { return g.key(pair_id(a.aa, b.aa)) }
+    g.swapped().key(pair_id(b.aa, a.aa))
+}
+
+/// Which residue pairs an index holds: those whose tips are within `max_ff` Å or whose CA
+/// atoms are within `max_ca` Å.
+@derive(Copy, Show)
+pub struct PairWindow {
+    pub max_ff: f64,
+    pub max_ca: f64,
+}
+
+/// True for a pair this far apart.
+pub fn PairWindow.holds(w: PairWindow, dff: f64, dca: f64) -> bool { dff <= w.max_ff || dca <= w.max_ca }
+
+/// Appends to `keys` the key of every pair of residues inside `window`, and returns how many
+/// pairs that is. `tips[i]` goes with `sites[i]`. Linear in the residue count: two voxel grids,
+/// one over the CA atoms and one over the tips, each as wide as its cutoff.
+pub fn enumerate_pairs(sites: [Site], tips: [Tip], window: PairWindow, mut keys: Vec<u32>) -> u64 {
+    let n = sites.len
+    if n < 2 { return 0 }
+    let found: u64 = 0
+    let ca2 = window.max_ca * window.max_ca
+    let ff2 = window.max_ff * window.max_ff
+    let near: Vec<u32> = []
+    let cas: Vec<Vec3> = [s.ca for s in sites]
+    let by_ca = VoxelGrid.build(cas, window.max_ca)
+    for i in 0..n {
+        by_ca.near(cas[i], mut near)
+        for other in near {
+            let j = other.to_u64()
+            if j <= i { continue }
+            let d = cas[j].sub(cas[i])
+            if d.dot(d) > ca2 { continue }
+            keys.push(site_pair_key(sites[i], tips[i].at, sites[j], tips[j].at).bits)
+            found += 1
+        }
+    }
+    // The pairs the first pass left out: tips in reach of each other on backbones that are not.
+    let fs: Vec<Vec3> = [t.at for t in tips]
+    let by_f = VoxelGrid.build(fs, window.max_ff)
+    for i in 0..n {
+        by_f.near(fs[i], mut near)
+        for other in near {
+            let j = other.to_u64()
+            if j <= i { continue }
+            let d = fs[j].sub(fs[i])
+            if d.dot(d) > ff2 { continue }
+            let c = cas[j].sub(cas[i])
+            if c.dot(c) <= ca2 { continue }
+            keys.push(site_pair_key(sites[i], tips[i].at, sites[j], tips[j].at).bits)
+            found += 1
+        }
+    }
+    found
+}
+
+/// How far a stored pair may sit from a query pair and still be looked up.
+@derive(Copy, Show)
+pub struct ProbeSlack {
+    /// On the tip-tip distance, in Å.
+    pub ff: f64,
+    /// On the CA-CA distance, in Å.
+    pub ca: f64,
+    /// How far an atom may move, in Å: what the windows on the two cone angles and on the
+    /// dihedral are worked out from, each over its own lever arm.
+    pub atom: f64,
+}
+
+/// What is looked up for one order of a query pair: an inclusive range of bins on each of the
+/// first four axes, and the dihedral bins as a bit mask.
+@derive(Copy, Eq, Show)
+pub struct PairProbe {
+    pub ff_lo: u8,
+    pub ff_hi: u8,
+    pub ca_lo: u8,
+    pub ca_hi: u8,
+    pub cu_lo: u8,
+    pub cu_hi: u8,
+    pub cv_lo: u8,
+    pub cv_hi: u8,
+    pub tau: u16,
+}
+
+/// The cosine after the angle moves by `by` radians: `toward` 1 gives the largest cosine the
+/// moved angle can have, -1 the smallest. Angles stop at 0 and π.
+priv fn cos_moved(cos: f64, by: f64, toward: f64) -> f64 {
+    let theta = std.f64.acos(std.num.clamp(cos, -1.0, 1.0))
+    let moved = std.num.clamp(theta - toward * by, 0.0, std.f64.PI)
+    std.f64.cos(moved)
+}
+
+/// How far a vector `arm` long can turn, in radians, when it changes by a vector of up to
+/// `change`. A half turn when the change is as long as the vector.
+priv fn turn_of(change: f64, arm: f64) -> f64 {
+    if !(change > 0.0) { return 0.0 }
+    if !(arm > change) { return std.f64.PI }
+    std.f64.asin(change / arm)
+}
+
+/// The buckets a stored pair can fall in when it differs from the query pair `g` by at most
+/// `slack`: `slack.ff` and `slack.ca` on the two distances, and on the angles what atoms moved
+/// by `slack.atom` can do over the arms involved.
+pub fn pair_probe(g: PairGeom, slack: ProbeSlack) -> PairProbe {
+    // Each of CA -> F and F -> F has an atom at either end, so changes by up to twice the slack.
+    let shift = 2.0 * slack.atom
+    let turn_u = std.num.min(turn_of(shift, g.arm_u) + turn_of(shift, g.dff), std.f64.PI)
+    let turn_v = std.num.min(turn_of(shift, g.arm_v) + turn_of(shift, g.dff), std.f64.PI)
+    let cu_lo = if g.cone_u { cos_bin(cos_moved(g.cos_u, turn_u, -1.0)) } else { 0 }
+    let cu_hi = if g.cone_u { cos_bin(cos_moved(g.cos_u, turn_u, 1.0)) } else { 0 }
+    let cv_lo = if g.cone_v { cos_bin(cos_moved(g.cos_v, turn_v, -1.0)) } else { 0 }
+    let cv_hi = if g.cone_v { cos_bin(cos_moved(g.cos_v, turn_v, 1.0)) } else { 0 }
+    let tau: u64 = 0
+    if !g.cone_u || !g.cone_v {
+        tau = 1 << TAU_GUARD
+    } else {
+        // The sine each cone can reach: the guard is on when either may fall below the limit,
+        // the dihedral bins when both may stay above it.
+        let low_u = std.f64.sin(std.num.max(std.f64.acos(g.cos_u.abs()) - turn_u, 0.0))
+        let low_v = std.f64.sin(std.num.max(std.f64.acos(g.cos_v.abs()) - turn_v, 0.0))
+        let high_u = std.f64.sin(std.num.min(std.f64.acos(g.cos_u.abs()) + turn_u, std.f64.PI / 2.0))
+        let high_v = std.f64.sin(std.num.min(std.f64.acos(g.cos_v.abs()) + turn_v, std.f64.PI / 2.0))
+        if low_u < TAU_MIN_SIN || low_v < TAU_MIN_SIN || !g.tau_ok { tau = 1 << TAU_GUARD }
+        if high_u >= TAU_MIN_SIN && high_v >= TAU_MIN_SIN {
+            // The dihedral is the angle between the normals of the planes (CA_u, F_u, F_v)
+            // and (F_u, F_v, CA_v). A normal is a cross product of two of the vectors above;
+            // when each changes by `shift` it changes by at most the first sum below, against
+            // a length of arm times F-F distance times the sine of the cone.
+            let moved_u = shift * (g.dff + g.arm_u + shift)
+            let moved_v = shift * (g.dff + g.arm_v + shift)
+            let swing = if g.tau_ok { turn_of(moved_u, g.arm_u * g.dff * g.sin_u) + turn_of(moved_v, g.arm_v * g.dff * g.sin_v) } else { std.f64.PI }
+            if !(swing < std.f64.PI - TAU_BIN_RAD) {
+                tau = tau | ((1 << TAU_BINS) - 1)
+            } else {
+                // Walk the bins from the lowest angle to the highest, around the circle.
+                let first = tau_bin(wrap_angle(g.tau - swing))
+                let last = tau_bin(wrap_angle(g.tau + swing))
+                let b = first
+                loop {
+                    tau = tau | (1 << b)
+                    if b == last { break }
+                    b = (b + 1) % TAU_BINS
+                }
+            }
+        }
+    }
+    PairProbe {
+        ff_lo: ff_bin(g.dff - slack.ff).to_u8(),
+        ff_hi: ff_bin(g.dff + slack.ff).to_u8(),
+        ca_lo: dca_bin(g.dca - slack.ca).to_u8(),
+        ca_hi: dca_bin(g.dca + slack.ca).to_u8(),
+        cu_lo: cu_lo.to_u8(),
+        cu_hi: cu_hi.to_u8(),
+        cv_lo: cv_lo.to_u8(),
+        cv_hi: cv_hi.to_u8(),
+        tau: tau.to_u16(),
+    }
+}
+
+/// `a` brought into -π..π.
+priv fn wrap_angle(a: f64) -> f64 {
+    let two_pi = 2.0 * std.f64.PI
+    let out = a
+    while out > std.f64.PI { out -= two_pi }
+    while out < 0.0 - std.f64.PI { out += two_pi }
+    out
+}
+
+/// The probe for the same pair looked up from the other end.
+pub fn PairProbe.swapped(p: PairProbe) -> PairProbe {
+    PairProbe { cu_lo: p.cv_lo, cu_hi: p.cv_hi, cv_lo: p.cu_lo, cv_hi: p.cu_hi, ..p }
+}
+
+/// True when `key` (of the pair id the probe is used with) is one of the probe's buckets.
+pub fn PairProbe.admits(p: PairProbe, key: PairKey) -> bool {
+    let bits = key.bits.to_u64()
+    let ff = (bits >> 13) & 31
+    let ca = (bits >> 10) & 7
+    let cu = (bits >> 7) & 7
+    let cv = (bits >> 4) & 7
+    ff >= p.ff_lo.to_u64() && ff <= p.ff_hi.to_u64() && ca >= p.ca_lo.to_u64() && ca <= p.ca_hi.to_u64()
+        && cu >= p.cu_lo.to_u64() && cu <= p.cu_hi.to_u64() && cv >= p.cv_lo.to_u64() && cv <= p.cv_hi.to_u64()
+        && (p.tau.to_u64() >> (bits & 15)) & 1 == 1
+}
+
+/// How many keys the probe names.
+pub fn PairProbe.count(p: PairProbe) -> u64 {
+    (p.ff_hi - p.ff_lo + 1).to_u64() * (p.ca_hi - p.ca_lo + 1).to_u64() * (p.cu_hi - p.cu_lo + 1).to_u64() * (p.cv_hi - p.cv_lo + 1).to_u64() * std.u64.popcount(p.tau.to_u64())
+}
+
+/// One lookup of a query pair: a pair id and the buckets under it.
+@derive(Copy, Show)
+pub struct PairLookup {
+    pub id: u64,
+    pub probe: PairProbe,
+}
+
+/// Appends to `out` every lookup that can meet a stored pair matching query residues of types
+/// `ta` and `tb`, measured as `g` (`ta`'s residue first).
+///
+/// Under `.Exact` that is one pair id, looked up in the order the two types give; two residues
+/// of one type are looked up in the order of their cone cosines, and in the other order too
+/// when the two cosines are close enough for a stored copy to have them the other way round.
+/// Under `.Group` every pair of amino acids from the two groups is looked up the same way; a
+/// metal matches only itself, and its neighbour's group is looked up once per `metal_partner`
+/// class.
+pub fn pair_lookups(mode: MatchMode, ta: u8, tb: u8, g: PairGeom, slack: ProbeSlack, mut out: Vec<PairLookup>) {
+    let forward = pair_probe(g, slack)
+    let backward = pair_probe(g.swapped(), slack)
+    // Two cones whose cosine ranges overlap can come either way round in a stored pair.
+    let tied = forward.cu_lo <= forward.cv_hi && forward.cv_lo <= forward.cu_hi
+    let first_low = g.cos_u <= g.cos_v
+    let grouped_a = mode == .Group && ta < 20
+    let grouped_b = mode == .Group && tb < 20
+    let from_a: u8 = if grouped_a { 0 } else { ta }
+    let to_a: u8 = if grouped_a { 20 } else { ta + 1 }
+    let from_b: u8 = if grouped_b { 0 } else { tb }
+    let to_b: u8 = if grouped_b { 20 } else { tb + 1 }
+    let base = out.len()
+    for a in from_a..to_a {
+        if !type_matches(mode, ta, a) { continue }
+        for b in from_b..to_b {
+            if !type_matches(mode, tb, b) { continue }
+            if (a < 20) != (b < 20) && a < AA_UNKNOWN && b < AA_UNKNOWN {
+                // Beside a metal, amino acids of one class share a pair id: look it up once.
+                let id = if a < b { pair_id(a, b) } else { pair_id(b, a) }
+                let known = for l in base..out.len() {
+                    if out[l].id == id { break true }
+                } else { false }
+                if !known { out.push(PairLookup { id, probe: if a < b { forward } else { backward } }) }
+            } else if a < b {
+                out.push(PairLookup { id: pair_id(a, b), probe: forward })
+            } else if a > b {
+                out.push(PairLookup { id: pair_id(b, a), probe: backward })
+            } else {
+                if first_low || tied { out.push(PairLookup { id: pair_id(a, a), probe: forward }) }
+                if !first_low || tied { out.push(PairLookup { id: pair_id(a, a), probe: backward }) }
+            }
+        }
+    }
+}

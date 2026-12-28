@@ -97,11 +97,11 @@ test "partial: a motif of six may miss one residue and no more, and a full match
     let query = MotifQuery { id: "site", residues: six_site() }
 
     // Strictly, only the structure that holds all six.
-    let strict = search(index, query, SearchOptions.new())?
+    let strict = search(index, query, by_rmsd())?
     assert strict.total_hits == 1 && strict.hits[0].structure_id == "whole"
     assert strict.hits[0].eff_rmsd == strict.hits[0].rmsd && strict.hits[0].query_residues == 6
 
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.adaptive = true
     let found = search(index, query, opts)?
     // All six, and the two that lack one residue; not the one that lacks two, not the triads.
@@ -124,8 +124,9 @@ test "partial: a motif of six may miss one residue and no more, and a full match
     }
     for i in 1..found.hits.len() { assert found.hits[i - 1].eff_rmsd <= found.hits[i].eff_rmsd }
     assert !matched_label(found.hits[1], "A:GLU6") && maps_onto_itself(found.hits[1])
-    // The z-score runs with the ranking.
-    assert z_or_zero(found.hits[0]) > z_or_zero(found.hits[1]) && z_or_zero(found.hits[1]) > z_or_zero(found.hits[2])
+    // Stage 1 let only these three through: too few alignments to tell a z-score from.
+    assert found.candidates == 3
+    for h in found.hits { assert h.zscore is .None }
 
     // The penalty is what puts the full match first: without one the exact five leads on its
     // 0 Å, and a larger one changes no order here.
@@ -147,7 +148,7 @@ test "partial: a rescue must pass the contracted limit, where a fixed coverage w
     let image = partial_index()?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: six_site() }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.adaptive = true
     let .Some(off) = only_hit_in(search(index, query, opts)?, "five_off") else {
         assert false
@@ -162,7 +163,7 @@ test "partial: a rescue must pass the contracted limit, where a fixed coverage w
     assert only_hit_in(tight, "five_off") is .None
     assert only_hit_in(tight, "five") is .Some(_) && only_hit_in(tight, "whole") is .Some(_)
     // The same limit with a fixed coverage of five in six accepts it: the limit is not contracted.
-    let fixed = SearchOptions.new()
+    let fixed = by_rmsd()
     fixed.max_rmsd = opts.max_rmsd
     fixed.coverage = 0.8
     let loose = search(index, query, fixed)?
@@ -181,7 +182,7 @@ test "partial: a full match one residue spoils is rescued without that residue, 
     ], BuildOptions {})?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: site }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.max_rmsd = 0.2
     let strict = search(index, query, opts)?
     assert strict.total_hits == 1 && strict.hits[0].structure_id == "exact"
@@ -209,8 +210,8 @@ test "partial: three residues must all match, four may match as three" {
 
     // k = 3: asking for calibrated partial matching changes nothing at all.
     let triad = MotifQuery { id: "triad", residues: fixed_site("SER")[0..3].to_vec() }
-    let strict = SearchOptions.new()
-    let auto = SearchOptions.new()
+    let strict = by_rmsd()
+    let auto = by_rmsd()
     auto.adaptive = true
     let plain = search(index, triad, strict)?
     assert plain.total_hits == 14
@@ -242,7 +243,7 @@ test "partial: three residues must all match, four may match as three" {
 // ---- how it is asked for --------------------------------------------------------------------
 
 test "partial: auto, strict and a fixed coverage are three ways to ask, one at a time" {
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     set_partial(mut opts, .Some("auto"), .None, false)?
     assert opts.adaptive && opts.coverage == 1.0
     set_partial(mut opts, .Some("strict"), .None, true)?
@@ -325,7 +326,7 @@ test "query: tips are read from the file, aligned, and reported beside the CA+CB
         std.sys.Fs.make_dir_all("/q")?
         std.sys.Fs.make_dir_all("/db")?
         std.sys.Fs.write("/q/site.pdb", bytes_of(pdb_text_with_tips(site)))?
-        std.sys.Fs.write("/db/a_turned.pdb", bytes_of(pdb_text_with_tips(moved_pocket(with_tip_turned(site, 3), fixed_motion()))))?
+        std.sys.Fs.write("/db/a_swung.pdb", bytes_of(pdb_text_with_tips(moved_pocket(with_tip_swung(site, 3, Vec3.new(0.0, 0.45, 0.0)), fixed_motion()))))?
         std.sys.Fs.write("/db/b_true.pdb", bytes_of(pdb_text_with_tips(moved_pocket(site, fixed_motion()))))?
         // Lys 2 deposited without its NZ, Thr 4 turned into a valine: three of the four in place.
         let cut = with_residue_renamed(with_tip_missing(site, 2), 4, "VAL")
@@ -339,23 +340,23 @@ test "query: tips are read from the file, aligned, and reported beside the CA+CB
         let best = found.report.hits[0]
         let turned = found.report.hits[1]
         assert best.structure_id == "b_true" && best.rmsd < STORED_SLACK
-        assert turned.structure_id == "a_turned" && turned.rmsd > 0.5 && turned.cacb_rmsd < STORED_SLACK
+        assert turned.structure_id == "a_swung" && turned.rmsd > 0.05 && turned.cacb_rmsd < STORED_SLACK
 
         let text = render_text(found.query, found.report, 0)
-        assert text.contains("    rmsd    cacb  maxdev  match")
+        assert text.contains("    evalue    rmsd    cacb  maxdev  match")
         let back = std.json.decode<ReportJson>(render_json(found.query, found.report, 0))?
         assert back.hits.len() == 2
-        assert back.hits[1].structure == "a_turned"
+        assert back.hits[1].structure == "a_swung"
         assert back.hits[1].rmsd == turned.rmsd && back.hits[1].cacb_rmsd == turned.cacb_rmsd
         assert back.hits[1].eff_rmsd == turned.rmsd && back.hits[1].query_residues == 4 && back.hits[1].matched == 4
         for p in back.hits[0].pairs { assert p.tip_dev is .Some(dev) && dev < STORED_SLACK }
-        assert back.hits[1].pairs[2].tip_dev is .Some(dev) && dev > 3.0
+        assert back.hits[1].pairs[2].tip_dev is .Some(dev) && dev > 0.3
 
-        // On CA and CB the turned side chain is as good as the true one.
+        // On CA and CB the swung side chain is as good as the true one.
         let plain = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
         plain.atoms = .CaCb
         let blind = exec_query(plain)?
-        assert blind.report.hits.len() == 2 && blind.report.hits[0].structure_id == "a_turned"
+        assert blind.report.hits.len() == 2 && blind.report.hits[0].structure_id == "a_swung"
         assert blind.report.hits[0].rmsd == blind.report.hits[0].cacb_rmsd && blind.report.hits[1].rmsd < STORED_SLACK
 
         // Calibrated partial matching brings in the copy that holds three of the four; its

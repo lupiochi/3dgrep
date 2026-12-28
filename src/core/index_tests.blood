@@ -1,0 +1,357 @@
+namespace grep3d
+
+/// Where the posting list of `key` lies, or none when the key is not in the index: the
+/// search's own lookup, asked for the one key.
+priv fn key_list_of(v: IndexView, key: PairKey) -> Option<KeyList> fails { IndexError } {
+    let b = key.bits.to_u64()
+    let ff = ((b >> 13) & 31).to_u8()
+    let ca = ((b >> 10) & 7).to_u8()
+    let cu = ((b >> 7) & 7).to_u8()
+    let cv = ((b >> 4) & 7).to_u8()
+    let probe = PairProbe { ff_lo: ff, ff_hi: ff, ca_lo: ca, ca_hi: ca, cu_lo: cu, cu_hi: cu, cv_lo: cv, cv_hi: cv, tau: (1 << (b & 15)).to_u16() }
+    let lists: Vec<KeyList> = []
+    v.probe_lists(PairLookup { id: key.shard(), probe }, mut lists)?
+    assert lists.len() <= 1
+    if lists.len() == 1 { .Some(lists[0]) } else { .None }
+}
+
+/// The structures that hold a residue pair with key `key`, ascending, into `out` (emptied
+/// first). Nothing when the key is not in the index.
+priv fn key_structures_of(v: IndexView, key: PairKey, mut out: Vec<u32>) fails { IndexError } {
+    out.clear()
+    let found = key_list_of(v, key)?
+    if found is .Some(list) { v.list_structures(list, mut out)? }
+}
+
+// The index image beyond the round trip of `search_tests.blood`: shards built from keys spilled
+// to runs, dense and sparse shard directories, the residue table's odd corners, coordinates of
+// structures of any size, and a 40,000-residue assembly.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// `pocket` with every residue turned into one of `kinds` amino acids, the first ones in the
+/// order of `aa_name`'s codes below: with few to choose from, many pairs share a shard.
+priv fn with_types(pocket: Vec<ResidueFrame>, kinds: [u8]) -> Vec<ResidueFrame> {
+    [ResidueFrame { res_name: aa_name(kinds[r.aa.to_u64() % kinds.len]), aa: kinds[r.aa.to_u64() % kinds.len], ..r.clone() } for r in pocket]
+}
+
+/// A residue of a large made-up assembly: number `i` of a lattice 50 wide and 40 deep, 3.8 Å,
+/// 5.0 Å and 5.5 Å between neighbours, each residue up to 0.8 Å off its lattice point.
+priv fn lattice_residue(mut t: std.Tape, i: u64, kinds: [u8]) -> ResidueFrame {
+    let at = Vec3.new(
+        3.8 * (i % 50).to_f64() + gen_unit(mut t) * 0.8,
+        5.0 * ((i / 50) % 40).to_f64() + gen_unit(mut t) * 0.8,
+        5.5 * (i / 2000).to_f64() + gen_unit(mut t) * 0.8,
+    )
+    let kind = kinds[t.pick(kinds.len)]
+    let r = placed_frame(aa_name(kind), i.to_i64() * 3 - 20_000, at, gen_direction(mut t))
+    let tipped = t.pick(4) != 0
+    ResidueFrame { chain: "C${i / 9000}", tip: if tipped { r.cb.add(gen_direction(mut t).scale(2.0)) } else { r.cb }, has_tip: tipped, ..r }
+}
+
+/// How many pairs of `residues` lie inside `window`, counted pair by pair. `residues` must be
+/// in the order of `lattice_residue`: 2000 to a layer, layers 5.5 Å apart.
+priv fn lattice_pairs(sites: [Site], tips: [Tip], window: PairWindow) -> u64 {
+    let pairs: u64 = 0
+    for i in 0..sites.len {
+        // Nothing six layers up (33 Å less the jitter and two side chains) is inside any window.
+        let last = std.num.min(sites.len, (i / 2000 + 6) * 2000)
+        for j in (i + 1)..last {
+            let dz = sites[j].ca.z - sites[i].ca.z
+            if dz > MAX_PAIR_DIST + 8.0 { continue }
+            if window.holds(tips[i].at.dist(tips[j].at), sites[i].ca.dist(sites[j].ca)) { pairs += 1 }
+        }
+    }
+    pairs
+}
+
+// ---- shards from spilled keys ---------------------------------------------------------------
+
+test "index: shards encoded from spilled runs, whole or in slices, are the shards built in memory" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let kinds: Vec<u8> = [6, 2, 15, 16, 3]
+    let count = t.uint_span(3, 9)
+    let opts = BuildOptions {}
+    // Hashed in one order, spilled in two runs, numbered in another order (by id).
+    let parts: Vec<HashedStructure> = []
+    let first_run = t.uint_span(1, count - 1)
+    let runs: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let size = t.uint_span(8, 30)
+        // Ten ids in an order that is not the sorted one, no two alike.
+        let id = "s${(i * 7 + 3) % 10}"
+        parts.push(hash_structure(id, with_types(gen_pocket(mut t, size, 4), kinds), opts)?)
+        if i + 1 == first_run {
+            for shard in 0..KEY_SHARDS { runs.push(spill_shard(parts, 0, shard)) }
+        }
+    }
+    let second: Vec<Vec<u8>> = [spill_shard(parts, first_run, shard) for shard in 0..KEY_SHARDS]
+    // number_of[p]: the index number of the structure hashed at position p.
+    let order: Vec<u64> = [p for p in 0..count]
+    order.sort_by { a, b => parts[a].id.cmp(parts[b].id) }
+    let number_of: Vec<u32> = [0 for _ in 0..count]
+    for number in 0..count { number_of[order[number]] = number.to_u32() }
+    sort_parts(mut parts)?
+
+    let limit = t.uint_span(1, 40)
+    let used: u64 = 0
+    for shard in 0..KEY_SHARDS {
+        let whole = encode_shard(parts, shard)
+        let spilled = std.bytes.Bytes.new()
+        spilled.push_bytes(runs[shard])
+        spilled.push_bytes(second[shard])
+        // The two runs laid end to end, encoded at once.
+        let at_once = ShardBuilder.new()
+        let piece = encode_spilled(spilled.view_of(), number_of)
+        assert piece is .Ok(_)
+        if piece is .Ok(p) { at_once.append(p) }
+        let image = at_once.finish()
+        assert std.bytes.eq(image.bytes, whole.bytes)
+        assert image.keys == whole.keys && image.listed == whole.listed && image.directory == whole.directory
+        // And cut into slices of a few entries each.
+        let pieces: Vec<Vec<u8>> = []
+        cut_slices(spilled.view_of(), limit, mut pieces)
+        let entries: u64 = 0
+        let sliced = ShardBuilder.new()
+        for slice in pieces {
+            entries += slice.len() / 8
+            let part = encode_spilled(slice, number_of)
+            assert part is .Ok(_)
+            if part is .Ok(p) { sliced.append(p) }
+        }
+        assert entries == spilled.len() / 8
+        assert std.bytes.eq(sliced.finish().bytes, whole.bytes)
+        if whole.keys > 0 { used += 1 }
+    }
+    // Five amino acids: fifteen kinds of pair, each a shard of its own.
+    assert used >= 1 && used <= 15
+
+    // A run cut short, or one that names a structure nobody hashed, is refused.
+    let short: Vec<u8> = [0, 0, 0]
+    assert encode_spilled(short, number_of) is .Err(_)
+    let stray = std.bytes.Bytes.new()
+    stray.push_u64_le(count)
+    assert encode_spilled(stray.view_of(), number_of) is .Err(_)
+}
+
+// ---- the residue table ----------------------------------------------------------------------
+
+test "index: stored coordinates are within a thousandth of an Å for a structure of any size" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let extents: [f64; 6] = [8.0, 45.0, 150.0, 300.0, 3000.0, 40000.0]
+    for extent in extents {
+        // Twelve residues in a box `extent` across, somewhere far from the origin, two of them in
+        // opposite corners so the box is filled.
+        let centre = Vec3.new(gen_unit(mut t) * 9000.0, gen_unit(mut t) * 9000.0, gen_unit(mut t) * 9000.0)
+        let residues: Vec<ResidueFrame> = []
+        for i in 0..12 {
+            let at = if i == 0 { Vec3.new(-0.5, -0.5, -0.5) } else if i == 1 { Vec3.new(0.5, 0.5, 0.5) } else { Vec3.new(gen_unit(mut t) * 0.5, gen_unit(mut t) * 0.5, gen_unit(mut t) * 0.5) }
+            let r = placed_frame(aa_name(t.pick(20).to_u8()), i.to_i64() + 1, centre.add(at.scale(extent)), gen_direction(mut t))
+            let tipped = t.pick(3) != 0
+            residues.push(ResidueFrame { tip: if tipped { r.cb.add(gen_direction(mut t).scale(2.5)) } else { r.cb }, has_tip: tipped, ..r })
+        }
+        let hashed = hash_structure("x", residues, BuildOptions {})?
+        // A block reaches 64 Å from its first residue: a small structure is one block.
+        if extent <= 45.0 { assert hashed.blocks.len() == 1 }
+        if extent >= 300.0 { assert hashed.blocks.len() >= 2 }
+        assert hashed.blocks.len() <= 12
+
+        let image = build_index([MotifQuery { id: "x", residues: residues.clone() }], BuildOptions {})?
+        let view = IndexView.open(image.view_of())?
+        let sites: Vec<Site> = []
+        let tips: Vec<Tip> = []
+        view.load_structure(0, mut sites, mut tips)?
+        assert sites.len() == 12
+        // Half a 0.002 Å step on each axis at the most, wherever the structure lies.
+        for i in 0..12 {
+            let r = residues[i]
+            assert sites[i].ca.dist(r.ca) <= 0.0018 && sites[i].cb.dist(r.cb) <= 0.0018
+            assert (sites[i].ca.x - r.ca.x).abs() <= 0.00101 && (sites[i].ca.y - r.ca.y).abs() <= 0.00101 && (sites[i].ca.z - r.ca.z).abs() <= 0.00101
+            assert tips[i].present == r.has_tip
+            assert tips[i].at.dist(if r.has_tip { r.tip } else { r.cb }) <= 0.0018
+        }
+    }
+}
+
+test "index: chains, odd residue names, insertion codes, negative numbers, tips and pLDDT come back as they went in" {
+    let base = fixed_site("SER")
+    let residues: Vec<ResidueFrame> = [
+        ResidueFrame { chain: "AAA", res_seq: -5, plddt: 87.4, has_tip: true, tip: Vec3.new(1.0, 2.0, 3.0), ..base[0].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 0, ins_code: 'B', res_name: "MSE", aa: aa_index("MSE"), plddt: 0.0, ..base[1].clone() },
+        ResidueFrame { chain: "b", res_seq: 2_147_483_647, res_name: "XYZ", aa: AA_UNKNOWN, virtual_cb: true, plddt: 49.5, ..base[2].clone() },
+        ResidueFrame { chain: "b", res_seq: -2_147_483_647, plddt: 250.0, ..base[3].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 12, ins_code: 'A', res_name: "SEC", aa: aa_index("SEC"), plddt: 62.5, ..base[0].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 40_000, ..base[1].clone() },
+        ResidueFrame { chain: "AAA", res_seq: 40_001, ..base[2].clone() },
+    ]
+    let image = build_index([
+        MotifQuery { id: "first", residues: fixed_site("THR") },
+        MotifQuery { id: "odd", residues: residues.clone() },
+    ], BuildOptions {})?
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == 2 && view.n_residues == 11
+    let range = view.structure_residues(1)?
+    assert range.from == 4 && range.to == 11
+    let labels: Vec<str> = []
+    for i in 0..7 { labels.push(view.residue_label(range.from + i)?) }
+    for i in 0..7 { assert labels[i] == residues[i].label() }
+    assert labels[0] == "AAA:HIS-5"
+    assert labels[1] == "AAA:MSE0B"
+    assert labels[2] == "b:XYZ2147483647"
+    assert labels[3] == "b:LEU-2147483647"
+    assert labels[4] == "AAA:SEC12A"
+    assert labels[6] == "AAA:SER40001"
+    let place = view.residue_place(range.from + 6)?
+    assert place.chain == "AAA" && place.seq == 40_001
+    // The first structure's labels are untouched by its neighbour's odd names.
+    assert view.residue_label(2)? == "A:THR3"
+    assert view.structure_of(3)? == 0 && view.structure_of(4)? == 1 && view.structure_of(10)? == 1
+
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(1, mut sites, mut tips)?
+    assert sites[1].aa == 10 && sites[2].aa == AA_UNKNOWN && sites[4].aa == 1
+    assert tips[0].present && tips[0].at.dist(Vec3.new(1.0, 2.0, 3.0)) < 0.002
+    assert !tips[1].present && tips[1].at.dist(sites[1].cb) == 0.0
+    // pLDDT to the nearest whole number, held to 0..100.
+    assert tips[0].plddt == 87.0 && tips[1].plddt == 0.0 && tips[2].plddt == 50.0 && tips[3].plddt == 100.0 && tips[4].plddt == 63.0
+
+    // A residue number past 32 bits is refused, not folded.
+    let too_far: Vec<ResidueFrame> = [ResidueFrame { res_seq: 2_147_483_648, ..base[0].clone() }]
+    let refused = try hash_structure("far", too_far, BuildOptions {})
+    assert refused is .Err(_)
+}
+
+test "index: a key lists each structure once, in Elias-Fano bits, and names its shard by its pair of amino acids" {
+    // 300 structures that all hold the same site: every key lists all 300, in order.
+    let site = fixed_site("SER")
+    let structures: Vec<MotifQuery> = [MotifQuery { id: "s${1000 + i}", residues: site.clone() } for i in 0..300]
+    let image = build_index(structures, BuildOptions {})?
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == 300
+    // Six pairs of four different residues: six keys, 1800 postings, about two bits each (the
+    // numbers 0..299 are as dense as a list gets), against 300 structures of 4 residues at 20 bytes.
+    assert view.n_keys == 6 && view.n_postings == 1800 && view.n_pairs == 1800
+    let layout = view.layout()
+    assert layout.residue_table >= 300 * 4 * RESIDUE_ROW
+    assert layout.postings >= 6 * ef_bytes(300, 300) && layout.postings <= 6 * (ef_bytes(300, 300) + 2) + 6 * 8
+    assert ef_bytes(300, 300) <= 76
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(7, mut sites, mut tips)?
+    let keys: Vec<u32> = []
+    assert enumerate_pairs(sites, tips, BuildOptions {}.window(), mut keys) == 6
+    keys.sort()
+    keys.dedup()
+    assert keys.len() == 6
+    let holders: Vec<u32> = []
+    let shards: Vec<u64> = []
+    for bits in keys {
+        let key = PairKey { bits }
+        key_structures_of(view, key, mut holders)?
+        assert holders.len() == 300
+        for i in 0..300 { assert holders[i].to_u64() == i }
+        // The key's shard is the top byte of its 26 bits, the rest is what the shard lists.
+        assert key.shard() == bits.to_u64() >> 18 && key.shard() < KEY_SHARDS
+        assert key_local(key) == bits.to_u64() & 0x3_ffff
+        shards.push(key.shard())
+        // A cursor skips to any structure and past the end, and moves past what it returns.
+        let list = key_list_of(view, key)?
+        assert list is .Some(_)
+        if list is .Some(l) {
+            let cursor = view.list_cursor(l)
+            assert cursor.next_geq(view.data, 0) == 0
+            assert cursor.next_geq(view.data, 150) == 150
+            assert cursor.next_geq(view.data, 150) == 151
+            assert cursor.next_geq(view.data, 299) == 299
+            assert cursor.next_geq(view.data, 300) == EF_END
+        }
+    }
+    // HIS, ASP, SER and LEU pair up in six ways: six shards.
+    shards.sort()
+    shards.dedup()
+    assert shards.len() == 6
+    assert shards.contains(pair_id(2, 6)) && shards.contains(pair_id(9, 15))
+}
+
+// ---- a large assembly -----------------------------------------------------------------------
+
+// One case: 40,000 residues take a few seconds to check pair by pair.
+test "index: a 40,000-residue assembly is indexed in blocks, pair for pair, with dense shards, and a site at its far end is found" {
+    let t = std.tape.fresh(40_000)
+    // Four amino acids: ten kinds of pair, so that every shard in use holds far more keys than
+    // a sorted list of them would be worth.
+    let kinds: Vec<u8> = [0, 5, 9, 17]
+    let residues: Vec<ResidueFrame> = [lattice_residue(mut t, i, kinds) for i in 0..40_000]
+    // A catalytic site 400 Å away from the lattice, at the end of the last chain.
+    let site = fixed_site("SER")
+    let away = Rigid { rot: Mat3.from_quat(0.3, 0.5, -0.2, 0.7), shift: Vec3.new(600.0, -300.0, 500.0) }
+    for r in moved_pocket(site, away) {
+        residues.push(ResidueFrame { chain: "Z", res_seq: 150_000 + r.res_seq, ..r.clone() })
+    }
+    let n = residues.len()
+    let opts = BuildOptions {}
+    let hashed = hash_structure("giant", residues, opts)?
+    assert hashed.residue_count() == n
+    // 128 residues to a block at the most, and fewer where a row of the lattice ends 190 Å away.
+    assert hashed.blocks.len() >= n / BLOCK_RESIDUES && hashed.blocks.len() <= n / 16
+
+    let image = build_index([MotifQuery { id: "giant", residues: residues.clone() }, MotifQuery { id: "small", residues: fixed_site("THR") }], opts)?
+    let view = IndexView.open(image.view_of())?
+    assert view.n_structures == 2 && view.n_residues == n + 4
+    let sites: Vec<Site> = []
+    let tips: Vec<Tip> = []
+    view.load_structure(0, mut sites, mut tips)?
+    assert sites.len() == n
+    for i in 0..n {
+        let r = residues[i]
+        assert (sites[i].ca.x - r.ca.x).abs() <= 0.00101 && (sites[i].ca.y - r.ca.y).abs() <= 0.00101 && (sites[i].ca.z - r.ca.z).abs() <= 0.00101
+        assert sites[i].cb.dist(r.cb) <= 0.0018 && tips[i].at.dist(if r.has_tip { r.tip } else { r.cb }) <= 0.0018
+        assert sites[i].aa == r.aa && tips[i].present == r.has_tip
+    }
+    // Labels hold residue numbers far past 16 bits, and the right chain.
+    assert view.residue_label(0)? == residues[0].label()
+    assert view.residue_label(39_999)? == residues[39_999].label() && residues[39_999].res_seq == 99_997
+    assert view.residue_label(n - 1)? == "Z:LEU150004"
+    assert view.structure_of(n - 1)? == 0 && view.structure_of(n)? == 1
+
+    // The grid finds every pair inside the window: as many as counting pair by pair.
+    let counted = lattice_pairs(sites.view_of(), tips.view_of(), opts.window())
+    assert view.structure_pairs(0)? == counted
+    assert view.n_pairs == counted + 6
+    // Linear in the length: about a hundred pairs to a residue, not twenty thousand.
+    assert counted > 40 * n && counted < 400 * n
+
+    // Ten shards hold the lattice's pairs, and each is dense: its directory is a bitmap. Every
+    // key of the structure is found in it, and lists the structure.
+    let keys: Vec<u32> = []
+    assert enumerate_pairs(sites, tips, opts.window(), mut keys) == counted
+    keys.sort()
+    keys.dedup()
+    assert keys.len() == hashed.keys.len()
+    let holders: Vec<u32> = []
+    let step = keys.len() / 5000 + 1
+    let at: u64 = 0
+    while at < keys.len() {
+        key_structures_of(view, PairKey { bits: keys[at] }, mut holders)?
+        assert holders.len() >= 1 && holders[0] == 0
+        at += step
+    }
+    assert view.n_keys >= keys.len() && view.n_keys <= keys.len() + 6
+    let per_shard = keys.len() / 10
+    assert per_shard * 4 > 34_824
+    // A key next to a held one that no structure has is answered with nothing.
+    let absent: u64 = 0
+    for bits in 0..2000 {
+        let key: u32 = (pair_id(0, 5).to_u32() << 18) | bits.to_u32()
+        key_structures_of(view, PairKey { bits: key }, mut holders)?
+        if holders.len() == 0 { absent += 1 } else { assert keys.contains(key) }
+    }
+    assert absent >= 1
+
+    // The site at the far end is found, by its residues' own numbers.
+    let report = search(view, MotifQuery { id: "q", residues: site.clone() }, by_rmsd())?
+    assert report.hits.len() == 1
+    assert report.hits[0].structure_id == "giant" && report.hits[0].rmsd < STORED_SLACK
+    assert hit_mapping(report.hits[0]) == "A:HIS1>Z:HIS150001 A:ASP2>Z:ASP150002 A:SER3>Z:SER150003 A:LEU4>Z:LEU150004"
+}

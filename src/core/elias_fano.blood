@@ -1,0 +1,215 @@
+/// Elias-Fano coding of an ascending list of structure numbers. Pure.
+///
+/// A posting list is `count` different numbers below `universe`, ascending. Each number is cut
+/// in two: its low `l = floor(log2(universe / count))` bits are stored as they are, and what is
+/// left above them, which never decreases along the list, as one bit vector in which number `i`
+/// with upper part `h` sets bit `h + i`:
+///
+/// ```text
+/// count * l bits                         the low parts, least significant bit first,
+///                                        padded to a whole byte
+/// ((universe - 1) >> l) + count bits     the upper parts, padded to a whole byte
+/// ```
+///
+/// That is about `2 + log2(universe / count)` bits a number however the numbers fall, and the
+/// length in bytes follows from `count` and `universe` alone, so a reader skips a list without
+/// reading it. The upper vector also says where to look: the numbers at or above a bound start
+/// after its `bound >> l`-th zero, which `EfCursor.next_geq` reaches a 64-bit word at a time.
+namespace grep3d
+
+/// What `EfCursor.next_geq` returns when no number is left.
+pub const EF_END: u64 = 0xffff_ffff_ffff_ffff
+
+/// How many low bits each of `count` numbers below `universe` keeps (0..32).
+pub fn ef_low_bits(count: u64, universe: u64) -> u64 {
+    if count == 0 || universe <= count { return 0 }
+    63 - std.u64.leading_zeros(universe / count)
+}
+
+/// How many bits the upper vector of such a list has.
+priv fn ef_upper_bits(count: u64, universe: u64) -> u64 {
+    if universe == 0 { return count }
+    ((universe - 1) >> ef_low_bits(count, universe)) + count
+}
+
+/// How many bytes `count` numbers below `universe` take.
+pub fn ef_bytes(count: u64, universe: u64) -> u64 {
+    (count * ef_low_bits(count, universe) + 7) / 8 + (ef_upper_bits(count, universe) + 7) / 8
+}
+
+/// Bits on their way into a byte string: `used` of them (fewer than 8 between calls) wait in
+/// `pending`.
+@derive(Copy)
+priv struct BitSink {
+    pending: u64,
+    used: u64,
+}
+
+/// Appends the low `width` bits of `value` (`width` <= 32).
+priv fn put_bits(mut sink: BitSink, mut out: std.bytes.Bytes, value: u64, width: u64) {
+    sink.pending = sink.pending | (value << sink.used)
+    sink.used += width
+    while sink.used >= 8 {
+        out.push_byte((sink.pending & 255).to_u8())
+        sink.pending = sink.pending >> 8
+        sink.used -= 8
+    }
+}
+
+/// Appends `count` zero bits.
+priv fn put_zeros(mut sink: BitSink, mut out: std.bytes.Bytes, count: u64) {
+    let left = count
+    while left > 0 {
+        let step = if left > 32 { 32 } else { left }
+        put_bits(mut sink, mut out, 0, step)
+        left -= step
+    }
+}
+
+/// Pads with zero bits to a whole byte.
+priv fn pad_bits(mut sink: BitSink, mut out: std.bytes.Bytes) {
+    if sink.used > 0 { put_bits(mut sink, mut out, 0, 8 - sink.used) }
+}
+
+/// Appends the coding of `values` to `out`: `ef_bytes(values.len, universe)` bytes. `values`
+/// must be ascending, all different and below `universe`.
+pub fn ef_encode(values: [u32], universe: u64, mut out: std.bytes.Bytes) {
+    let count = values.len
+    let l = ef_low_bits(count, universe)
+    let sink = BitSink { pending: 0, used: 0 }
+    if l > 0 {
+        let mask = (1 << l) - 1
+        for v in values { put_bits(mut sink, mut out, v.to_u64() & mask, l) }
+        pad_bits(mut sink, mut out)
+    }
+    // Number i sets bit `high + i`: between two ones lie as many zeros as the upper part grew.
+    let written: u64 = 0
+    let last_high: u64 = 0
+    for v in values {
+        let high = v.to_u64() >> l
+        put_zeros(mut sink, mut out, high - last_high)
+        put_bits(mut sink, mut out, 1, 1)
+        written += high - last_high + 1
+        last_high = high
+    }
+    put_zeros(mut sink, mut out, ef_upper_bits(count, universe) - written)
+    pad_bits(mut sink, mut out)
+}
+
+/// The eight bytes of `data` from `at` as a little-endian word; bytes at `end` and beyond read
+/// as zero.
+priv fn ef_word(data: [u8], at: u64, end: u64) -> u64 {
+    if at + 8 <= end { return std.bytes.load_u64_le(data, at) }
+    let word: u64 = 0
+    let shift: u64 = 0
+    let i = at
+    while i < end {
+        word = word | (data[i].to_u64() << shift)
+        shift += 8
+        i += 1
+    }
+    word
+}
+
+/// The low part of number `rank` of a list whose low parts start at byte `at` and end before
+/// byte `end`.
+priv fn ef_low(data: [u8], at: u64, end: u64, rank: u64, l: u64) -> u64 {
+    let bit = rank * l
+    (ef_word(data, at + bit / 8, end) >> (bit % 8)) & ((1 << l) - 1)
+}
+
+/// Appends to `out` the `count` numbers below `universe` coded at byte `at` of `data`. False,
+/// with `out` left as it is, when the bytes are not such a list: cut short, too few numbers,
+/// or one of them out of range.
+pub fn ef_decode(data: [u8], at: u64, count: u64, universe: u64, mut out: Vec<u32>) -> bool {
+    let l = ef_low_bits(count, universe)
+    let upper_at = at + (count * l + 7) / 8
+    let end = upper_at + (ef_upper_bits(count, universe) + 7) / 8
+    if end > data.len || universe > 0x1_0000_0000 { return false }
+    let before = out.len()
+    let rank: u64 = 0
+    let from = upper_at
+    while rank < count && from < end {
+        let word = ef_word(data, from, end)
+        let base = (from - upper_at) * 8
+        while word != 0 && rank < count {
+            let high = base + std.u64.trailing_zeros(word) - rank
+            let value = if l == 0 { high } else { (high << l) | ef_low(data, at, upper_at, rank, l) }
+            if value >= universe {
+                out.truncate(before)
+                return false
+            }
+            out.push(value.to_u32())
+            word = word & (word - 1)
+            rank += 1
+        }
+        from += 8
+    }
+    if rank < count {
+        out.truncate(before)
+        return false
+    }
+    true
+}
+
+/// A place in one coded list, for reading it forwards with jumps.
+@derive(Copy, Show)
+pub struct EfCursor {
+    priv low_at: u64,
+    priv upper_at: u64,
+    priv end: u64,
+    priv count: u64,
+    priv low_bits: u64,
+    /// How many numbers have been passed, and the next bit of the upper vector to look at.
+    priv rank: u64,
+    priv bit: u64,
+}
+
+/// A cursor at the start of the `count` numbers below `universe` coded at byte `at` of `data`.
+/// One over a list that does not fit in `data` is already at its end.
+pub fn EfCursor.open(data: [u8], at: u64, count: u64, universe: u64) -> EfCursor {
+    let l = ef_low_bits(count, universe)
+    let upper_at = at + (count * l + 7) / 8
+    let end = upper_at + (ef_upper_bits(count, universe) + 7) / 8
+    let fits = end <= data.len
+    EfCursor { low_at: at, upper_at, end, count: if fits { count } else { 0 }, low_bits: l, rank: 0, bit: 0 }
+}
+
+/// The next number of the list that is `bound` or more, or `EF_END` when there is none. The
+/// cursor moves past what it returns, so a caller asking for ascending bounds walks the list
+/// once. `data` is the bytes the cursor was opened on.
+pub fn EfCursor.next_geq(mut c: EfCursor, data: [u8], bound: u64) -> u64 {
+    let want = bound >> c.low_bits
+    let limit = (c.end - c.upper_at) * 8
+    // Numbers with an upper part below `want` sit before the want-th zero of the upper vector:
+    // pass them a word at a time while the word cannot hold that zero, then bit by bit.
+    while c.rank < c.count && c.bit < limit && c.bit - c.rank < want {
+        let within = c.bit % 64
+        let word = ef_word(data, c.upper_at + (c.bit - within) / 8, c.end) >> within
+        let span = 64 - within
+        let ones = std.u64.popcount(word)
+        if c.bit - c.rank + (span - ones) < want {
+            c.bit += span
+            c.rank += ones
+        } else {
+            c.rank += word & 1
+            c.bit += 1
+        }
+    }
+    while c.rank < c.count && c.bit < limit {
+        let within = c.bit % 64
+        let word = ef_word(data, c.upper_at + (c.bit - within) / 8, c.end) >> within
+        if word == 0 {
+            c.bit += 64 - within
+            continue
+        }
+        let at = c.bit + std.u64.trailing_zeros(word)
+        let high = at - c.rank
+        let value = if c.low_bits == 0 { high } else { (high << c.low_bits) | ef_low(data, c.low_at, c.upper_at, c.rank, c.low_bits) }
+        c.bit = at + 1
+        c.rank += 1
+        if value >= bound { return value }
+    }
+    c.rank = c.count
+    EF_END
+}

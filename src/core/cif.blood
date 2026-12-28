@@ -137,12 +137,55 @@ priv fn seq_number(d: [u8], line: u64) -> i64 fails { ParseError } {
     if negative { 0 - value } else { value }
 }
 
-/// Whether an altloc field is one of the kept conformers: none (`.`, `?`, blank) or `A`.
+/// Whether an altloc field is one of the conformers always kept: none (`.`, `?`, blank) or `A`.
 priv fn keeps_altloc(d: [u8]) -> bool {
     if d.len == 0 { return true }
     if d.len != 1 { return false }
     let b = d[0]
     b == '.' || b == '?' || b == ' ' || b == 'A'
+}
+
+/// Whether two records are of the same place in a chain, whatever residue is modelled there.
+priv fn same_place(a: AtomRecord, b: AtomRecord) -> bool {
+    a.res_seq == b.res_seq && a.ins_code == b.ins_code && a.chain == b.chain
+}
+
+/// Drops the atoms of other conformers that a kept one stands in for. `spare[i]` says that
+/// atom `i` is of a conformer other than none or `A`. Such an atom stays only where the file
+/// models nothing else: when no kept conformer of its residue has an atom of that name, the
+/// first record of the name is the atom (a ligand deposited as conformer `B` alone, a side
+/// chain whose two conformers are `B` and `C`). Where two residues are modelled at one place,
+/// the one with a kept conformer is the residue, else the first in the file.
+priv fn drop_spare_conformers(move atoms: Vec<AtomRecord>, spare: Vec<bool>) -> Vec<AtomRecord> {
+    let any = for s in spare { if s { break true } } else { false }
+    if !any { return atoms }
+    let out: Vec<AtomRecord> = []
+    let from: u64 = 0
+    while from < atoms.len() {
+        let to = from + 1
+        while to < atoms.len() && same_place(atoms[from], atoms[to]) { to += 1 }
+        // The residue modelled here: the one of the first kept conformer, else the first.
+        let named = from
+        for i in from..to {
+            if !spare[i] {
+                named = i
+                break
+            }
+        }
+        let first_out = out.len()
+        for i in from..to {
+            if !spare[i] { out.push(atoms[i].clone()) }
+        }
+        for i in from..to {
+            if !spare[i] || atoms[i].res_name != atoms[named].res_name || atoms[i].hetatm != atoms[named].hetatm { continue }
+            let taken = for k in first_out..out.len() {
+                if out[k].name == atoms[i].name && out[k].res_name == atoms[i].res_name { break true }
+            } else { false }
+            if !taken { out.push(atoms[i].clone()) }
+        }
+        from = to
+    }
+    out
 }
 
 // ── mmCIF ────────────────────────────────────────────────────────────────────────────────────
@@ -236,10 +279,12 @@ priv fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     if a is .Some(_) { a } else { b }
 }
 
-/// Reads the `_atom_site` loop of an mmCIF file. Only the first model is kept, and only
-/// conformers with altloc `.`, `?`, blank or `A`.
+/// Reads the `_atom_site` loop of an mmCIF file. Only the first model is kept, and of
+/// alternate conformers one per atom: altloc `.`, `?`, blank or `A`, or the first in the file
+/// where there is none of those (`drop_spare_conformers`).
 pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
     let atoms: Vec<AtomRecord> = []
+    let spare: Vec<bool> = []
     let spans: Vec<Span> = []
     let at: u64 = 0
     let line: u64 = 0
@@ -323,9 +368,7 @@ pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
                     },
                 }
             }
-            if cols.alt is .Some(c_alt) {
-                if !keeps_altloc(field(row, spans, c_alt)) { continue }
-            }
+            spare.push(if cols.alt is .Some(c_alt) { !keeps_altloc(field(row, spans, c_alt)) } else { false })
             let hetatm = if cols.group is .Some(c_group) {
                 let g = field(row, spans, c_group)
                 if std.bytes.eq(g, b"HETATM") {
@@ -366,7 +409,7 @@ pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
     if atoms.len() == 0 {
         fail ParseError { line, why: "the _atom_site loop holds no atoms" }
     }
-    atoms
+    drop_spare_conformers(move atoms, spare)
 }
 
 // ── legacy PDB ───────────────────────────────────────────────────────────────────────────────
@@ -375,6 +418,7 @@ pub fn parse_mmcif(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
 /// `ENDMDL`. Same altloc rule as `parse_mmcif`.
 pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
     let atoms: Vec<AtomRecord> = []
+    let spare: Vec<bool> = []
     let at: u64 = 0
     let line: u64 = 0
     while at < data.len {
@@ -389,7 +433,6 @@ pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
         if rec.len < 54 {
             fail ParseError { line, why: "atom record is cut short (${rec.len} columns, 54 needed)" }
         }
-        if !keeps_altloc(rec[16..17]) { continue }
         let x = coord(trim_blank(rec[30..38]), line, "x")?
         let y = coord(trim_blank(rec[38..46]), line, "y")?
         let z = coord(trim_blank(rec[46..54]), line, "z")?
@@ -412,11 +455,12 @@ pub fn parse_pdb(data: [u8]) -> Vec<AtomRecord> fails { ParseError } {
             b_iso: if rec.len >= 66 { temperature(rec[60..66]) } else { .None },
             element: if rec.len >= 78 { atom_kind(rec[76..78]) } else { .Unknown },
         })
+        spare.push(!keeps_altloc(rec[16..17]))
     }
     if atoms.len() == 0 {
         fail ParseError { line, why: "no ATOM or HETATM records" }
     }
-    atoms
+    drop_spare_conformers(move atoms, spare)
 }
 
 // ── residues ─────────────────────────────────────────────────────────────────────────────────
@@ -507,16 +551,102 @@ pub fn functional_tip(aa: u8, atoms: [AtomRecord]) -> Option<Vec3> {
     .None
 }
 
-/// Residue frames of every residue that has a full `N`, `CA`, `C` backbone, in file order.
-/// A missing `O` falls back to the `C` position; a missing `CB` (always for glycine) becomes a
-/// virtual CB. Each frame carries its functional tip (`functional_tip`) and the CA atom's
-/// temperature factor as a pLDDT.
-pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
-    let out: Vec<ResidueFrame> = []
+/// A side-chain atom this close to a metal ion, in Å, binds it.
+pub const METAL_BOND_MAX: f64 = 3.0
+/// A metal ion is a residue of its structure when the side chains of this many residues bind it.
+pub const METAL_MIN_LIGANDS: u64 = 2
+
+/// True for the side-chain atoms that bind a catalytic metal: the ring nitrogens of histidine,
+/// the sulfur of cysteine (selenium of selenocysteine) and the carboxylate oxygens of
+/// aspartate and glutamate.
+priv fn binds_metal(aa: u8, name: str) -> bool {
+    if aa == 6 { return name == "ND1" || name == "NE2" }
+    if aa == 1 { return name == "SG" || name == "SE" }
+    if aa == 2 { return name == "OD1" || name == "OD2" }
+    if aa == 3 { return name == "OE1" || name == "OE2" }
+    false
+}
+
+/// Every metal-binding side-chain atom of `atoms`, and for each the place in `atoms` where
+/// its residue starts.
+priv struct MetalDonors {
+    at: Vec<Vec3>,
+    residue: Vec<u64>,
+}
+
+priv fn metal_donors(atoms: Vec<AtomRecord>) -> MetalDonors {
+    let found = MetalDonors { at: [], residue: [] }
     let from: u64 = 0
     while from < atoms.len() {
         let to = from + 1
         while to < atoms.len() && same_residue(atoms[from], atoms[to]) { to += 1 }
+        let aa = aa_index(atoms[from].res_name)
+        if aa == 1 || aa == 2 || aa == 3 || aa == 6 {
+            for i in from..to {
+                if binds_metal(aa, atoms[i].name) {
+                    found.at.push(atoms[i].pos)
+                    found.residue.push(from)
+                }
+            }
+        }
+        from = to
+    }
+    found
+}
+
+/// How many different residues have a metal-binding atom within `METAL_BOND_MAX` of `ion`.
+priv fn metal_ligands(donors: MetalDonors, ion: Vec3) -> u64 {
+    let max2 = METAL_BOND_MAX * METAL_BOND_MAX
+    let seen: Vec<u64> = []
+    for i in 0..donors.at.len() {
+        let d = donors.at[i].sub(ion)
+        if d.dot(d) < max2 && !seen.contains(donors.residue[i]) { seen.push(donors.residue[i]) }
+    }
+    seen.len()
+}
+
+/// Residue frames of every residue that has a full `N`, `CA`, `C` backbone, in file order.
+/// A missing `O` falls back to the `C` position; a missing `CB` (always for glycine) becomes a
+/// virtual CB. Each frame carries its functional tip (`functional_tip`) and the CA atom's
+/// temperature factor as a pLDDT.
+///
+/// A bound catalytic metal is a residue too: a lone `ZN`, `MG`, `MN`, `FE`, `CU` or `CA` ion
+/// (`metal_code`) with the side chains of `METAL_MIN_LIGANDS` or more histidines, cysteines,
+/// aspartates or glutamates within `METAL_BOND_MAX`. Every atom of its frame is the ion, and
+/// it has no tip. An ion held by one side chain or by none (a crystallization salt, a
+/// counter-ion of a nucleotide) is not.
+pub fn build_residues(atoms: Vec<AtomRecord>) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    let donors: Option<MetalDonors> = .None
+    let from: u64 = 0
+    while from < atoms.len() {
+        let to = from + 1
+        while to < atoms.len() && same_residue(atoms[from], atoms[to]) { to += 1 }
+        if to == from + 1 && metal_code(atoms[from].res_name) is .Some(code) {
+            let ion = atoms[from]
+            if donors is .None { donors = .Some(metal_donors(atoms)) }
+            if donors is .Some(known) && metal_ligands(known, ion.pos) >= METAL_MIN_LIGANDS {
+                let b = ion.b_iso ?? 100.0
+                out.push(ResidueFrame {
+                    chain: ion.chain.clone(),
+                    res_seq: ion.res_seq,
+                    ins_code: ion.ins_code,
+                    res_name: ion.res_name.clone(),
+                    aa: code,
+                    n: ion.pos,
+                    ca: ion.pos,
+                    c: ion.pos,
+                    o: ion.pos,
+                    cb: ion.pos,
+                    virtual_cb: false,
+                    tip: ion.pos,
+                    has_tip: false,
+                    plddt: if b > 100.0 { 100.0 } else { b },
+                })
+            }
+            from = to
+            continue
+        }
         let n: Option<Vec3> = .None
         let ca: Option<Vec3> = .None
         let c: Option<Vec3> = .None
@@ -590,32 +720,91 @@ pub fn parse_structure(id: str, data: [u8]) -> Structure fails { ParseError } {
 
 // ── pockets ──────────────────────────────────────────────────────────────────────────────────
 
-/// The residues lining a ligand: every residue frame with at least one atom within
-/// `radius_angstrom` of an atom of the first `het_id` ligand in the file. Pockets are usually
-/// taken at 4.5–6.0 Å.
-pub fn extract_pocket_around_ligand(structure: Structure, het_id: str, radius_angstrom: f64) -> Vec<ResidueFrame> fails { PocketError } {
+/// How many residues a ligand's pocket is cut to when none is given: its first shell.
+pub const DEFAULT_MAX_POCKET_RESIDUES: u64 = 16
+/// The fewest and the most residues a pocket may be cut to: a motif of fewer cannot be
+/// searched for, and a motif holds at most 64.
+pub const MIN_POCKET_RESIDUES: u64 = 3
+pub const MAX_POCKET_RESIDUES: u64 = 64
+/// A polar or aromatic atom of a residue this close to a heavy atom of the ligand, in Å, is a
+/// first-shell contact: a hydrogen bond, a salt bridge, a metal bond or a stacked ring.
+pub const FIRST_SHELL_CONTACT: f64 = 3.8
+
+/// True for a hydrogen or deuterium atom, by element or, in a file without that column, by
+/// the first letter of the atom's name after any digits.
+priv fn pocket_hydrogen(atom: AtomRecord) -> bool {
+    if atom.element != .Unknown { return atom.element == .Hydrogen }
+    for i in 0..atom.name.len() {
+        let b = atom.name.byte(i)
+        if b >= '0' && b <= '9' { continue }
+        return (b == 'H' || b == 'D') && atom.name != atom.res_name
+    }
+    false
+}
+
+/// True for an atom of a protein residue that makes the contacts a ligand is recognized by:
+/// any nitrogen, oxygen or sulfur, a bound metal ion, and the ring atoms of phenylalanine,
+/// tyrosine, tryptophan and histidine.
+priv fn pocket_polar_or_aromatic(aa: u8, name: str) -> bool {
+    if is_metal(aa) || name.len() == 0 { return true }
+    let first = name.byte(0)
+    if first == 'N' || first == 'O' || first == 'S' { return true }
+    if aa == 4 || aa == 19 { return name == "CG" || name == "CD1" || name == "CD2" || name == "CE1" || name == "CE2" || name == "CZ" }
+    if aa == 18 { return name == "CG" || name == "CD1" || name == "CD2" || name == "CE2" || name == "CE3" || name == "CZ2" || name == "CZ3" || name == "CH2" }
+    if aa == 6 { return name == "CG" || name == "CD2" || name == "CE1" }
+    false
+}
+
+/// One residue near a ligand: where its frame is, the shortest distance (squared) between a
+/// heavy atom of it and one of the ligand, and whether a polar or aromatic atom of it lies
+/// within `FIRST_SHELL_CONTACT`.
+@derive(Copy)
+priv struct PocketContact {
+    frame: u64,
+    d2: f64,
+    first_shell: bool,
+}
+
+/// The residues lining a ligand: the residue frames with a heavy atom within
+/// `radius_angstrom` of a heavy atom of the first `het_id` ligand in the file, cut to the
+/// `max_residues` that touch it most closely, in file order. Pockets are usually taken at
+/// 4.5–6.0 Å.
+///
+/// When more residues lie within the radius than are kept, those with a polar or aromatic
+/// atom within `FIRST_SHELL_CONTACT` of the ligand go first, and within each kind the
+/// residue whose nearest heavy atom is nearer. A bound metal ion (`build_residues`) is a
+/// residue of the pocket like any other. Hydrogens measure nothing, on either side: a file
+/// with them and the same file without give the same pocket.
+pub fn extract_pocket_around_ligand(structure: Structure, het_id: str, radius_angstrom: f64, max_residues: u64) -> Vec<ResidueFrame> fails { PocketError } {
     if PocketRadius.check(radius_angstrom) is .None {
         fail PocketError { why: "radius must be above 0 and at most 30 Å" }
     }
+    if max_residues < MIN_POCKET_RESIDUES || max_residues > MAX_POCKET_RESIDUES {
+        fail PocketError { why: "a pocket is cut to $MIN_POCKET_RESIDUES to $MAX_POCKET_RESIDUES residues, not to $max_residues" }
+    }
     // The first copy of the ligand: its atoms share chain, number and insertion code.
     let ligand: Vec<Vec3> = []
+    let ligand_atoms: u64 = 0
     let first: Option<u64> = .None
     for i in 0..structure.atoms.len() {
         let a = structure.atoms[i]
         if !a.hetatm || a.res_name != het_id { continue }
         match first {
-            .None => {
-                first = .Some(i)
-                ligand.push(a.pos)
-            },
-            .Some(f) => if same_residue(structure.atoms[f], a) { ligand.push(a.pos) },
+            .None => first = .Some(i),
+            .Some(f) => if !same_residue(structure.atoms[f], a) { continue },
         }
+        ligand_atoms += 1
+        if !pocket_hydrogen(a) { ligand.push(a.pos) }
     }
-    if ligand.len() == 0 {
+    if ligand_atoms == 0 {
         fail PocketError { why: "ligand '$het_id' is not in ${structure.id}" }
     }
+    if ligand.len() == 0 {
+        fail PocketError { why: "ligand '$het_id' in ${structure.id} has no atom heavier than hydrogen" }
+    }
     let r2 = radius_angstrom * radius_angstrom
-    let out: Vec<ResidueFrame> = []
+    let shell2 = FIRST_SHELL_CONTACT * FIRST_SHELL_CONTACT
+    let near: Vec<PocketContact> = []
     // Walk atoms residue by residue; residue frames follow the same file order.
     let next_frame: u64 = 0
     let from: u64 = 0
@@ -634,26 +823,42 @@ pub fn extract_pocket_around_ligand(structure: Structure, het_id: str, radius_an
             }
         }
         if frame is .Some(fi) && !is_ligand {
-            let near = false
+            let aa = structure.residues[fi].aa
+            let best = r2 * 2.0 + 1.0
+            let first_shell = false
             for i in from..to {
-                let p = structure.atoms[i].pos
+                let atom = structure.atoms[i]
+                if pocket_hydrogen(atom) { continue }
+                let atom_best = best
                 for l in ligand {
-                    let d = p.sub(l)
-                    if d.dot(d) <= r2 {
-                        near = true
-                        break
-                    }
+                    let d = atom.pos.sub(l)
+                    let d2 = d.dot(d)
+                    if d2 < atom_best { atom_best = d2 }
                 }
-                if near { break }
+                if atom_best < best { best = atom_best }
+                if atom_best <= shell2 && pocket_polar_or_aromatic(aa, atom.name) { first_shell = true }
             }
-            if near { out.push(structure.residues[fi].clone()) }
+            if best <= r2 { near.push(PocketContact { frame: fi, d2: best, first_shell }) }
         }
         from = to
     }
-    if out.len() == 0 {
+    if near.len() == 0 {
         fail PocketError { why: "no residue lies within $radius_angstrom Å of '$het_id' in ${structure.id}" }
     }
-    out
+    if near.len() > max_residues {
+        near.sort_by { a, b =>
+            if a.first_shell != b.first_shell {
+                if a.first_shell { .Less } else { .Greater }
+            } else if a.d2 != b.d2 {
+                a.d2.cmp(b.d2)
+            } else {
+                a.frame.cmp(b.frame)
+            }
+        }
+        near.truncate(max_residues)
+        near.sort_by { a, b => a.frame.cmp(b.frame) }
+    }
+    [structure.residues[c.frame].clone() for c in near]
 }
 
 // ── heavy atoms for drawing ──────────────────────────────────────────────────────────────────
@@ -716,10 +921,12 @@ pub fn heavy_atoms_around(structure: Structure, labels: [str], flank: u64) -> Ve
         } else { .None }
         let .Some(i) = found else { continue }
         want[i] = 2
+        // A bound metal ion is no link of a chain: it has no neighbours and is none.
+        if is_metal(structure.residues[i].aa) { continue }
         let from = if i > flank { i - flank } else { 0 }
         let until = if i + flank + 1 < n { i + flank + 1 } else { n }
         for j in from..until {
-            if want[j] == 0 && structure.residues[j].chain == structure.residues[i].chain { want[j] = 1 }
+            if want[j] == 0 && structure.residues[j].chain == structure.residues[i].chain && !is_metal(structure.residues[j].aa) { want[j] = 1 }
         }
     }
     let out: Vec<HeavyResidue> = []
@@ -730,9 +937,11 @@ pub fn heavy_atoms_around(structure: Structure, labels: [str], flank: u64) -> Ve
     }
     if out.len() == 0 { return out }
     for atom in structure.atoms {
-        if !is_drawn_atom(atom.name) { continue }
+        let drawn = is_drawn_atom(atom.name)
         for k in 0..out.len() {
             let r = structure.residues[out[k].place]
+            // The one atom of a metal ion is drawn under whatever name it has.
+            if !drawn && !is_metal(r.aa) { continue }
             if atom.res_seq != r.res_seq || atom.ins_code != r.ins_code || atom.chain != r.chain || atom.res_name != r.res_name { continue }
             let known = for a in out[k].atoms {
                 if a.name == atom.name { break true }

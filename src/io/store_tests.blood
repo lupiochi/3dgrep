@@ -93,7 +93,7 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
     let n = t.uint_span(4, 7)
     let first = t.pick(20)
     let pocket = as_read_from_file(with_distinct_types(gen_pocket(mut t, n, 3), first))
-    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.3, DEFAULT_MAX_DIST - 0.3) { return }
+    if !within_pair_window(pocket, 0.3) { return }
     // A host structure: the pocket somewhere else, in a PDB file.
     let host = moved_pocket(pocket, Rigid { rot: gen_rotation(mut t), shift: Vec3.new(40.0, -25.0, 60.0) })
 
@@ -116,7 +116,7 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
         let stats = index_directory("/data/structures", "/data/out/pockets.3dg", BuildOptions {}, BuildLimits {})?
         assert stats.structures == 2
         assert stats.residues == n + 3
-        assert stats.triplets >= 2
+        assert stats.pairs >= 2
         assert stats.skipped.len() == 2
         assert stats.skipped[0].starts_with("/data/structures/broken.cif: line ")
         assert stats.skipped[1] == "/data/structures/tiny.pdb: fewer than 3 amino-acid residues"
@@ -147,7 +147,7 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
         let report = search(index, MotifQuery { id: "pocket", residues: pocket.clone() }, SearchOptions.new())?
         assert report.hits.len() >= 1
         assert report.hits[0].structure_id == "host"
-        // The file holds coordinates rounded to 0.001 Å.
+        // The file holds coordinates rounded to 0.001 Å, the index to 0.002 Å.
         assert report.hits[0].rmsd < 0.005
         assert maps_onto_itself(report.hits[0])
 
@@ -169,7 +169,7 @@ test "test_mock_fs: a directory is indexed and searched through an in-memory fil
         assert bad_file is .Err(_)
         let no_run: Option<IndexStats> = try index_directory("/data/absent", "/data/out/x.3dg", BuildOptions {}, BuildLimits {})
         assert no_run is .None
-        let bad_window: Option<IndexStats> = try index_directory("/data/structures", "/data/out/x.3dg", BuildOptions { max_dist: 40.0 }, BuildLimits {})
+        let bad_window: Option<IndexStats> = try index_directory("/data/structures", "/data/out/x.3dg", BuildOptions { max_ff: 40.0 }, BuildLimits {})
         assert bad_window is .None
         let absent = std.sys.Fs.exists("/data/out/x.3dg")?
         assert !absent
@@ -240,7 +240,7 @@ test "test_mock_fs: an empty folder gives an empty index" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/empty")?
         let stats = index_directory("/empty", "/empty.3dg", BuildOptions {}, BuildLimits {})?
-        assert stats.structures == 0 && stats.residues == 0 && stats.triplets == 0
+        assert stats.structures == 0 && stats.residues == 0 && stats.pairs == 0
         assert stats.skipped.len() == 0
         let file = open_index("/empty.3dg")?
         defer { IndexFile.close(move file) }
@@ -303,7 +303,7 @@ test "test_mock_fs: an index built from temporary runs of keys is the index buil
             let got = std.sys.Fs.read(out)?
             assert std.bytes.eq(want, got)
             assert stats.structures == whole.structures && stats.residues == whole.residues
-            assert stats.triplets == whole.triplets && stats.keys == whole.keys
+            assert stats.pairs == whole.pairs && stats.keys == whole.keys
             assert stats.postings == whole.postings && stats.bytes == whole.bytes
             assert stats.layout.residue_table == whole.layout.residue_table
             assert stats.layout.directory == whole.layout.directory
@@ -355,113 +355,4 @@ test "test_mock_fs: a build that fails after spilling keys leaves no temporary f
         assert names_in("/built")?.len() == 0
         assert !std.sys.Fs.exists("/missing")?
     }
-}
-
-test "index: a temporary run of keys that is cut short or names an unknown structure is refused" {
-    let part = hash_structure("site", fixed_site("SER"), BuildOptions {})?
-    let parts = [part]
-    let seen: u64 = 0
-    for shard in 0..KEY_SHARDS {
-        let keys = spill_shard(parts, 0, shard)
-        seen += keys.len() / 8
-        assert keys.len() % 8 == 0
-        // Whole, with the structure known: the shard the in-memory build makes.
-        let made = encode_spilled(keys, [0])
-        let direct = encode_shard(parts, shard)
-        match made {
-            .Err(_) => assert false,
-            .Ok(image) => {
-                assert std.bytes.eq(image.directory, direct.directory)
-                assert std.bytes.eq(image.postings, direct.postings)
-                assert image.listed == direct.listed
-            },
-        }
-        if keys.len() == 0 { continue }
-        // One byte short, and with no structure at the position the run names.
-        let short = encode_spilled(keys[0..keys.len() - 1], [0])
-        assert short is .Err(_)
-        if short is .Err(e) { assert e.why.contains("cut short") }
-        let unknown = encode_spilled(keys, [])
-        assert unknown is .Err(_)
-        if unknown is .Err(e) { assert e.why.contains("was not hashed") }
-    }
-    assert seen == parts[0].keys.len()
-    // Keys from before `from` are not written again.
-    assert spill_shard(parts, 1, 0).len() == 0
-}
-
-test "index: a shard encoded in slices of its key range is the shard encoded whole" (seed: u64) {
-    let t = std.tape.fresh(seed)
-    // Group keys crowd into few shards, which is what makes a shard too large for one piece.
-    let parts: Vec<HashedStructure> = []
-    for i in 0..3 {
-        let pocket = as_read_from_file(gen_pocket(mut t, 9 + i, 3))
-        parts.push(hash_structure("p$i", pocket, BuildOptions { groups: true })?)
-    }
-    // The structure hashed first is the last in the index, and so on round.
-    let number_of: Vec<u32> = [2, 0, 1]
-    let limits: Vec<u64> = [1, 3, 17, 1_000_000]
-    let busiest: u64 = 0
-    for shard in 0..KEY_SHARDS {
-        let keys = spill_shard(parts, 0, shard)
-        if keys.len() == 0 { continue }
-        let entries = keys.len() / 8
-        if entries > busiest { busiest = entries }
-        let counts: Vec<u64> = Vec.filled<u64>(SLICE_BUCKETS, 0)
-        count_slices(keys, mut counts)
-        for limit in limits {
-            let ends = plan_slices(counts, limit)
-            assert ends.len() > 0 && ends[ends.len() - 1] <= SLICE_BUCKETS
-            let planned: u64 = 0
-            for s in 0..ends.len() {
-                assert s == 0 || ends[s - 1] < ends[s]
-                let held = slice_entries(counts, ends, s)
-                // Over the limit only when one bucket alone is.
-                let from: u64 = if s == 0 { 0 } else { ends[s - 1] }
-                let in_buckets: u64 = 0
-                for b in from..ends[s] { if counts[b] > 0 { in_buckets += 1 } }
-                assert held > 0 && (held <= limit || in_buckets == 1)
-                planned += held
-            }
-            assert planned == entries
-            if limit == 1_000_000 { assert ends.len() == 1 }
-
-            // Two slices at a time, as a build with room for two would take them.
-            let directory = std.bytes.Bytes.new()
-            let postings = std.bytes.Bytes.new()
-            let listed: u64 = 0
-            let slice: u64 = 0
-            while slice < ends.len() {
-                let group: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
-                if slice + 1 < ends.len() { group.push(std.bytes.Bytes.new()) }
-                deal_slices(keys, ends, slice, mut group)
-                for g in 0..group.len() {
-                    assert group[g].len() == slice_entries(counts, ends, slice + g) * 8
-                    match encode_spilled(group[g].view_of(), number_of) {
-                        .Err(_) => assert false,
-                        .Ok(made) => {
-                            listed += made.listed
-                            append_slice(mut directory, mut postings, made)
-                        },
-                    }
-                }
-                slice += group.len()
-            }
-            match encode_spilled(keys, number_of) {
-                .Err(_) => assert false,
-                .Ok(whole) => {
-                    assert std.bytes.eq(directory.view_of(), whole.directory)
-                    assert std.bytes.eq(postings.view_of(), whole.postings)
-                    assert listed == whole.listed
-                },
-            }
-        }
-        // No buffers to deal into: nothing happens.
-        let none: Vec<std.bytes.Bytes> = []
-        deal_slices(keys, plan_slices(counts, 1), 0, mut none)
-        assert none.len() == 0
-    }
-    // The test means something only if a shard had keys to cut.
-    assert busiest > 17
-    assert plan_slices(Vec.filled<u64>(SLICE_BUCKETS, 0), 5).len() == 0
 }

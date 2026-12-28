@@ -5,11 +5,11 @@
 /// and the package manifest grants neither, so no code path in this program can open a socket.
 namespace grep3d
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// Search protein structures for a 3D motif or ligand pocket, wherever and however it is placed.
 @derive(cli.Command)
-@cli.Command(name: "3dgrep", version: "0.1.0")
+@cli.Command(name: "3dgrep", version: "0.2.0")
 pub enum Cmd {
     @cli.Command(help: "Index a folder of mmCIF/PDB structures")
     Index {
@@ -17,11 +17,11 @@ pub enum Cmd {
         dir: str,
         @cli.Command(short: "o", help: "Index file to write", default: "index.3dg")
         out: str,
-        @cli.Command(help: "Smallest CA-CA distance of a query triplet, in Å (the index stores 1.0 Å below it)", default: "3.0")
-        min_dist: f64,
-        @cli.Command(help: "Largest CA-CA distance of a query triplet, in Å (the index stores 1.5 Å past it)", default: "12.0")
+        @cli.Command(help: "Residue pairs are indexed up to this CA-CA distance, in Å (a query pair may be 1.0 Å short of it)", default: "16.0")
         max_dist: f64,
-        @cli.Command(help: "Also index physicochemical-group keys, which `query --group` needs")
+        @cli.Command(help: "Residue pairs are also indexed up to this distance between their functional tips, in Å", default: "15.0")
+        max_tip_dist: f64,
+        @cli.Command(help: "Accepted for older scripts and ignored: every index answers `query --group`")
         groups: bool,
         @cli.Command(help: "MiB of hashed keys held in memory; a larger corpus is built from temporary files next to the index", default: "512")
         key_memory: u64,
@@ -38,6 +38,8 @@ pub enum Cmd {
         ligand: Option<str>,
         @cli.Command(help: "Pocket radius around --ligand, in Å", default: "5.0")
         radius: f64,
+        @cli.Command(help: "Cut the pocket around --ligand to this many residues, those in closest contact with the ligand (3 to 64)", default: "16")
+        max_pocket_residues: u64,
         @cli.Command(help: "Largest RMSD of a reported hit over the aligned atoms (see --atoms), in Å", default: "1.5")
         max_rmsd: f64,
         @cli.Command(help: "How far a CA-CA distance between matched residues may differ from the query, in Å", default: "1.25")
@@ -58,9 +60,21 @@ pub enum Cmd {
         plddt_weight: bool,
         @cli.Command(help: "Never match a residue whose pLDDT (B-factor column) is below this, 0 to 100; for predicted models only", default: "0")
         min_plddt: u64,
+        @cli.Command(help: "Also report hinged matches in structures with no rigid one: the motif in two rigid pieces, or a rigid core with one residue swung away on its loop")
+        flexible: bool,
+        @cli.Command(help: "Report only hits with an E-value (matches this good expected by chance in the index) of at most this")
+        max_evalue: Option<f64>,
+        @cli.Command(help: "What E-values are calibrated on: mirror (the query's mirror image, searched alongside), fixed (a constant; twice as fast), even or odd (this search's hits in that half of the index, reporting the other half)", default: "mirror")
+        calibrate: str,
+        @cli.Command(help: "Search for the mirror image of the motif: every hit is then a chance match")
+        mirror: bool,
+        @cli.Command(help: "Share of the motif's residue pairs a structure must hold in the index to be verified, above 0 and at most 1 (default 0.5)")
+        pair_share: Option<f64>,
+        @cli.Command(help: "Verify at most this many structures, the ones holding most of the motif first", default: "4000000")
+        max_candidates: u64,
         @cli.Command(help: "Report at most this many hits", default: "50")
         max_hits: u64,
-        @cli.Command(help: "Order hits by rmsd (residues matched, then RMSD) or by score (how specific the match is)", default: "rmsd")
+        @cli.Command(help: "Order hits by evalue (fewest expected by chance), rmsd (residues matched, then RMSD) or score (how specific the match is)", default: "evalue")
         sort: str,
         @cli.Command(help: "Print the result as one line of JSON")
         json: bool,
@@ -79,13 +93,15 @@ pub enum Cmd {
         sites: Option<str>,
         @cli.Command(help: "Pocket radius around a ligand, in Å", default: "5.0")
         radius: f64,
+        @cli.Command(help: "Cut a ligand's pocket to this many residues, those in closest contact with the ligand (3 to 64)", default: "16")
+        max_pocket_residues: u64,
         @cli.Command(help: "Share of a site's residues a training structure must match for the site to count as leaked, above 0 and at most 1", default: "0.5")
         coverage: f64,
         @cli.Command(help: "Largest RMSD of such a match over the aligned atoms (see --atoms), in Å", default: "1.5")
         max_rmsd: f64,
         @cli.Command(help: "How far a CA-CA distance between matched residues may differ from the site's, in Å", default: "1.25")
         tolerance: f64,
-        @cli.Command(help: "Match residues by physicochemical group instead of exact amino acid (a training index must have been built with --groups)")
+        @cli.Command(help: "Match residues by physicochemical group instead of exact amino acid")
         group: bool,
         @cli.Command(help: "Atoms superposed: func (CA, CB and the side chain's functional tip) or cacb (CA and CB alone)", default: "func")
         atoms: str,
@@ -151,10 +167,13 @@ pub fn exec_index(dir: str, out: str, opts: BuildOptions, limits: BuildLimits) -
         StoreError { path, why } => fail CliError { why: "$path: $why" },
         IndexError { why } => fail CliError { why },
     }
-    let text: str = "indexed ${stats.structures} structures (${stats.residues} residues, ${stats.triplets} triplets) into $out: ${size_text(stats.bytes)} in ${millis_text(stats.elapsed_ns)} ms\n"
+    let text: str = "indexed ${stats.structures} structures (${stats.residues} residues, ${stats.pairs} residue pairs) into $out: ${size_text(stats.bytes)} in ${millis_text(stats.elapsed_ns)} ms\n"
     text.push("  ${stats.keys} distinct keys, ${stats.postings} postings (one per key and structure)\n")
     text.push("  residue table ${size_text(stats.layout.residue_table)}, key directory ${size_text(stats.layout.directory)}, postings ${size_text(stats.layout.postings)}\n")
     text.push("  parse and hash ${millis_text(stats.hash_ns)} ms, encode shards ${millis_text(stats.shard_ns)} ms, write ${millis_text(stats.write_ns)} ms\n")
+    if stats.fragments > 0 {
+        text.push("  ${stats.fragments} of the structures are AlphaFold fragments of proteins modelled in several: each indexed as its core and what lies within ${fixed(FRAGMENT_PAD, 0)} Å of it, numbered as the whole protein\n")
+    }
     if stats.runs > 0 {
         text.push("  built from ${stats.runs} temporary runs of keys, to bound memory\n")
     }
@@ -171,6 +190,7 @@ pub struct QueryArgs {
     pub residues: Option<str>,
     pub ligand: Option<str>,
     pub radius: f64 = 5.0,
+    pub max_pocket_residues: u64 = DEFAULT_MAX_POCKET_RESIDUES,
     pub max_rmsd: f64 = 1.5,
     pub tolerance: f64 = 1.25,
     pub group: bool = false,
@@ -184,7 +204,14 @@ pub struct QueryArgs {
     pub tip_weight: Option<f64> = .None,
     pub plddt_weight: bool = false,
     pub min_plddt: u64 = 0,
-    pub sort: SortBy = .Rmsd,
+    pub sort: SortBy = .Evalue,
+    pub flexible: bool = false,
+    pub max_evalue: Option<f64> = .None,
+    pub calibration: Calibration = .Mirror,
+    pub mirror: bool = false,
+    pub pair_share: Option<f64> = .None,
+    /// `.None` for the default of `SearchOptions.new`.
+    pub max_candidates: Option<u64> = .None,
 }
 
 /// A finished query: the motif, what was found, and how long the search took.
@@ -209,6 +236,12 @@ pub fn search_options(args: QueryArgs) -> SearchOptions fails { QueryError } {
     if args.tip_weight is .Some(share) { opts.tip_weight = share }
     if args.miss_penalty is .Some(cost) { opts.miss_penalty = cost }
     opts.sort = args.sort
+    opts.flexible = args.flexible
+    opts.calibration = args.calibration
+    opts.mirror = args.mirror
+    if args.max_evalue is .Some(most) { opts.max_evalue = most }
+    if args.pair_share is .Some(share) { opts.pair_share = share }
+    if args.max_candidates is .Some(most) { opts.max_seeds = most }
     opts
 }
 
@@ -216,7 +249,7 @@ pub fn search_options(args: QueryArgs) -> SearchOptions fails { QueryError } {
 pub fn motif_source(args: QueryArgs) -> MotifSource fails { CliError } {
     match (args.residues, args.ligand) {
         (.Some(selectors), .None) => .Residues { selectors: selectors.clone() },
-        (.None, .Some(het_id)) => .Ligand { het_id: het_id.clone(), radius: args.radius },
+        (.None, .Some(het_id)) => .Ligand { het_id: het_id.clone(), radius: args.radius, max_residues: args.max_pocket_residues },
         (.Some(_), .Some(_)) => fail CliError { why: "give either --residues or --ligand, not both" },
         (.None, .None) => fail CliError { why: "name the motif with --residues A:57,A:102,A:195 or --ligand HET" },
     }
@@ -251,6 +284,7 @@ pub struct AuditArgs {
     /// Path of a sites file (`parse_sites`).
     pub sites: Option<str> = .None,
     pub radius: f64 = DEFAULT_POCKET_RADIUS,
+    pub max_pocket_residues: u64 = DEFAULT_MAX_POCKET_RESIDUES,
     pub coverage: f64 = AUDIT_COVERAGE,
     pub max_rmsd: f64 = 1.5,
     pub tolerance: f64 = DEFAULT_TOLERANCE,
@@ -292,7 +326,7 @@ pub fn audit_plan(args: AuditArgs) -> AuditPlan needs { std.sys.Fs } fails { Cli
             QueryError { why } => fail CliError { why: "$path: $why" },
         },
     }
-    AuditPlan { named, ligand: args.ligand.clone(), radius: args.radius, min_ligand_atoms: args.min_ligand_atoms, min_residues: args.min_residues, min_matched: args.min_matched, search }
+    AuditPlan { named, ligand: args.ligand.clone(), radius: args.radius, max_pocket_residues: args.max_pocket_residues, min_ligand_atoms: args.min_ligand_atoms, min_residues: args.min_residues, min_matched: args.min_matched, search }
 }
 
 /// `3dgrep audit-split`: audits the sites of the test structures against the training set.
@@ -309,7 +343,7 @@ pub fn exec_audit(args: AuditArgs) -> AuditDone needs { std.sys.Fs, std.sys.Cloc
             .Some(path) => path.clone(),
             .None => "${without_trailing_slash(args.train)}.audit.3dg",
         }
-        let _summary = exec_index(args.train, index_path, BuildOptions { groups: args.group }, BuildLimits {})?
+        let _summary = exec_index(args.train, index_path, BuildOptions {}, BuildLimits {})?
         indexed = .Some(index_path.clone())
     }
     let run = try { audit_directory(index_path, args.test_dir, plan)? } catch {
@@ -344,17 +378,17 @@ priv fn print_error(why: str) -> u8 needs { std.sys.Stdio } {
 /// was found in the training set, 1 when one was, 2 on an error.
 pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     match move cmd {
-        .Index { dir, out, min_dist, max_dist, groups, key_memory } => {
+        .Index { dir, out, max_dist, max_tip_dist, groups: _, key_memory } => {
             if key_memory == 0 || key_memory > MAX_KEY_MEMORY_MIB {
                 return print_error("--key-memory takes 1 to $MAX_KEY_MEMORY_MIB MiB, not $key_memory")
             }
-            let done = try exec_index(dir, out, BuildOptions { min_dist, max_dist, groups }, BuildLimits.for_key_memory(key_memory))
+            let done = try exec_index(dir, out, BuildOptions { max_ff: max_tip_dist, max_ca: max_dist }, BuildLimits.for_key_memory(key_memory))
             match done {
                 .Ok(text) => print_out(text),
                 .Err(e) => print_error(e.why),
             }
         },
-        .Query { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, coverage, partial, miss_penalty, atoms, tip_weight, plddt_weight, min_plddt, max_hits, sort, json, tui } => {
+        .Query { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, coverage, partial, miss_penalty, atoms, tip_weight, plddt_weight, min_plddt, flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, max_hits, sort, json, tui } => {
             if json && tui { return print_error("--json and --tui cannot be combined") }
             let order = match try sort_named(sort) {
                 .Ok(by) => by,
@@ -364,8 +398,12 @@ pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
                 .Ok(which) => which,
                 .Err(e) => return print_error(e.why),
             }
+            let calibration = match try calibration_named(calibrate) {
+                .Ok(how) => how,
+                .Err(e) => return print_error(e.why),
+            }
             let query_path = structure.clone()
-            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_rmsd, tolerance, group, max_hits, coverage, partial, miss_penalty, atoms: aligned, tip_weight, plddt_weight, min_plddt, sort: order })
+            let done = try exec_query(QueryArgs { index, structure, residues, ligand, radius, max_pocket_residues, max_rmsd, tolerance, group, max_hits, coverage, partial, miss_penalty, atoms: aligned, tip_weight, plddt_weight, min_plddt, sort: order, flexible, max_evalue, calibration, mirror, pair_share, max_candidates: .Some(max_candidates) })
             match done {
                 .Err(e) => print_error(e.why),
                 .Ok(found) => {
@@ -394,12 +432,12 @@ pub fn run(move cmd: Cmd) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
                 },
             }
         },
-        .AuditSplit { train, test_dir, ligand, sites, radius, coverage, max_rmsd, tolerance, group, atoms, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out, json } => {
+        .AuditSplit { train, test_dir, ligand, sites, radius, max_pocket_residues, coverage, max_rmsd, tolerance, group, atoms, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out, json } => {
             let aligned = match try atoms_named(atoms) {
                 .Ok(which) => which,
                 .Err(e) => return print_error(e.why),
             }
-            let done = try exec_audit(AuditArgs { train, test_dir, ligand, sites, radius, coverage, max_rmsd, tolerance, group, atoms: aligned, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out })
+            let done = try exec_audit(AuditArgs { train, test_dir, ligand, sites, radius, max_pocket_residues, coverage, max_rmsd, tolerance, group, atoms: aligned, plddt_weight, min_residues, min_matched, min_ligand_atoms, index_out })
             match done {
                 .Err(e) => print_error(e.why),
                 .Ok(found) => {

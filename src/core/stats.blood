@@ -1,0 +1,129 @@
+/// The statistics behind an E-value: the regularized incomplete gamma function and what is
+/// built on it. Pure, and in plain `f64` arithmetic: the standard library has no gamma function.
+///
+/// The model. Superpose `m` matched points on a query by the best rigid motion and call the
+/// result's RMSD `r`. If the matched points were the query's own, each coordinate blurred by
+/// independent Gaussian noise of standard deviation `sigma`, then `m r^2 / sigma^2` would follow
+/// a chi-square law with `nu = 3m - 6` degrees of freedom (three coordinates a point, less the
+/// six the motion is free to remove), and
+///
+/// ```text
+/// P(RMSD <= r) = P(nu / 2, m r^2 / (2 sigma^2))
+/// ```
+///
+/// with `P(a, x)` the regularized lower incomplete gamma function. A chance match is not noise
+/// around the query, so `sigma` here is not a measurement error: it is the scale at which
+/// unrelated residues of the right types happen to fall near a query's geometry, fitted for
+/// each query to what its mirror image finds (`search.blood`). The E-value of a hit is that
+/// probability times the number of placements the database offered (`ln_trials`).
+namespace grep3d
+
+priv const LN_SQRT_2PI: f64 = 0.9189385332046727
+
+/// The natural logarithm of the gamma function, for `x > 0`: Lanczos' approximation (g = 7,
+/// nine terms), good to about 1e-14 relative. Infinite at 0 and below.
+pub fn ln_gamma(x: f64) -> f64 {
+    if !(x > 0.0) { return std.f64.INFINITY }
+    if x < 0.5 {
+        // Reflection: gamma(x) gamma(1 - x) = pi / sin(pi x).
+        return std.f64.ln(std.f64.PI / std.f64.sin(std.f64.PI * x)) - ln_gamma(1.0 - x)
+    }
+    let z = x - 1.0
+    let sum = 0.99999999999980993
+    sum += 676.5203681218851 / (z + 1.0)
+    sum -= 1259.1392167224028 / (z + 2.0)
+    sum += 771.32342877765313 / (z + 3.0)
+    sum -= 176.61502916214059 / (z + 4.0)
+    sum += 12.507343278686905 / (z + 5.0)
+    sum -= 0.13857109526572012 / (z + 6.0)
+    sum += 9.9843695780195716e-6 / (z + 7.0)
+    sum += 1.5056327351493116e-7 / (z + 8.0)
+    let t = z + 7.5
+    LN_SQRT_2PI + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(sum)
+}
+
+/// The natural logarithm of the number of ways to choose `k` of `n`; 0 when `k > n`.
+pub fn ln_choose(n: u64, k: u64) -> f64 {
+    if k > n || k == 0 || k == n { return 0.0 }
+    ln_gamma(n.to_f64() + 1.0) - ln_gamma(k.to_f64() + 1.0) - ln_gamma((n - k).to_f64() + 1.0)
+}
+
+/// `x^a e^-x / gamma(a)`: the factor both expansions below share.
+priv fn gamma_front(a: f64, x: f64) -> f64 { std.f64.exp(a * std.f64.ln(x) - x - ln_gamma(a)) }
+
+/// The regularized lower incomplete gamma function `P(a, x)`: the share of a gamma
+/// distribution of shape `a` that lies below `x`. 0 at `x <= 0`, 1 as `x` grows, and never
+/// outside 0..1. `a` must be positive; anything else gives 0.
+///
+/// Below `a + 1` the power series is summed, which keeps full relative accuracy however small
+/// the result (a chance probability of 1e-40 is still a number, not zero). Above it Legendre's
+/// continued fraction for the upper function is evaluated by the modified Lentz method.
+pub fn incgamma_p(a: f64, x: f64) -> f64 {
+    if !(a > 0.0) || !(x > 0.0) { return 0.0 }
+    if !std.f64.is_finite(x) { return 1.0 }
+    if x < a + 1.0 {
+        // P = x^a e^-x / gamma(a) * sum over n of x^n / (a (a + 1) ... (a + n)).
+        let term = 1.0 / a
+        let sum = term
+        let at = a
+        for _ in 0..2000 {
+            at += 1.0
+            term = term * x / at
+            sum += term
+            if term < sum * 1.0e-16 { break }
+        }
+        let p = sum * gamma_front(a, x)
+        return if p > 1.0 { 1.0 } else { p }
+    }
+    // Q = x^a e^-x / gamma(a) * 1 / (x + 1 - a - 1 (1 - a) / (x + 3 - a - 2 (2 - a) / ...)).
+    let tiny = 1.0e-300
+    let b = x + 1.0 - a
+    let c = 1.0 / tiny
+    let d = 1.0 / b
+    let h = d
+    for i in 1..2000 {
+        let n = i.to_f64()
+        let an = 0.0 - n * (n - a)
+        b += 2.0
+        d = an * d + b
+        if d.abs() < tiny { d = tiny }
+        c = b + an / c
+        if c.abs() < tiny { c = tiny }
+        d = 1.0 / d
+        let step = d * c
+        h = h * step
+        if (step - 1.0).abs() < 1.0e-16 { break }
+    }
+    let q = h * gamma_front(a, x)
+    if q > 1.0 { return 0.0 }
+    if q < 0.0 { return 1.0 }
+    1.0 - q
+}
+
+/// The degrees of freedom left to `points` superposed points (an effective count: a point of
+/// weight below 1 counts for less) after one rigid motion, less `hinge` more for a match that
+/// was allowed to bend. Never below 1.
+pub fn fit_freedom(points: f64, hinge: f64) -> f64 {
+    let nu = 3.0 * points - 6.0 - hinge
+    if nu > 1.0 { nu } else { 1.0 }
+}
+
+/// The chance that `points` points with `nu` degrees of freedom, scattered at scale `sigma` Å,
+/// superpose within `rmsd` Å.
+pub fn fit_chance(nu: f64, points: f64, rmsd: f64, sigma: f64) -> f64 {
+    if !(sigma > 0.0) { return if rmsd > 0.0 { 1.0 } else { 0.0 } }
+    incgamma_p(nu / 2.0, points * rmsd * rmsd / (2.0 * sigma * sigma))
+}
+
+/// The scale `sigma` at which `fit_chance(nu, points, rmsd, sigma)` is `chance` (0 < chance
+/// < 1), by bisection on its logarithm between 0.001 and 1000 Å: the chance falls as the scale
+/// grows.
+pub fn sigma_for_chance(nu: f64, points: f64, rmsd: f64, chance: f64) -> f64 {
+    let lo = std.f64.ln(0.001)
+    let hi = std.f64.ln(1000.0)
+    for _ in 0..80 {
+        let mid = (lo + hi) / 2.0
+        if fit_chance(nu, points, rmsd, std.f64.exp(mid)) > chance { lo = mid } else { hi = mid }
+    }
+    std.f64.exp((lo + hi) / 2.0)
+}

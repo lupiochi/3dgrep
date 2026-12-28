@@ -1,0 +1,240 @@
+namespace grep3d
+
+// ---- Elias-Fano ------------------------------------------------------------------------------
+
+/// `count` different numbers below `universe`, ascending: each number is kept with the chance
+/// that leaves about `count` of them, and the list is topped up from the start if short.
+priv fn gen_ascending(mut t: std.Tape, universe: u64, count: u64) -> Vec<u32> {
+    let taken: Vec<bool> = [false for _ in 0..universe]
+    let left = count
+    while left > 0 {
+        let at = t.pick(universe)
+        while taken[at] { at = (at + 1) % universe }
+        taken[at] = true
+        left -= 1
+    }
+    let out: Vec<u32> = []
+    for v in 0..universe {
+        if taken[v] { out.push(v.to_u32()) }
+    }
+    out
+}
+
+test "elias-fano: a list round-trips in exactly the bytes its count and universe give" (seed: u64, mut t: std.Tape) {
+    let universe = match t.pick(4) {
+        0 => t.uint_span(1, 12),
+        1 => t.uint_span(1, 300),
+        _ => t.uint_span(1, 3000),
+    }
+    let count = match t.pick(4) {
+        0 => 1,
+        1 => universe,
+        _ => t.uint_span(1, universe),
+    }
+    let values = gen_ascending(mut t, universe, count)
+    // Two lists back to back, with a byte of padding in front: a reader must not run from
+    // one into the next.
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xa5)
+    ef_encode(values, universe, mut out)
+    let second_at = out.len()
+    assert second_at == 1 + ef_bytes(count, universe)
+    ef_encode(values, universe, mut out)
+    out.push_byte(0xff)
+    let data = out.into_vec()
+    let back: Vec<u32> = [7]
+    assert ef_decode(data, 1, count, universe, mut back)
+    assert back.len() == count + 1 && back[0] == 7
+    for i in 0..count { assert back[i + 1] == values[i] }
+    let again: Vec<u32> = []
+    assert ef_decode(data, second_at, count, universe, mut again)
+    assert again == values
+    // A list cut short is refused and leaves the output alone.
+    let cut: Vec<u8> = [data[i] for i in 0..(second_at - 1)]
+    let none: Vec<u32> = [9]
+    assert !ef_decode(cut, 1, count, universe, mut none)
+    assert none.len() == 1
+    // About two bits a number above the entropy bound, and never more than a plain u32 list
+    // plus the two bytes of padding.
+    assert ef_bytes(count, universe) <= 4 * count + 2 || universe > 0xffff_ffff
+    assert ef_low_bits(count, universe) <= 32
+}
+
+test "elias-fano: next_geq returns the first number at or above each bound, then the end" (seed: u64, mut t: std.Tape) {
+    let universe = if t.bool() { t.uint_span(1, 200) } else { t.uint_span(1, 1500) }
+    let count = if t.pick(5) == 0 { universe } else { t.uint_span(1, universe) }
+    let values = gen_ascending(mut t, universe, count)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5a)
+    ef_encode(values, universe, mut out)
+    out.push_byte(0xff)
+    out.push_byte(0xff)
+    let data = out.into_vec()
+    // Ascending bounds, some repeated, some past the end: what a merge against another list
+    // asks for.
+    let cursor = EfCursor.open(data, 1, count, universe)
+    let bound: u64 = 0
+    let from: u64 = 0
+    loop {
+        let got = cursor.next_geq(data, bound)
+        while from < count && values[from].to_u64() < bound { from += 1 }
+        if from >= count {
+            assert got == EF_END
+            break
+        }
+        assert got == values[from].to_u64()
+        from += 1
+        bound = match t.pick(4) {
+            0 => got,
+            1 => got + 1,
+            2 => got + t.pick(universe / count + 2),
+            _ => got + t.pick(universe + 2),
+        }
+    }
+    assert cursor.next_geq(data, 0) == EF_END
+    // Asked for 0 every time, a cursor reads the whole list in order.
+    let walk = EfCursor.open(data, 1, count, universe)
+    for v in values { assert walk.next_geq(data, 0) == v.to_u64() }
+    assert walk.next_geq(data, 0) == EF_END
+    // A cursor over a list that does not fit is empty.
+    let short = EfCursor.open(data, data.len() - 1, count + 40, universe + 40)
+    assert short.next_geq(data, 0) == EF_END
+}
+
+test "elias-fano: the hand-worked list of the format notes" {
+    // 5 numbers below 40: l = floor(log2(8)) = 3 low bits, upper parts 0, 0, 1, 2, 4.
+    let values: Vec<u32> = [3, 5, 12, 21, 39]
+    assert ef_low_bits(5, 40) == 3
+    let out = std.bytes.Bytes.new()
+    ef_encode(values, 40, mut out)
+    let data = out.into_vec()
+    // Low parts 3, 5, 4, 5, 7 in 15 bits (2 bytes); upper vector of (39 >> 3) + 5 = 9 bits
+    // with bits 0, 1, 3, 5, 8 set (2 bytes).
+    assert data.len() == 4 && ef_bytes(5, 40) == 4
+    assert data[0] == 3 + (5 << 3) + ((4 & 3) << 6)
+    assert data[1] == (4 >> 2) + (5 << 1) + (7 << 4)
+    assert data[2] == 0b0010_1011
+    assert data[3] == 0b0000_0001
+    // A dense list keeps no low bits: it is a bitmap.
+    assert ef_low_bits(40, 40) == 0 && ef_bytes(40, 40) == 10
+    assert ef_low_bits(1, 1) == 0 && ef_bytes(1, 1) == 1
+    // One number among a million keeps 19 low bits.
+    assert ef_low_bits(1, 1_000_000) == 19
+    assert ef_bytes(1, 1_000_000) == 3 + 1
+}
+
+// ---- gamma functions -------------------------------------------------------------------------
+
+priv fn near_rel(a: f64, b: f64, tol: f64) -> bool {
+    let scale = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+    (a - b).abs() <= tol * (if scale > 1.0 { scale } else { 1.0 })
+}
+
+/// `P(a, x)` by Simpson's rule on the defining integral, for `a >= 5` (an integrand smooth enough for the rule).
+priv fn incgamma_by_quadrature(a: f64, x: f64) -> f64 {
+    let steps: u64 = 4000
+    let h = x / steps.to_f64()
+    let sum = 0.0
+    for i in 0..(steps + 1) {
+        let u = i.to_f64() * h
+        let f = if u > 0.0 { std.f64.exp((a - 1.0) * std.f64.ln(u) - u - ln_gamma(a)) } else if a == 1.0 { 1.0 } else { 0.0 }
+        let w = if i == 0 || i == steps { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }
+        sum += w * f
+    }
+    sum * h / 3.0
+}
+
+test "ln_gamma: factorials, the half-integers and the recurrence" {
+    let fact = 1.0
+    for n in 1..25 {
+        fact = fact * n.to_f64()
+        assert near_rel(ln_gamma(n.to_f64() + 1.0), std.f64.ln(fact), 1.0e-13)
+    }
+    assert near_rel(ln_gamma(1.0), 0.0, 1.0e-14)
+    assert near_rel(ln_gamma(2.0), 0.0, 1.0e-14)
+    assert near_rel(ln_gamma(0.5), 0.5 * std.f64.ln(std.f64.PI), 1.0e-13)
+    assert near_rel(ln_gamma(1.5), std.f64.ln(0.5) + 0.5 * std.f64.ln(std.f64.PI), 1.0e-13)
+    assert near_rel(ln_gamma(0.25), 1.2880225246980774, 1.0e-12)
+    assert near_rel(ln_gamma(100.0), 359.1342053695754, 1.0e-13)
+    assert ln_gamma(0.0) == std.f64.INFINITY
+    assert near_rel(ln_choose(5, 2), std.f64.ln(10.0), 1.0e-13)
+    assert near_rel(ln_choose(64, 32), std.f64.ln(1832624140942590534.0), 1.0e-12)
+    assert ln_choose(3, 7) == 0.0 && ln_choose(9, 0) == 0.0 && ln_choose(9, 9) == 0.0
+}
+
+test "ln_gamma: gamma(x + 1) = x gamma(x)" (seed: u64, mut t: std.Tape) {
+    let x = 0.01 + t.pick(200_000).to_f64() / 1000.0
+    assert near_rel(ln_gamma(x + 1.0), ln_gamma(x) + std.f64.ln(x), 1.0e-12)
+}
+
+test "incgamma_p: closed forms and chi-square table values" {
+    for step in 0..400 {
+        let x = step.to_f64() * 0.1
+        assert near_rel(incgamma_p(1.0, x), 1.0 - std.f64.exp(0.0 - x), 1.0e-13)
+        // P(2, x) = 1 - (1 + x) e^-x.
+        assert near_rel(incgamma_p(2.0, x), 1.0 - (1.0 + x) * std.f64.exp(0.0 - x), 1.0e-13)
+    }
+    // Upper 5% and 1% points of chi-square: P(nu / 2, x / 2).
+    assert near_rel(incgamma_p(0.5, 3.841458820694124 / 2.0), 0.95, 1.0e-10)
+    assert near_rel(incgamma_p(0.5, 6.6348966010212145 / 2.0), 0.99, 1.0e-10)
+    assert near_rel(incgamma_p(1.5, 7.814727903251179 / 2.0), 0.95, 1.0e-10)
+    assert near_rel(incgamma_p(5.0, 18.307038053275146 / 2.0), 0.95, 1.0e-10)
+    assert near_rel(incgamma_p(15.0, 43.77297182574219 / 2.0), 0.95, 1.0e-10)
+    // P(1/2, x) = erf(sqrt(x)): erf(1) and erf(0.5).
+    assert near_rel(incgamma_p(0.5, 1.0), 0.8427007929497149, 1.0e-12)
+    assert near_rel(incgamma_p(0.5, 0.25), 0.5204998778130465, 1.0e-12)
+    // The ends.
+    assert incgamma_p(3.0, 0.0) == 0.0
+    assert incgamma_p(3.0, -1.0) == 0.0
+    assert incgamma_p(0.0, 2.0) == 0.0
+    assert incgamma_p(3.0, std.f64.INFINITY) == 1.0
+    assert incgamma_p(3.0, 1000.0) == 1.0
+    // Far in the lower tail the result is tiny but not zero: x^a / gamma(a + 1) to first order.
+    let tail = incgamma_p(12.0, 1.0e-3)
+    assert tail > 0.0 && near_rel(std.f64.ln(tail), 12.0 * std.f64.ln(1.0e-3) - ln_gamma(13.0) - 1.0e-3 * 12.0 / 13.0, 1.0e-6)
+}
+
+test "incgamma_p: within 0..1, rising in x, falling in a, and P(a + 1, x) = P(a, x) - x^a e^-x / gamma(a + 1)" (seed: u64, mut t: std.Tape) {
+    let a = 0.05 + t.pick(60_000).to_f64() / 1000.0
+    let x = t.pick(150_000).to_f64() / 1000.0
+    let p = incgamma_p(a, x)
+    assert p >= 0.0 && p <= 1.0
+    let dx = 0.001 + t.pick(5000).to_f64() / 1000.0
+    assert incgamma_p(a, x + dx) >= p - 1.0e-13
+    let da = 0.001 + t.pick(5000).to_f64() / 1000.0
+    assert incgamma_p(a + da, x) <= p + 1.0e-13
+    if x > 0.0 {
+        let step = std.f64.exp(a * std.f64.ln(x) - x - ln_gamma(a + 1.0))
+        assert (incgamma_p(a + 1.0, x) - (p - step)).abs() < 1.0e-12
+    }
+    // The series and the continued fraction meet at x = a + 1.
+    let below = incgamma_p(a, (a + 1.0) * (1.0 - 1.0e-12))
+    let above = incgamma_p(a, (a + 1.0) * (1.0 + 1.0e-12))
+    assert (below - above).abs() < 1.0e-10
+}
+
+test "incgamma_p: agrees with the integral it stands for" (seed: u64, mut t: std.Tape) {
+    let a = 5.0 + t.pick(20_000).to_f64() / 1000.0
+    let x = 0.01 + t.pick(60_000).to_f64() / 1000.0
+    assert (incgamma_p(a, x) - incgamma_by_quadrature(a, x)).abs() < 1.0e-6
+}
+
+test "fit chance: more freedom or a tighter fit is rarer, and the scale solver inverts it" (seed: u64, mut t: std.Tape) {
+    let points = 6.0 + t.pick(40).to_f64()
+    let nu = fit_freedom(points, 0.0)
+    assert nu == 3.0 * points - 6.0
+    assert fit_freedom(points, 6.0) == nu - 6.0
+    assert fit_freedom(1.0, 6.0) == 1.0
+    let rmsd = 0.05 + t.pick(3000).to_f64() / 1000.0
+    let sigma = 0.3 + t.pick(4000).to_f64() / 1000.0
+    let chance = fit_chance(nu, points, rmsd, sigma)
+    assert chance >= 0.0 && chance <= 1.0
+    assert fit_chance(nu, points, rmsd * 0.9, sigma) <= chance
+    assert fit_chance(nu, points, rmsd, sigma * 1.1) <= chance
+    // Giving up degrees of freedom to a hinge makes the same RMSD easier to reach by chance.
+    assert fit_chance(fit_freedom(points, 3.0), points, rmsd, sigma) >= chance
+    if chance > 1.0e-200 && chance < 0.999_999 {
+        let solved = sigma_for_chance(nu, points, rmsd, chance)
+        assert near_rel(solved, sigma, 1.0e-6)
+    }
+}

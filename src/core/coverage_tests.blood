@@ -77,12 +77,12 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     let query = MotifQuery { id: "site", residues: six_site() }
 
     // Asked for whole, only the structure that holds all six is a hit.
-    let strict = search(index, query, SearchOptions.new())?
+    let strict = search(index, query, by_rmsd())?
     assert strict.total_hits == 1 && strict.hits[0].structure_id == "whole"
     assert strict.hits[0].matches.len() == 6
 
     // Four of six is enough at 0.6: three hits, by residues matched, not by RMSD.
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.coverage = 0.6
     let loose = search(index, query, opts)?
     assert loose.total_hits == 3
@@ -104,12 +104,11 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     // The transform of a partial hit still lays the matched query residues on the hit's.
     for m in five.matches { assert m.query_ca.dist(m.hit_ca) < STORED_SLACK && m.query_cb.dist(m.hit_cb) < STORED_SLACK }
 
-    // All twelve structures were scored, one alignment each: a seed inside an alignment already
-    // grown is not grown again. One residue more beats any RMSD, in the z-score too.
-    assert loose.candidates == 12
-    assert z_or_zero(loose.hits[0]) > z_or_zero(loose.hits[1])
-    assert z_or_zero(loose.hits[1]) > z_or_zero(loose.hits[2])
-    assert z_or_zero(loose.hits[2]) > 0.0
+    // Only the three structures that hold four of the six residues under matching pair keys
+    // pass stage 1 and are scored, one alignment each: a seed inside an alignment already
+    // grown is not grown again. Three alignments are too few to tell a z-score from.
+    assert loose.candidates == 3 && loose.gated == 3
+    for h in loose.hits { assert h.zscore is .None }
 
     // The bar moves with the coverage: five of six at 0.8, three of six at 0.5 and below.
     opts.coverage = 0.8
@@ -118,7 +117,12 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     opts.coverage = 0.9
     assert search(index, query, opts)?.total_hits == 1
     opts.coverage = 0.5
-    assert search(index, query, opts)?.total_hits == 12
+    let half = search(index, query, opts)?
+    assert half.total_hits == 12 && half.candidates == 12
+    // With all twelve scored there is a z-score, and one residue more beats any RMSD in it too.
+    assert z_or_zero(half.hits[0]) > z_or_zero(half.hits[1])
+    assert z_or_zero(half.hits[1]) > z_or_zero(half.hits[2])
+    assert z_or_zero(half.hits[2]) > 0.0
     opts.coverage = 0.01
     let least = search(index, query, opts)?
     assert least.total_hits == 12
@@ -127,7 +131,7 @@ test "coverage: below 1 a hit may leave residues out; most matched comes first a
     // The table says how much of the motif each hit covers; JSON carries the count.
     opts.coverage = 0.6
     let table = render_text(query, loose, 0)
-    assert table.contains("    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mapping\n")
+    assert table.contains("    evalue    rmsd    cacb  maxdev  match  aa_id  votes       z   score  mode             hinge  mapping\n")
     assert table.contains("    6/6    6/6") && table.contains("    5/6    5/6") && table.contains("    4/6    4/6")
     assert !table.contains("GLU6>A:TRP6")
     let decoded = std.json.decode<ReportJson>(render_json(query, loose, 0))?
@@ -143,7 +147,7 @@ test "coverage: a matched residue that spoils the fit is dropped, not the whole 
     let image = build_index(structures, BuildOptions {})?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: six_site() }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.max_rmsd = 0.2
 
     // All six cannot be had within 0.2 Å.
@@ -179,7 +183,7 @@ test "coverage: a structure with thousands of seeds is searched by growing its b
     let image = build_index(structures, BuildOptions {})?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: six_site() }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.coverage = 0.8
     opts.max_hits = 100
     let found = search(index, query, opts)?
@@ -192,7 +196,7 @@ test "coverage: a structure with thousands of seeds is searched by growing its b
     assert found.hits[0].matches[0].hit_label == "A:HIS401"
     assert found.hits[1].matches.len() == 5
     // Asked for whole, every seed is tried and exactly the one whole copy is found.
-    let strict = search(index, query, SearchOptions.new())?
+    let strict = search(index, query, by_rmsd())?
     assert strict.total_hits == 1 && strict.hits[0].matches[0].hit_label == "A:HIS401"
 }
 
@@ -200,7 +204,7 @@ test "coverage: must be above 0 and at most 1" {
     let image = coverage_index()?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: six_site() }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     let refused: Vec<f64> = [0.0, -0.5, 1.01, 2.0, 0.0 / 0.0]
     for bad in refused {
         opts.coverage = bad
@@ -216,7 +220,7 @@ test "coverage: a partial search still finds a moved pocket whole, in the same o
     let t = std.tape.fresh(seed)
     let n = t.uint_span(4, 8)
     let pocket = gen_pocket(mut t, n, 3)
-    if !has_triple_within(pocket, DEFAULT_MIN_DIST + 0.2, DEFAULT_MAX_DIST - 0.2) { return }
+    if !within_pair_window(pocket, 0.2) { return }
     let structures: Vec<MotifQuery> = [
         MotifQuery { id: "decoy1", residues: gen_pocket(mut t, n + 2, 3) },
         MotifQuery { id: "target", residues: moved_pocket(pocket, gen_rigid(mut t)) },
@@ -224,7 +228,7 @@ test "coverage: a partial search still finds a moved pocket whole, in the same o
     ]
     let image = build_index(structures, BuildOptions {})?
     let index = IndexView.open(image.view_of())?
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.coverage = 0.5
 
     let report = search(index, MotifQuery { id: "query", residues: pocket.clone() }, opts)?

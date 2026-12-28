@@ -1,0 +1,461 @@
+namespace grep3d
+
+// Alternate conformers, bound metal ions as residues, and the first shell of a ligand pocket.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// One atom of a hand-written structure.
+priv struct FileAtom {
+    het: bool,
+    /// The four columns of the atom name, padded as a PDB file pads them: ` CA `, `ZN  `.
+    name: str,
+    /// The alternate conformer, or a blank.
+    alt: str,
+    res: str,
+    seq: i64,
+    at: Vec3,
+}
+
+priv fn file_atom(name: str, res: str, seq: i64, at: Vec3) -> FileAtom {
+    FileAtom { het: false, name: name.clone(), alt: " ", res: res.clone(), seq, at }
+}
+
+priv fn het_atom(name: str, res: str, seq: i64, at: Vec3) -> FileAtom {
+    FileAtom { het: true, name: name.clone(), alt: " ", res: res.clone(), seq, at }
+}
+
+priv fn atom_at(a: FileAtom, at: Vec3) -> FileAtom {
+    FileAtom { het: a.het, name: a.name.clone(), alt: a.alt.clone(), res: a.res.clone(), seq: a.seq, at }
+}
+
+priv fn with_alt(a: FileAtom, alt: str) -> FileAtom {
+    FileAtom { het: a.het, name: a.name.clone(), alt: alt.clone(), res: a.res.clone(), seq: a.seq, at: a.at }
+}
+
+/// The backbone and CB of `name` number `seq` with its CA at `ca`, as `placed_frame` lays them.
+priv fn push_backbone(mut out: Vec<FileAtom>, name: str, seq: i64, ca: Vec3, cb_dir: Vec3) {
+    let r = placed_frame(name, seq, ca, cb_dir)
+    out.push(file_atom(" N  ", name, seq, r.n))
+    out.push(file_atom(" CA ", name, seq, r.ca))
+    out.push(file_atom(" C  ", name, seq, r.c))
+    out.push(file_atom(" O  ", name, seq, r.o))
+    out.push(file_atom(" CB ", name, seq, r.cb))
+}
+
+/// `atoms` as a PDB file, every one in chain A.
+priv fn atoms_pdb(atoms: [FileAtom]) -> str {
+    let out: str = "HEADER    GENERATED\n"
+    let serial: u64 = 1
+    for a in atoms {
+        out.push(if a.het { "HETATM" } else { "ATOM  " })
+        out.push(left_padded("$serial", 5))
+        out.push(" ")
+        out.push(a.name)
+        out.push(a.alt)
+        out.push(left_padded(a.res, 3))
+        out.push(" A")
+        out.push(left_padded("${a.seq}", 4))
+        out.push("    ")
+        out.push(left_padded(std.text.fmt_f64_fixed(a.at.x, 3), 8))
+        out.push(left_padded(std.text.fmt_f64_fixed(a.at.y, 3), 8))
+        out.push(left_padded(std.text.fmt_f64_fixed(a.at.z, 3), 8))
+        out.push("  1.00  0.00\n")
+        serial += 1
+    }
+    out.push("END\n")
+    out
+}
+
+/// `atoms` as an mmCIF file with an alternate-conformer column.
+priv fn atoms_cif(atoms: [FileAtom]) -> str {
+    let out: str = "data_GENERATED\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n"
+    out.push("_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n")
+    for a in atoms {
+        let alt = if a.alt == " " { "." } else { a.alt.clone() }
+        out.push("${if a.het { "HETATM" } else { "ATOM" }} ${a.name.trim()} $alt ${a.res} A ${a.seq} ")
+        out.push("${std.text.fmt_f64_fixed(a.at.x, 3)} ${std.text.fmt_f64_fixed(a.at.y, 3)} ${std.text.fmt_f64_fixed(a.at.z, 3)}\n")
+    }
+    out.push("#\n")
+    out
+}
+
+priv fn moved_atoms(atoms: [FileAtom], by: Rigid) -> Vec<FileAtom> {
+    [atom_at(a, by.apply(a.at)) for a in atoms]
+}
+
+priv fn structure_of(id: str, text: str) -> Structure fails { ParseError } {
+    let data = bytes_of(text)
+    parse_structure(id, data.view_of())?
+}
+
+priv fn labels_of(residues: [ResidueFrame]) -> Vec<str> { [r.label() for r in residues] }
+
+/// How many records of `atoms` belong to residue number `seq` and are called `name`.
+priv fn records_named(atoms: [AtomRecord], seq: i64, name: str) -> u64 {
+    let n: u64 = 0
+    for a in atoms {
+        if a.res_seq == seq && a.name == name { n += 1 }
+    }
+    n
+}
+
+priv fn record_at(atoms: [AtomRecord], seq: i64, name: str) -> Vec3 {
+    for a in atoms {
+        if a.res_seq == seq && a.name == name { return a.pos }
+    }
+    assert false
+    Vec3.zero()
+}
+
+// ---- alternate conformers -------------------------------------------------------------------
+
+/// A file that uses every way of labelling conformers:
+///   SER 1   the backbone unlabelled, its OG as conformers B and C only
+///   HIS 2   every atom as conformers A and B
+///   ASP 3   conformer A, with a glutamate modelled at the same place as conformer B
+///   THR 4   every atom as conformers B and C, none as A
+///   LIG 301 a ligand deposited as conformer B alone, and LIG 302 as B and C
+priv fn conformer_atoms() -> Vec<FileAtom> {
+    let out: Vec<FileAtom> = []
+    let off = Vec3.new(0.4, 0.3, 0.2)
+    push_backbone(mut out, "SER", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0))
+    out.push(with_alt(file_atom(" OG ", "SER", 1, Vec3.new(0.5, 0.5, 2.6)), "B"))
+    out.push(with_alt(file_atom(" OG ", "SER", 1, Vec3.new(-0.5, 0.5, 2.6)), "C"))
+
+    let his: Vec<FileAtom> = []
+    push_backbone(mut his, "HIS", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    for a in his {
+        out.push(with_alt(a, "A"))
+        out.push(with_alt(atom_at(a, a.at.add(off)), "B"))
+    }
+
+    let asp: Vec<FileAtom> = []
+    push_backbone(mut asp, "ASP", 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0))
+    for a in asp { out.push(with_alt(a, "A")) }
+    let glu: Vec<FileAtom> = []
+    push_backbone(mut glu, "GLU", 3, Vec3.new(2.0, 7.0, 1.0).add(off), Vec3.new(1.0, 0.0, 0.0))
+    for a in glu { out.push(with_alt(a, "B")) }
+
+    let thr: Vec<FileAtom> = []
+    push_backbone(mut thr, "THR", 4, Vec3.new(4.0, 3.0, 5.0), Vec3.new(0.6, 0.8, 0.0))
+    for a in thr { out.push(with_alt(a, "B")) }
+    for a in thr { out.push(with_alt(atom_at(a, a.at.add(off)), "C")) }
+
+    for i in 0..6 {
+        out.push(with_alt(het_atom(" C${i + 1} ", "LIG", 301, Vec3.new(3.0 + 0.5 * i.to_f64(), 2.5, 1.5)), "B"))
+    }
+    for i in 0..6 {
+        out.push(with_alt(het_atom(" C${i + 1} ", "LIG", 302, Vec3.new(30.0 + 0.5 * i.to_f64(), 2.5, 1.5)), "B"))
+        out.push(with_alt(het_atom(" C${i + 1} ", "LIG", 302, Vec3.new(30.0 + 0.5 * i.to_f64(), 3.5, 1.5)), "C"))
+    }
+    out
+}
+
+priv fn conformers_are_read(atoms: Vec<AtomRecord>) {
+    // SER 1: one OG, the first in the file.
+    assert records_named(atoms, 1, "OG") == 1 && record_at(atoms, 1, "OG").x == 0.5
+    assert records_named(atoms, 1, "CA") == 1
+    // HIS 2: conformer A of every atom.
+    assert records_named(atoms, 2, "CA") == 1 && record_at(atoms, 2, "CA").x == 6.5
+    assert records_named(atoms, 2, "CB") == 1
+    // Place 3: the aspartate of conformer A, and nothing of the glutamate.
+    assert records_named(atoms, 3, "CA") == 1
+    for a in atoms { assert a.res_name != "GLU" }
+    // THR 4: no conformer A, so the first of the others.
+    assert records_named(atoms, 4, "CA") == 1 && record_at(atoms, 4, "CA").x == 4.0
+    assert records_named(atoms, 4, "N") == 1 && records_named(atoms, 4, "CB") == 1
+    // The ligands: six atoms each, of conformer B.
+    for i in 0..6 {
+        assert records_named(atoms, 301, "C${i + 1}") == 1
+        assert records_named(atoms, 302, "C${i + 1}") == 1 && record_at(atoms, 302, "C${i + 1}").y == 2.5
+    }
+    assert atoms.len() == 6 + 5 + 5 + 5 + 12
+}
+
+test "altloc: an atom with no conformer A keeps its first conformer, in PDB and in mmCIF" {
+    let atoms = conformer_atoms()
+    let pdb = bytes_of(atoms_pdb(atoms))
+    conformers_are_read(parse_pdb(pdb.view_of())?)
+    let cif = bytes_of(atoms_cif(atoms))
+    conformers_are_read(parse_mmcif(cif.view_of())?)
+
+    // All four residues have a frame, and the serine has its tip.
+    let s = structure_of("alt", atoms_pdb(atoms))?
+    assert labels_of(s.residues) == ["A:SER1", "A:HIS2", "A:ASP3", "A:THR4"]
+    assert s.residues[0].has_tip && s.residues[0].tip.x == 0.5
+    // The ligand modelled as conformer B alone is a ligand, with a pocket.
+    assert ligand_ids(s, 6) == ["LIG"]
+    let pocket = extract_pocket_around_ligand(s, "LIG", 8.0, DEFAULT_MAX_POCKET_RESIDUES)?
+    assert pocket.len() == 4
+}
+
+test "altloc: a file without other conformers is read as before, record for record" {
+    let plain = bytes_of(sample_pdb())
+    let atoms = parse_pdb(plain.view_of())?
+    // The B conformer of the glycine's CA is dropped: its A conformer is there.
+    assert atoms.len() == 10 && records_named(atoms, 2, "CA") == 1 && record_at(atoms, 2, "CA").x == 2.8
+    let cif = bytes_of(sample_cif())
+    let read = parse_mmcif(cif.view_of())?
+    for a in read { assert !(a.pos.x == 9.999 && a.pos.y == 9.999) }
+}
+
+// ---- bound metal ions -----------------------------------------------------------------------
+
+priv fn zinc_at() -> Vec3 { Vec3.new(3.0, 3.0, 3.0) }
+
+/// Two histidines and a cysteine around a zinc ion, an aspartate that holds a magnesium ion
+/// with both its oxygens and nothing else does, a calcium ion in the solvent, and a ligand
+/// beside the zinc. The ion's residue name is `metal`.
+priv fn zinc_site_atoms(metal: str) -> Vec<FileAtom> {
+    let out: Vec<FileAtom> = []
+    let z = zinc_at()
+    push_backbone(mut out, "HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0))
+    out.push(file_atom(" NE2", "HIS", 1, z.add(Vec3.new(-2.1, 0.0, 0.0))))
+    push_backbone(mut out, "HIS", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    out.push(file_atom(" NE2", "HIS", 2, z.add(Vec3.new(2.1, 0.0, 0.0))))
+    push_backbone(mut out, "CYS", 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0))
+    out.push(file_atom(" SG ", "CYS", 3, z.add(Vec3.new(0.0, 2.3, 0.0))))
+    push_backbone(mut out, "ASP", 4, Vec3.new(4.0, 3.0, 10.0), Vec3.new(0.6, 0.8, 0.0))
+    out.push(file_atom(" OD1", "ASP", 4, Vec3.new(4.0, 3.0, 7.5)))
+    out.push(file_atom(" OD2", "ASP", 4, Vec3.new(5.0, 3.0, 7.5)))
+    let name: str = metal.clone()
+    while name.len() < 4 { name.push(" ") }
+    out.push(het_atom(name, metal, 201, z))
+    out.push(het_atom("MG  ", "MG", 202, Vec3.new(4.5, 5.0, 7.5)))
+    out.push(het_atom("CA  ", "CA", 203, Vec3.new(40.0, 40.0, 40.0)))
+    for i in 0..6 {
+        out.push(het_atom(" C${i + 1} ", "LIG", 301, z.add(Vec3.new(0.4 * i.to_f64() - 1.0, 0.0, -2.2))))
+    }
+    out
+}
+
+test "metal: an ion held by the side chains of two residues is a residue of its structure" {
+    let s = structure_of("zinc", atoms_pdb(zinc_site_atoms("ZN")))?
+    // The zinc is; the magnesium on one aspartate and the calcium in the solvent are not.
+    assert labels_of(s.residues) == ["A:HIS1", "A:HIS2", "A:CYS3", "A:ASP4", "A:ZN201"]
+    let ion = s.residues[4]
+    assert ion.aa == 20 && is_metal(ion.aa) && ion.res_name == "ZN"
+    assert ion.ca == zinc_at() && ion.cb == zinc_at() && ion.n == zinc_at() && ion.tip == zinc_at()
+    assert !ion.has_tip && !ion.virtual_cb
+    // mmCIF gives the same residues.
+    let cif = structure_of("zinc", atoms_cif(zinc_site_atoms("ZN")))?
+    assert labels_of(cif.residues) == labels_of(s.residues) && cif.residues[4].aa == 20
+
+    // Each of the six metals under its own code, and a ferrous iron under iron's.
+    let codes: Vec<(str, u8)> = [("ZN", 20), ("MG", 21), ("MN", 22), ("FE", 23), ("FE2", 23), ("CU", 24), ("CA", 25)]
+    for (name, code) in codes {
+        let held = structure_of("m", atoms_pdb(zinc_site_atoms(name)))?
+        assert held.residues.len() == 5 && held.residues[4].aa == code && held.residues[4].res_name == name
+        assert aa_name(code) == metal_name(code)
+    }
+    // Another ion is none of them.
+    let sodium = structure_of("na", atoms_pdb(zinc_site_atoms("NA")))?
+    assert sodium.residues.len() == 4
+
+    // One side chain is not enough: without the second histidine and the cysteine, no residue.
+    let lone: Vec<FileAtom> = [atom_at(a, a.at) for a in zinc_site_atoms("ZN") if a.seq != 2 && a.seq != 3]
+    assert labels_of(structure_of("lone", atoms_pdb(lone))?.residues) == ["A:HIS1", "A:ASP4"]
+    // Nor is a side chain past 3.0 Å.
+    let far: Vec<FileAtom> = []
+    for a in zinc_site_atoms("ZN") {
+        if a.seq == 3 && a.name == " SG " {
+            far.push(atom_at(a, zinc_at().add(Vec3.new(0.0, 3.05, 0.0))))
+        } else if a.seq == 2 && a.name == " NE2" {
+            far.push(atom_at(a, zinc_at().add(Vec3.new(3.05, 0.0, 0.0))))
+        } else {
+            far.push(atom_at(a, a.at))
+        }
+    }
+    assert structure_of("far", atoms_pdb(far))?.residues.len() == 4
+}
+
+test "metal: a bound ion is selected, lines a pocket and is drawn like a residue" {
+    let s = structure_of("zinc", atoms_pdb(zinc_site_atoms("ZN")))?
+    let picked = select_residues(s, parse_selectors("A:1,A:2,A:3,A:ZN201")?)?
+    assert picked.len() == 4 && picked[3].aa == 20
+    assert select_residues(s, parse_selectors("A:201")?)?.len() == 1
+
+    // The pocket of the ligand beside it holds the ion.
+    let pocket = extract_pocket_around_ligand(s, "LIG", 4.5, DEFAULT_MAX_POCKET_RESIDUES)?
+    assert labels_of(pocket).contains("A:ZN201")
+    // The ion as the ligand asked for is not a residue of its own pocket.
+    let around = extract_pocket_around_ligand(s, "ZN", 3.0, DEFAULT_MAX_POCKET_RESIDUES)?
+    assert labels_of(around) == ["A:HIS1", "A:HIS2", "A:CYS3"]
+
+    // Drawn: one atom, no neighbours in a chain, and no neighbour of the cysteine before it.
+    let drawn = heavy_atoms_around(s, ["A:ZN201"], FLANK_RESIDUES)
+    assert drawn.len() == 1 && drawn[0].label == "A:ZN201" && drawn[0].motif
+    assert drawn[0].atoms.len() == 1 && drawn[0].atoms[0].name == "ZN" && drawn[0].atoms[0].pos == zinc_at()
+    let chain = heavy_atoms_around(s, ["A:ASP4"], FLANK_RESIDUES)
+    assert [r.label.clone() for r in chain] == ["A:HIS1", "A:HIS2", "A:CYS3", "A:ASP4"]
+}
+
+test "metal: a zinc site read from files is indexed and found with its ion, and not where iron sits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/q/site.pdb", bytes_of(atoms_pdb(zinc_site_atoms("ZN"))))?
+        std.sys.Fs.write("/db/zinc.pdb", bytes_of(atoms_pdb(moved_atoms(zinc_site_atoms("ZN"), fixed_motion()))))?
+        std.sys.Fs.write("/db/iron.pdb", bytes_of(atoms_pdb(moved_atoms(zinc_site_atoms("FE"), fixed_motion()))))?
+        let apo: Vec<FileAtom> = [atom_at(a, a.at) for a in zinc_site_atoms("ZN") if !a.het]
+        std.sys.Fs.write("/db/apo.pdb", bytes_of(atoms_pdb(moved_atoms(apo, fixed_motion()))))?
+        let built = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
+        // Four residues in each file, and an ion in two of them.
+        assert built.contains("indexed 3 structures (14 residues")
+
+        let args = cli_query_args(.Some("A:1,A:2,A:3,A:ZN201"), .None)
+        args.sort = .Rmsd
+        args.calibration = .Fixed
+        let found = exec_query(args)?
+        assert found.query.residues.len() == 4 && found.query.residues[3].aa == 20
+        assert found.report.hits.len() == 1
+        let hit = found.report.hits[0]
+        assert hit.structure_id == "zinc" && hit.matches.len() == 4 && hit.rmsd < STORED_SLACK
+        assert matched_label(hit, "A:ZN201")
+
+        // Three of the four are in every file: the two without the zinc match on the residues.
+        args.coverage = .Some(0.75)
+        let loose = exec_query(args)?
+        assert loose.report.hits[0].structure_id == "zinc" && loose.report.hits[0].matches.len() == 4
+        let seen: Vec<str> = [h.structure_id.clone() for h in loose.report.hits]
+        assert seen.contains("zinc") && seen.contains("iron") && seen.contains("apo")
+        for h in loose.report.hits {
+            if h.structure_id != "zinc" { assert h.matches.len() == 3 && !matched_label(h, "A:ZN201") && !matched_label(h, "A:FE201") }
+        }
+        // The pocket of the ligand, taken from the file, holds the ion and finds its copy.
+        let pocket = cli_query_args(.None, .Some("LIG"))
+        pocket.radius = 4.5
+        pocket.coverage = .Some(1.0)
+        let around = exec_query(pocket)?
+        assert labels_of(around.query.residues).contains("A:ZN201")
+        assert around.report.hits.len() == 1 && around.report.hits[0].structure_id == "zinc"
+    }
+}
+
+// ---- the first shell of a pocket ------------------------------------------------------------
+
+/// A residue whose contact atom `atom` lies `d` Å from the origin along `toward`, its CB and
+/// backbone further out along the same line. For a residue whose contact atom is its CB,
+/// `atom` is ` CB `.
+priv fn push_shell_residue(mut out: Vec<FileAtom>, name: str, seq: i64, atom: str, d: f64, toward: Vec3) {
+    let u = toward.scale(1.0 / toward.norm())
+    let own_cb = atom == " CB "
+    let ca = u.scale(if own_cb { d + 1.53 } else { d + 3.0 })
+    push_backbone(mut out, name, seq, ca, u.scale(-1.0))
+    if !own_cb { out.push(file_atom(atom, name, seq, u.scale(d))) }
+}
+
+/// A ligand with its nearest heavy atom at the origin and seven residues around it, each with
+/// one atom at a known distance:
+///   TYR 1 OH 3.75   LEU 2 CB 3.5   SER 3 OG 3.0   PHE 4 CZ 3.7 (a ring atom)
+///   VAL 5 CB 4.2    ASN 6 ND2 4.5  ALA 7 CB 4.9
+/// The valine has a hydrogen at 3.2 Å, and the ligand a hydrogen 1 Å toward the alanine.
+priv fn shell_atoms() -> Vec<FileAtom> {
+    let out: Vec<FileAtom> = []
+    push_shell_residue(mut out, "TYR", 1, " OH ", 3.75, Vec3.new(-1.0, 0.0, 0.0))
+    push_shell_residue(mut out, "LEU", 2, " CB ", 3.5, Vec3.new(0.0, -1.0, 0.0))
+    push_shell_residue(mut out, "SER", 3, " OG ", 3.0, Vec3.new(0.0, 0.0, -1.0))
+    push_shell_residue(mut out, "PHE", 4, " CZ ", 3.7, Vec3.new(-1.0, -1.0, 0.0))
+    push_shell_residue(mut out, "VAL", 5, " CB ", 4.2, Vec3.new(-1.0, 0.0, -1.0))
+    let toward_val = Vec3.new(-1.0, 0.0, -1.0)
+    out.push(file_atom(" HB ", "VAL", 5, toward_val.scale(3.2 / toward_val.norm())))
+    push_shell_residue(mut out, "ASN", 6, " ND2", 4.5, Vec3.new(0.0, -1.0, -1.0))
+    push_shell_residue(mut out, "ALA", 7, " CB ", 4.9, Vec3.new(-1.0, -1.0, -1.0))
+    out.push(het_atom(" C1 ", "LIG", 301, Vec3.new(0.0, 0.0, 0.0)))
+    out.push(het_atom(" C2 ", "LIG", 301, Vec3.new(1.4, 0.0, 0.0)))
+    out.push(het_atom(" C3 ", "LIG", 301, Vec3.new(0.0, 1.4, 0.0)))
+    out.push(het_atom(" O1 ", "LIG", 301, Vec3.new(0.0, 0.0, 1.4)))
+    let toward_ala = Vec3.new(-1.0, -1.0, -1.0)
+    out.push(het_atom(" H1 ", "LIG", 301, toward_ala.scale(1.0 / toward_ala.norm())))
+    out
+}
+
+test "pocket: a pocket is cut to the residues in closest contact, polar and aromatic contacts first" {
+    let s = structure_of("shell", atoms_pdb(shell_atoms()))?
+    assert s.residues.len() == 7
+
+    // Uncut: every residue with a heavy atom within the radius, in file order.
+    let all = extract_pocket_around_ligand(s, "LIG", 5.0, DEFAULT_MAX_POCKET_RESIDUES)?
+    assert labels_of(all) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4", "A:VAL5", "A:ASN6", "A:ALA7"]
+    assert DEFAULT_MAX_POCKET_RESIDUES == 16
+
+    // Cut to three: the hydroxyls and the ring within 3.8 Å, though the leucine's carbon is
+    // nearer than two of them.
+    let three = extract_pocket_around_ligand(s, "LIG", 5.0, 3)?
+    assert labels_of(three) == ["A:TYR1", "A:SER3", "A:PHE4"]
+    // Then by distance: the leucine at 3.5, the valine at 4.2, the asparagine, whose nitrogen
+    // at 4.5 Å is too far to be a first-shell contact.
+    assert labels_of(extract_pocket_around_ligand(s, "LIG", 5.0, 4)?) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4"]
+    assert labels_of(extract_pocket_around_ligand(s, "LIG", 5.0, 5)?) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4", "A:VAL5"]
+    assert labels_of(extract_pocket_around_ligand(s, "LIG", 5.0, 6)?) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4", "A:VAL5", "A:ASN6"]
+    assert extract_pocket_around_ligand(s, "LIG", 5.0, 7)?.len() == 7
+
+    // Hydrogens measure nothing: the valine's at 3.2 Å does not bring it within 4.0 Å, and the
+    // ligand's, 3.9 Å from the alanine, does not bring that within 4.6 Å.
+    assert labels_of(extract_pocket_around_ligand(s, "LIG", 4.0, 16)?) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4"]
+    assert labels_of(extract_pocket_around_ligand(s, "LIG", 4.6, 16)?) == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4", "A:VAL5", "A:ASN6"]
+
+    // The cut is to 3 to 64 residues.
+    let few = try extract_pocket_around_ligand(s, "LIG", 5.0, 2)
+    assert few is .Err(e) && e.why.contains("3 to 64")
+    let many = try extract_pocket_around_ligand(s, "LIG", 5.0, 65)
+    assert many is .Err(e) && e.why.contains("3 to 64")
+    assert extract_pocket_around_ligand(s, "LIG", 5.0, 64)?.len() == 7
+}
+
+test "pocket: --max-pocket-residues reaches the query, the audit and the MCP tools" {
+    // The command line.
+    let plain = cli.parse<Cmd>(["query", "i.3dg", "-s", "q.pdb", "-l", "LIG"])?
+    assert plain is .Query { max_pocket_residues, .. } && max_pocket_residues == 16
+    let cut = cli.parse<Cmd>(["query", "i.3dg", "-s", "q.pdb", "-l", "LIG", "--max-pocket-residues", "12"])?
+    assert cut is .Query { max_pocket_residues, .. } && max_pocket_residues == 12
+    let audit = cli.parse<Cmd>(["audit-split", "--train", "train", "--test", "t", "--max-pocket-residues", "14"])?
+    assert audit is .AuditSplit { max_pocket_residues, .. } && max_pocket_residues == 14
+    let args = cli_query_args(.None, .Some("LIG"))
+    args.max_pocket_residues = 3
+    assert motif_source(args)? is .Ligand { max_residues, .. } && max_residues == 3
+
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/test")?
+        std.sys.Fs.write("/q/site.pdb", bytes_of(atoms_pdb(shell_atoms())))?
+        std.sys.Fs.write("/test/shell.pdb", bytes_of(atoms_pdb(shell_atoms())))?
+        std.sys.Fs.write("/db/copy.pdb", bytes_of(atoms_pdb(moved_atoms(shell_atoms(), fixed_motion()))))?
+        let _ = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
+
+        // The query is the first shell it was cut to.
+        let found = exec_query(args)?
+        assert labels_of(found.query.residues) == ["A:TYR1", "A:SER3", "A:PHE4"]
+        assert found.report.hits.len() == 1 && found.report.hits[0].matches.len() == 3
+        args.max_pocket_residues = 2
+        let refused = try exec_query(args)
+        assert refused is .Err(e) && e.why.contains("3 to 64")
+
+        // The audit cuts the pocket the same way, and says how large a site it audited.
+        let whole = exec_audit(AuditArgs { train: "/out/idx/pockets.3dg", test_dir: "/test", min_ligand_atoms: 4, min_matched: 4 })?
+        assert whole.audit.sites.len() == 1 && whole.audit.sites[0].residues.len() == 7 && whole.audit.sites[0].leaked
+        let shell = exec_audit(AuditArgs { train: "/out/idx/pockets.3dg", test_dir: "/test", min_ligand_atoms: 4, min_matched: 4, max_pocket_residues: 4 })?
+        assert shell.audit.sites.len() == 1 && shell.audit.sites[0].residues == ["A:TYR1", "A:LEU2", "A:SER3", "A:PHE4"]
+        assert shell.audit.sites[0].leaked && shell.audit.sites[0].matched == 4
+        let wrong = try exec_audit(AuditArgs { train: "/out/idx/pockets.3dg", test_dir: "/test", max_pocket_residues: 99 })
+        assert wrong is .Err(e) && e.why.contains("3 to 64")
+
+        // The MCP tools take the same cut.
+        let config = McpConfig { index: "/out/idx/pockets.3dg" }
+        let s = ready_mcp_session()?
+        let asked = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/q/site.pdb","ligand":"LIG","max_pocket_residues":3,"coverage":1.0}"#)?
+        assert asked.get_view("isError") is .None
+        assert asked.get("structuredContent")?.get("residues")?.len() == 3
+        let uncut = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/q/site.pdb","ligand":"LIG","coverage":1.0}"#)?
+        assert uncut.get("structuredContent")?.get("residues")?.len() == 7
+        let small = mcp_call(config, mut s, "search_ligand_pocket", r#"{"structure":"/q/site.pdb","ligand":"LIG","max_pocket_residues":2}"#)?
+        assert mcp_error_text(small)?.contains("3 to 64")
+        let audited = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/test","min_ligand_atoms":4,"min_matched":4,"max_pocket_residues":4}"#)?
+        assert audited.get_view("isError") is .None
+        let row = audited.get("structuredContent")?.get("sites")?.at(0)?
+        assert row.get("residues")?.len() == 4 && row.get("leaked")?.as_bool() == .Some(true)
+        let large = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/test","max_pocket_residues":65}"#)?
+        assert mcp_error_text(large)?.contains("3 to 64")
+    }
+}

@@ -1,0 +1,248 @@
+namespace grep3d
+
+// Hinged matches (`SearchOptions.flexible`): a site in two rigid pieces, and a rigid core with
+// one residue swung away on its stretch of chain.
+
+// ---- helpers --------------------------------------------------------------------------------
+
+/// A rotation by `deg` degrees about the x axis.
+priv fn turn_about_x(deg: f64) -> Mat3 {
+    let half = deg * std.f64.PI / 360.0
+    Mat3.from_quat(std.f64.cos(half), std.f64.sin(half), 0.0, 0.0)
+}
+
+/// The motion that turns by `deg` degrees about the line through `through` along x.
+priv fn hinge_motion(deg: f64, through: Vec3) -> Rigid {
+    let rot = turn_about_x(deg)
+    Rigid { rot, shift: through.sub(rot.apply(through)) }
+}
+
+/// A six-residue site of six amino acids in two lobes of three, about 12 Å apart: residues
+/// 1-3 near z = 0, residues 11-13 near z = 12.
+priv fn two_lobe_site() -> Vec<ResidueFrame> {
+    [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("ASP", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("SER", 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0)),
+        placed_frame("GLU", 11, Vec3.new(1.0, 1.0, 11.0), Vec3.new(1.0, 0.0, -1.0)),
+        placed_frame("LYS", 12, Vec3.new(6.0, 2.0, 12.0), Vec3.new(0.0, 1.0, -1.0)),
+        placed_frame("TYR", 13, Vec3.new(2.5, 6.5, 12.5), Vec3.new(1.0, -1.0, 0.0)),
+    ]
+}
+
+/// `site` with its last three residues carried by `motion`.
+priv fn with_second_lobe_moved(site: Vec<ResidueFrame>, motion: Rigid) -> Vec<ResidueFrame> {
+    [if i >= 3 { moved_frame(site[i], motion) } else { site[i].clone() } for i in 0..site.len()]
+}
+
+/// A triad and a leucine `seq_gap` residues down the chain from it, at `leu_at`, its side chain
+/// pointing at the triad when `inward` and away from it otherwise.
+priv fn tethered_site(leu_at: Vec3, seq_gap: i64, inward: bool) -> Vec<ResidueFrame> {
+    let centre = Vec3.new(8.5 / 3.0, 7.0 / 3.0, 1.0 / 3.0)
+    let towards = centre.sub(leu_at)
+    [
+        placed_frame("HIS", 1, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)),
+        placed_frame("ASP", 2, Vec3.new(6.5, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        placed_frame("SER", 3, Vec3.new(2.0, 7.0, 1.0), Vec3.new(1.0, 0.0, 0.0)),
+        placed_frame("LEU", 3 + seq_gap, leu_at, if inward { towards } else { towards.scale(-1.0) }),
+    ]
+}
+
+priv fn flexible_by_rmsd() -> SearchOptions {
+    let opts = by_rmsd()
+    opts.flexible = true
+    opts
+}
+
+// ---- two pieces -----------------------------------------------------------------------------
+
+test "flexible: a site whose second lobe has turned 35 degrees is found in two pieces, and only when asked" {
+    let site = two_lobe_site()
+    // The second lobe swings about a line some 15 Å away from it: about 9 Å of travel.
+    let hinge = hinge_motion(35.0, Vec3.new(0.0, 3.0, -3.0))
+    let bent = with_second_lobe_moved(site, hinge)
+    let image = build_index([
+        MotifQuery { id: "bent", residues: moved_pocket(bent, fixed_motion()) },
+        MotifQuery { id: "straight", residues: moved_pocket(site, fixed_motion()) },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let query = MotifQuery { id: "q", residues: site.clone() }
+
+    // As one rigid body the bent copy is far from the query: only the straight one is found.
+    let rigid = search(index, query, by_rmsd())?
+    assert rigid.hits.len() == 1 && rigid.hits[0].structure_id == "straight"
+    assert rigid.hits[0].match_mode == "rigid"
+
+    let report = search(index, query, flexible_by_rmsd())?
+    assert report.hits.len() == 2 && report.total_hits == 2
+    let at = first_hit_in(report, "bent")
+    assert at is .Some(_)
+    if at is .Some(i) {
+        let hit = report.hits[i]
+        assert hit.match_mode == "two_lobe"
+        assert hit.matches.len() == 6 && maps_onto_itself(hit)
+        // Each piece fits exactly under its own motion.
+        assert hit.rmsd < STORED_SLACK && hit.cacb_rmsd < STORED_SLACK
+        assert (hit.hinge_deg - 35.0).abs() < 0.5
+        // The point halfway between the lobes is 9.1 Å from the hinge line.
+        assert (hit.hinge_shift - 5.5).abs() < 0.2
+        // Every query residue is shown where its own piece puts it: on the residue it matched.
+        for m in hit.matches {
+            assert m.query_ca.dist(m.hit_ca) < STORED_SLACK && m.query_cb.dist(m.hit_cb) < STORED_SLACK
+        }
+        assert (hit.transform.rot.det() - 1.0).abs() < 1.0e-9
+    }
+    // The straight copy is still a rigid match: a hinge is only looked for where none is found.
+    let straight_at = first_hit_in(report, "straight")
+    assert straight_at is .Some(i) && report.hits[i].match_mode == "rigid" && report.hits[i].hinge_deg == 0.0
+
+    // The table and the JSON name the mode and the hinge.
+    let table = render_text(query, report, 0)
+    assert table.contains("two_lobe") && table.contains("deg")
+    let json = std.json.decode<ReportJson>(render_json(query, report, 0))?
+    let bent_json = for h in json.hits {
+        if h.structure == "bent" { break h.match_mode == "two_lobe" && (h.hinge_deg - 35.0).abs() < 0.5 && h.hinge_shift_A > 1.0 }
+    } else { false }
+    assert bent_json
+}
+
+test "flexible: a hinge costs: the same misfit in two pieces is the likelier accident" {
+    let site = two_lobe_site()
+    let bent = with_second_lobe_moved(site, hinge_motion(35.0, Vec3.new(0.0, 3.0, -3.0)))
+    let image = build_index([
+        MotifQuery { id: "bent", residues: bent },
+        MotifQuery { id: "straight", residues: site.clone() },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    // One residue of each lobe 0.3 Å out of place, so that neither copy fits exactly.
+    let off = nudged(nudged(site, 2, Vec3.new(0.3, 0.0, 0.0)), 5, Vec3.new(0.0, 0.3, 0.0))
+    let opts = SearchOptions.new()
+    opts.flexible = true
+    opts.calibration = .Fixed
+    let report = search(index, MotifQuery { id: "q", residues: off }, opts)?
+    assert report.hits.len() == 2
+    // By E-value the rigid match comes first: six of the fit's degrees of freedom went to the hinge.
+    assert report.hits[0].structure_id == "straight" && report.hits[0].match_mode == "rigid"
+    assert report.hits[1].structure_id == "bent" && report.hits[1].match_mode == "two_lobe"
+    assert report.hits[0].evalue > 0.0 && report.hits[0].evalue * 100.0 < report.hits[1].evalue
+    // A limit on the E-value between the two keeps the rigid one alone.
+    opts.max_evalue = report.hits[0].evalue * 10.0
+    let kept = search(index, MotifQuery { id: "q", residues: nudged(nudged(site, 2, Vec3.new(0.3, 0.0, 0.0)), 5, Vec3.new(0.0, 0.3, 0.0)) }, opts)?
+    assert kept.hits.len() == 1 && kept.total_hits == 1 && kept.hits[0].structure_id == "straight"
+}
+
+test "flexible: a lobe turned or moved too far is no hinge" {
+    let site = two_lobe_site()
+    let query = MotifQuery { id: "q", residues: site.clone() }
+    // 60 degrees about a line through the second lobe: little travel, too much of a turn.
+    let twisted = with_second_lobe_moved(site, hinge_motion(60.0, Vec3.new(0.0, 3.0, 12.0)))
+    // 20 degrees about a line 60 Å away: 20 Å of travel.
+    let carried = with_second_lobe_moved(site, hinge_motion(20.0, Vec3.new(0.0, 3.0, -48.0)))
+    // 20 degrees about a line through the second lobe: a hinge, as a control.
+    let turned = with_second_lobe_moved(site, hinge_motion(20.0, Vec3.new(0.0, 3.0, 26.0)))
+    let image = build_index([
+        MotifQuery { id: "carried", residues: carried },
+        MotifQuery { id: "turned", residues: turned },
+        MotifQuery { id: "twisted", residues: twisted },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    assert search(index, query, by_rmsd())?.hits.len() == 0
+    let report = search(index, query, flexible_by_rmsd())?
+    assert report.hits.len() == 1
+    assert report.hits[0].structure_id == "turned" && report.hits[0].match_mode == "two_lobe"
+    assert (report.hits[0].hinge_deg - 20.0).abs() < 0.5
+}
+
+test "flexible: two pieces are found wherever the hinge is and however the site lies" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let site = two_lobe_site()
+    // A turn of 25 to 35 degrees about a line 8 to 12 Å below the first lobe: far enough from
+    // every residue that no five of the six still pass for one rigid piece.
+    let deg = 25.0 + t.pick(11).to_f64()
+    let through = Vec3.new(0.0, 3.0, 0.0 - 8.0 - t.pick(5).to_f64())
+    let hinge = hinge_motion(deg, through)
+    // How far the turn carries the point halfway between the two lobes.
+    let halfway = Vec3.new((8.5 / 3.0 + 9.5 / 3.0) / 2.0, (7.0 / 3.0 + 9.5 / 3.0) / 2.0, (1.0 / 3.0 + 35.5 / 3.0) / 2.0)
+    let shift = halfway.dist(hinge.apply(halfway))
+    let bent = moved_pocket(with_second_lobe_moved(site, hinge), gen_rigid(mut t))
+    let decoy = gen_pocket(mut t, 9, 3)
+    let image = build_index([
+        MotifQuery { id: "bent", residues: bent },
+        MotifQuery { id: "decoy", residues: decoy },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let asked = shuffled_pocket(mut t, moved_pocket(site, gen_rigid(mut t)))
+    let query = MotifQuery { id: "q", residues: asked }
+    assert first_hit_in(search(index, query, by_rmsd())?, "bent") is .None
+    let report = search(index, query, flexible_by_rmsd())?
+    let at = first_hit_in(report, "bent")
+    assert at is .Some(_)
+    if at is .Some(i) {
+        let hit = report.hits[i]
+        assert hit.match_mode == "two_lobe" && hit.matches.len() == 6 && maps_onto_itself(hit)
+        assert hit.rmsd < STORED_SLACK
+        assert (hit.hinge_deg - deg).abs() < 0.5
+        assert (hit.hinge_shift - shift).abs() < 0.1 && shift <= HINGE_MAX_SHIFT
+        for m in hit.matches { assert m.query_ca.dist(m.hit_ca) < STORED_SLACK }
+    }
+    // The slow reference, which consults no key, finds the same hinge.
+    let slow = search_by(index, query, flexible_by_rmsd(), true)?
+    let slow_at = first_hit_in(slow, "bent")
+    assert slow_at is .Some(j) && slow.hits[j].match_mode == "two_lobe" && (slow.hits[j].hinge_deg - deg).abs() < 0.5
+}
+
+// ---- a core and one residue swung away -------------------------------------------------------
+
+test "flexible: a residue swung 6 Å away on its stretch of chain is found as a tethered match" {
+    let query = MotifQuery { id: "q", residues: tethered_site(Vec3.new(4.0, 3.0, 5.0), 5, true) }
+    // The leucine 6 Å further out, five residues down the chain from the serine.
+    let swung = tethered_site(Vec3.new(4.0, 3.0, 11.0), 5, true)
+    let image = build_index([MotifQuery { id: "swung", residues: moved_pocket(swung, fixed_motion()) }], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    assert search(index, query, by_rmsd())?.hits.len() == 0
+
+    let report = search(index, query, flexible_by_rmsd())?
+    assert report.hits.len() == 1
+    let hit = report.hits[0]
+    assert hit.match_mode == "tethered"
+    assert hit.matches.len() == 4 && maps_onto_itself(hit)
+    // The RMSD is the core's; the leucine is listed 6 Å from where the core puts it.
+    assert hit.rmsd < STORED_SLACK
+    assert (hit.hinge_shift - 6.0).abs() < STORED_SLACK
+    assert hit.matches[3].hit_label == "A:LEU8"
+    assert (hit.matches[3].query_ca.dist(hit.matches[3].hit_ca) - 6.0).abs() < STORED_SLACK
+    for i in 0..3 { assert hit.matches[i].query_ca.dist(hit.matches[i].hit_ca) < STORED_SLACK }
+    // Its side chain is turned by the few degrees between the two directions to the core.
+    assert hit.hinge_deg > 1.0 && hit.hinge_deg < 20.0
+    assert hit.evalue >= 0.0
+    let table = render_text(query, report, 0)
+    assert table.contains("tethered") && table.contains("6.0A/")
+}
+
+test "flexible: no tether across chains, past what the chain between can span, or with the side chain turned away" {
+    let query = MotifQuery { id: "q", residues: tethered_site(Vec3.new(4.0, 3.0, 5.0), 5, true) }
+    let far = Vec3.new(4.0, 3.0, 11.0)
+    // On another chain.
+    let other_chain = tethered_site(far, 5, true)
+    other_chain[3] = ResidueFrame { chain: "B", ..other_chain[3].clone() }
+    // One residue down the chain: 3.8 Å is all it could have moved.
+    let next_door = tethered_site(far, 1, true)
+    // Two residues down the chain: 7.6 Å, enough.
+    let two_down = tethered_site(far, 2, true)
+    // Pointing away from the core.
+    let outward = tethered_site(far, 5, false)
+    // 13 Å away: further than any hinge is allowed.
+    let too_far = tethered_site(Vec3.new(4.0, 3.0, 18.0), 9, true)
+    let image = build_index([
+        MotifQuery { id: "next_door", residues: next_door },
+        MotifQuery { id: "other_chain", residues: other_chain },
+        MotifQuery { id: "outward", residues: outward },
+        MotifQuery { id: "too_far", residues: too_far },
+        MotifQuery { id: "two_down", residues: two_down },
+    ], BuildOptions {})?
+    let index = IndexView.open(image.view_of())?
+    let report = search(index, query, flexible_by_rmsd())?
+    assert report.hits.len() == 1
+    assert report.hits[0].structure_id == "two_down" && report.hits[0].match_mode == "tethered"
+    assert report.hits[0].matches[3].hit_label == "A:LEU5"
+}

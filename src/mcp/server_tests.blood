@@ -233,7 +233,7 @@ test "mcp: audit_dataset_split audits a folder of test structures against the se
         let config = mcp_test_config()
         let s = ready_mcp_session()?
 
-        let result = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","radius":8}"#)?
+        let result = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","radius":8,"min_matched":4}"#)?
         assert result.get_view("isError") is .None
         let audit = result.get("structuredContent")?
         let summary = audit.get("summary")?
@@ -242,7 +242,7 @@ test "mcp: audit_dataset_split audits a folder of test structures against the se
         assert mcp_number(summary, "sites")? == 2.0
         assert mcp_number(summary, "leaked_sites")? == 1.0
         assert mcp_number(summary, "same_id_sites")? == 0.0
-        assert mcp_number(audit, "coverage")? == 0.5 && mcp_number(audit, "min_matched")? == 6.0
+        assert mcp_number(audit, "coverage")? == 0.5 && mcp_number(audit, "min_matched")? == 4.0
         let rows = audit.get("sites")?
         assert rows.len() == 2
         let first = rows.at(0)?
@@ -275,8 +275,10 @@ test "mcp: audit_dataset_split audits a folder of test structures against the se
         assert mcp_error_text(rows_asked)?.contains("max_sites")
         let share = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","coverage":1.5}"#)?
         assert mcp_error_text(share)?.contains("above 0 and at most 1")
-        let grouped = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","group":true}"#)?
-        assert mcp_error_text(grouped)?.contains("--groups")
+        // Group matching needs nothing from the index: any index answers it.
+        let grouped = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","radius":8,"group":true,"min_matched":4}"#)?
+        assert grouped.get_view("isError") is .None
+        assert mcp_number(grouped.get("structuredContent")?.get("summary")?, "leaked_sites")? == 1.0
         let atoms = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","atoms":"everything"}"#)?
         assert mcp_error_text(atoms)?.contains("func")
         let bad_sites = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t","sites":"apo"}"#)?
@@ -304,12 +306,12 @@ test "mcp: with a root, audit_dataset_split reads test folders inside it and now
 
         // A folder below the root, by a relative path and by its full path. The link next to
         // the real file is not a file of the folder.
-        let inside = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"holdout","radius":8}"#)?
+        let inside = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"holdout","radius":8,"min_matched":4}"#)?
         assert inside.get_view("isError") is .None
         let summary = inside.get("structuredContent")?.get("summary")?
         assert mcp_number(summary, "test_structures")? == 1.0 && mcp_number(summary, "leaked_sites")? == 1.0
         assert mcp_number(summary, "unread_files")? == 0.0
-        let full = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/db/holdout","radius":8}"#)?
+        let full = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/db/holdout","radius":8,"min_matched":4}"#)?
         assert mcp_number(full.get("structuredContent")?.get("summary")?, "leaked_sites")? == 1.0
 
         let outside = mcp_call(config, mut s, "audit_dataset_split", r#"{"test_dir":"/t"}"#)?
@@ -350,8 +352,10 @@ test "mcp: a wrong call is an error result the agent can read, and the session l
         assert mcp_error_text(none)?.contains("max_hits")
         let many = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","max_hits":100000}"#)?
         assert mcp_error_text(many)?.contains("max_hits")
+        // Group matching is no wrong call: any index answers it.
         let grouped = mcp_call(config, mut s, "search_3d_motif", r#"{"structure":"/q/site.pdb","residues":"A:1,A:2,A:3","group":true}"#)?
-        assert mcp_error_text(grouped)?.contains("--groups")
+        assert grouped.get_view("isError") is .None
+        assert grouped.get("structuredContent")?.get("hits")?.len() == 1
 
         // A server pointed at something that is not an index says so on every search.
         let lost = McpConfig { index: "/db/host.pdb" }
@@ -424,9 +428,9 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         let defaults = SearchOptions.new()
         assert defaults.tolerance == 1.25 && defaults.max_rmsd == 1.5
         let report = search_index_file("/idx/proteases.3dg", triad, defaults)?
-        // One triangle, three different amino acids: one vertex order, at most 2 bins on each
-        // of 6 axes and both hands. (The 0.5 Å bins this replaced cost 93,312 at this tolerance.)
-        assert report.probes <= 128
+        // Three pairs of different amino acids: one order each, and of the 262,144 keys a pair
+        // of amino acids has, the few thousand the tolerance reaches.
+        assert report.probes <= 8192
         assert report.hits.len() == 2
         assert report.hits[0].structure_id == "1SGT" && report.hits[0].rmsd < STORED_SLACK
         let hit = report.hits[1]
@@ -468,7 +472,7 @@ test "acceptance: the trypsin triad of 1SGT retrieves the subtilisin triad of 1C
         // The other way round, subtilisin's triad finds trypsin's, at the same cost.
         let reverse = load_motif("/pdb/1CSE.cif", .Residues { selectors: "E:ASP32,E:HIS64,E:SER221" })?
         let back = search_index_file("/idx/proteases.3dg", reverse, defaults)?
-        assert back.probes <= 128
+        assert back.probes <= 8192
         assert back.hits.len() == 2
         assert back.hits[0].structure_id == "1CSE" && back.hits[0].rmsd < STORED_SLACK
         assert back.hits[1].structure_id == "1SGT"

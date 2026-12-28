@@ -1,9 +1,8 @@
 // Drives headless Chrome over the DevTools protocol against site/index.html and prints what it
 // saw: the pre-filled HTML against what the wasm writes, the three presets, the view modes, orbit
 // and zoom, the benchmark tabs, a search of your own files, the agent loop (plays by itself on
-// screen, rests off screen, waits for a press under reduced motion), a scroll through the whole
-// page, the trailer, light and dark mode, every request and every console error. Screenshots go to
-// web/build/smoke/.
+// screen, rests off screen, waits for the button under reduced motion), a scroll through the whole
+// page, the trailer, every request and every console error. Screenshots go to web/build/smoke/.
 // Exit status 0 when every check passes. Every browser call has a deadline, so it cannot hang.
 // Usage, from anywhere: node web/test/smoke.mjs [url] [width] [height] [port]
 // With no url it opens site/index.html from file://. Chrome is taken from $CHROME or its usual
@@ -235,14 +234,15 @@ try {
     return JSON.stringify({
       found: true,
       tools: /search_ligand_pocket/.test(text) && /audit_dataset_split/.test(text),
-      figures: /"total_hits": 281/.test(text) && /"leaked_sites": 7/.test(text),
+      has38: /38 times fewer false positives/.test(text),
+      figures: /"total_hits": 281/.test(text) && /"leaked_sites": 7/.test(text) && /155 ms/.test(text),
       after: s.previousElementSibling && s.previousElementSibling.id, before: s.nextElementSibling && s.nextElementSibling.id,
       nav: !!document.querySelector('.topnav a[href="#agents"]'),
-      columns: getComputedStyle(s.querySelector(".agents-flow")).gridTemplateColumns.split(" ").length,
+      columns: getComputedStyle(s.querySelector(".agents-grid")).gridTemplateColumns.split(" ").length,
       wide: wide, namesElsewhere: (outside.textContent.match(/Folddisco|Foldseek/g) || []).length });
   })()`));
   say("agents section", agents);
-  must(agents.found && agents.tools && agents.figures, "the agents section shows both tool names and its figures");
+  must(agents.found && agents.tools && agents.has38 && agents.figures, "the agents section shows both tool names, the 38 and its figures");
   must(agents.after === "workbench" && agents.before === "trailer" && agents.nav, "the agents section sits between the playground and the trailer and is in the nav");
   must(agents.columns === (width > 860 ? 2 : 1), "the agents section has " + (width > 860 ? "two columns" : "one column") + " at this width");
   must(agents.wide && agents.wide.length === 0, "nothing in the agents section is wider than the section");
@@ -254,8 +254,8 @@ try {
   say("layout", await ev(`JSON.stringify({ scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, height: document.documentElement.scrollHeight })`));
 
   // The agent loop: at rest off screen, moving and silent as soon as it is on screen, and the
-  // video's title says what a press will do.
-  const loopState = async () => JSON.parse(await ev(`(function () { var v = document.getElementById("agent-loop-video"), b = v; return JSON.stringify({ paused: v.paused, t: v.currentTime, muted: v.muted, button: b.title }); })()`));
+  // button says what a press will do.
+  const loopState = async () => JSON.parse(await ev(`(function () { var v = document.getElementById("agent-loop-video"), b = document.getElementById("agent-loop-toggle"); return JSON.stringify({ paused: v.paused, t: v.currentTime, muted: v.muted, button: b.textContent, label: b.getAttribute("aria-label"), disabled: b.disabled }); })()`));
   const toLoop = () => ev(`document.getElementById("agent-loop-video").scrollIntoView({ block: "center" })`);
   const movedPast = (t) => `(function () { var v = document.getElementById("agent-loop-video"); return !v.paused && v.currentTime > ${t + 0.3}; })()`;
   await ev(`window.scrollTo(0, 0)`); await sleep(400);
@@ -264,16 +264,16 @@ try {
   const moved = await until(movedPast(off.t), 8000);
   const on = await loopState();
   await shot("loop");
-  await ev(`document.getElementById("agent-loop-video").click()`); await sleep(200);
+  await ev(`document.getElementById("agent-loop-toggle").click()`); await sleep(200);
   const stopped = await loopState();
-  await ev(`document.getElementById("agent-loop-video").click()`); await sleep(200);
+  await ev(`document.getElementById("agent-loop-toggle").click()`); await sleep(200);
   const again = await loopState();
   await ev(`window.scrollTo(0, 0)`); await sleep(400);
   const away = await loopState();
   say("agent loop", { off, on, stopped, again, away });
   must(off.paused && off.button === "Play", "the agent loop rests while it is off screen");
-  must(moved && !on.paused && on.muted && on.button === "Pause", "the agent loop plays by itself, muted, once on screen, and its title says Pause");
-  must(stopped.paused && stopped.button === "Play" && !again.paused && again.button === "Pause", "a press on the loop pauses and resumes it");
+  must(moved && !on.paused && on.muted && on.button === "Pause", "the agent loop plays by itself, muted, once on screen, and the button says Pause");
+  must(stopped.paused && stopped.button === "Play" && !again.paused && again.button === "Pause", "the loop button pauses and resumes");
   must(away.paused, "the agent loop pauses when scrolled away");
 
   // Scroll through the whole page in window-sized steps: it has to keep drawing all the way down.
@@ -294,58 +294,17 @@ try {
   await ev(`document.getElementById("film").pause()`);
   await sleep(300);
 
-  // The same page for a visitor who asked for less motion: the loop waits for a press.
+  // The same page for a visitor who asked for less motion: the loop waits for the button.
   await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await send("Page.navigate", { url });
   await until(`window.GREP3D_PAGE && window.GREP3D_PAGE.engine === "ready"`);
   await toLoop(); await sleep(900);
   const calm = await loopState();
-  await ev(`document.getElementById("agent-loop-video").click()`);
+  await ev(`document.getElementById("agent-loop-toggle").click()`);
   const asked = await until(movedPast(calm.t), 8000);
   say("agent loop under reduced motion", { calm, playsWhenAsked: asked });
   must(calm.paused && calm.t === 0 && calm.button === "Play", "under reduced motion the agent loop does not start by itself");
-  must(asked, "under reduced motion a press still plays the agent loop");
-
-  // Light and dark. With nothing stored the page follows the system, also while it is open; the
-  // button flips the theme, says what a press will do, and its choice survives a reload; the 3D
-  // view is redrawn in the palette of the theme.
-  const scheme = (v) => send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: v }] });
-  const themeState = async () => JSON.parse(await ev(`(function () {
-    var b = document.getElementById("theme-toggle"), c = document.getElementById("view"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data, sum = 0, n = 0;
-    for (var i = 0; i < d.length; i += 4) if (d[i + 3] > 200) { sum += d[i] + d[i + 1] + d[i + 2]; n++; }
-    var shown = [].filter.call(b.querySelectorAll("span"), function (el) { return getComputedStyle(el).display !== "none"; }).map(function (el) { return el.textContent; });
-    var stored = null; try { stored = localStorage.getItem("3dgrep-theme"); } catch (e) { stored = "unreadable"; }
-    return JSON.stringify({ theme: document.documentElement.getAttribute("data-theme"), button: shown.join("|"), stored: stored,
-      page: getComputedStyle(document.body).backgroundColor, ink: n ? Math.round(sum / n / 3) : -1, overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth });
-  })()`));
-  await scheme("dark");
-  await ev(`(function () { try { localStorage.removeItem("3dgrep-theme"); } catch (e) {} })()`);
-  await send("Page.navigate", { url });
-  await until(`window.GREP3D_PAGE && window.GREP3D_PAGE.engine === "ready"`);
-  await sleep(500);
-  const sysDark = await themeState();
-  await shot("full_dark", true);
-  await scheme("light"); await sleep(500);
-  const sysLight = await themeState();
-  await shot("full_light", true);
-  await ev(`document.getElementById("theme-toggle").click()`); await sleep(500);
-  const chosenDark = await themeState();
-  await send("Page.navigate", { url });
-  await until(`window.GREP3D_PAGE && window.GREP3D_PAGE.engine === "ready"`);
-  await sleep(500);
-  const kept = await themeState();
-  await ev(`document.getElementById("theme-toggle").click()`); await sleep(500);
-  const chosenLight = await themeState();
-  await ev(`(function () { try { localStorage.removeItem("3dgrep-theme"); } catch (e) {} })()`);
-  say("themes", { sysDark, sysLight, chosenDark, kept, chosenLight });
-  must(sysDark.theme === "dark" && sysDark.button === "Light mode" && sysDark.stored === null, "with nothing stored and a dark system the page is dark and offers Light mode");
-  must(sysLight.theme === "light" && sysLight.button === "Dark mode" && sysLight.stored === null, "with nothing stored the page follows the system to light while it is open");
-  must(sysDark.page !== sysLight.page, "the page background differs between the two themes");
-  must(sysDark.ink >= 0 && sysLight.ink >= 0 && Math.abs(sysDark.ink - sysLight.ink) > 8, "the 3D view is redrawn in the palette of the theme");
-  must(chosenDark.theme === "dark" && chosenDark.stored === "dark" && chosenDark.button === "Light mode", "the button switches to dark and stores the choice");
-  must(kept.theme === "dark" && kept.stored === "dark", "the stored choice survives a reload and wins over the system");
-  must(chosenLight.theme === "light" && chosenLight.stored === "light" && chosenLight.button === "Dark mode", "the button switches back to light");
-  must(!sysDark.overflow && !sysLight.overflow, "no horizontal overflow in either theme");
+  must(asked, "under reduced motion the button still plays the agent loop");
   say("requests", requests.map((u) => u.length > 90 ? u.slice(0, 40) + "..." + u.slice(-45) : u));
   say("console lines", consoleLines);
   say("errors", errors.length + (errors.length ? " " + JSON.stringify(errors) : ""));

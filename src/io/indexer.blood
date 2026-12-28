@@ -19,11 +19,11 @@
 /// residue table, one stretch of keys and one group of shards, however many structures there
 /// are. The index is the same, byte for byte, whichever way it was built.
 ///
-/// Shards are far from equal: with `--groups` every key falls in 84 of the 256, and on a
-/// proteome one such shard is gigabytes of keys. A shard is therefore never sorted in one piece
-/// once it is large. Its local keys are in order when their top 16 bits are, so the shard is
-/// cut into consecutive slices of that range, the slices are sorted and encoded side by side,
-/// and their images are laid end to end (`plan_slices`, `append_slice`). A shard that fits the
+/// Shards are far from equal: a shard is one pair of residue types, and on a proteome the
+/// commonest pair is gigabytes of keys. A shard is therefore never sorted in one piece once it
+/// is large. Its local keys are in order when their top 12 bits are, so the shard is cut into
+/// consecutive slices of that range, the slices are sorted and encoded side by side, and
+/// their pieces are laid end to end (`plan_slices`, `ShardBuilder.append`). A shard that fits the
 /// group it is read with is cut in memory; one that does not is cut from the runs, a group of
 /// slices at a time (`encode_in_slices`).
 namespace grep3d
@@ -35,6 +35,9 @@ pub struct IndexJob {
     pub path: str,
     pub data: Vec<u8>,
     pub opts: BuildOptions,
+    /// For one of several AlphaFold fragments of a protein, which one: the file is indexed as
+    /// that fragment's core and its surroundings (`trim_fragment`).
+    pub fragment: Option<FragmentPlace> = .None,
 }
 
 /// What a worker made of one file.
@@ -53,7 +56,11 @@ pub fn run_index_job(job: IndexJob) -> JobOutcome {
             if structure.residues.len() < 3 {
                 return .Skipped { path: job.path.clone(), why: "fewer than 3 amino-acid residues" }
             }
-            let hashed = try hash_structure(structure.id, structure.residues, job.opts)
+            let residues: Vec<ResidueFrame> = if job.fragment is .Some(place) { trim_fragment(structure.residues, place) } else { structure.residues.clone() }
+            if residues.len() < 3 {
+                return .Skipped { path: job.path.clone(), why: "fewer than 3 residues in the core of fragment ${if job.fragment is .Some(place) { place.number } else { 0 }}" }
+            }
+            let hashed = try hash_structure(structure.id, residues, job.opts)
             match move hashed {
                 .Err(e) => .Skipped { path: job.path.clone(), why: e.why },
                 .Ok(part) => {
@@ -69,8 +76,8 @@ pub fn run_index_job(job: IndexJob) -> JobOutcome {
 pub struct IndexStats {
     pub structures: u64,
     pub residues: u64,
-    /// Triangles hashed, before a structure's repeated keys were merged.
-    pub triplets: u64,
+    /// Residue pairs hashed, before a structure's repeated keys were merged.
+    pub pairs: u64,
     /// Distinct keys in the index.
     pub keys: u64,
     /// Entries in the posting lists: one per key and structure that has it.
@@ -78,6 +85,9 @@ pub struct IndexStats {
     /// Size of the index file in bytes, and of its three parts.
     pub bytes: u64,
     pub layout: IndexLayout,
+    /// How many of the structures are AlphaFold fragments of a protein modelled in several,
+    /// each indexed as its core and surroundings.
+    pub fragments: u64 = 0,
     /// One `path: reason` line per file that was left out.
     pub skipped: Vec<str>,
     /// Temporary runs of keys written to keep memory bounded; 0 when the index was built in memory.
@@ -93,7 +103,7 @@ pub struct IndexStats {
 /// How many files are read before the workers get them.
 pub const DEFAULT_BATCH_FILES: u64 = 256
 /// Keys held in memory before a build starts writing temporary runs: 512 MiB of them.
-pub const DEFAULT_SPILL_KEYS: u64 = 67_108_864
+pub const DEFAULT_SPILL_KEYS: u64 = 134_217_728
 /// Bytes of spilled keys read back and encoded at once: 512 MiB.
 pub const DEFAULT_GROUP_BYTES: u64 = 536_870_912
 
@@ -103,21 +113,22 @@ pub struct BuildLimits {
     /// How many files are read before the workers get them: bounds the file bytes held at once.
     /// Never fewer than one.
     pub batch_files: u64 = DEFAULT_BATCH_FILES,
-    /// How many keys (8 bytes each, one per structure that holds the key) may wait in memory.
+    /// How many keys (4 bytes each, one per structure that holds the key) may wait in memory.
     /// When a batch of files takes the count past this and more files follow, the waiting keys
     /// go to a temporary run. A build that never gets there never writes a temporary file.
     pub spill_keys: u64 = DEFAULT_SPILL_KEYS,
     /// How many bytes of spilled keys are read back and encoded at once: the shards are taken
     /// in order, as many at a time as fit in this. A shard that alone is larger is read a part
     /// of its key range at a time, so this bounds the keys in memory whatever the shards hold
-    /// (short of more keys than this sharing their top 16 bits).
+    /// (short of more keys than this sharing their top 12 bits). A key read back is 8 bytes: it
+    /// carries the structure that holds it.
     pub group_bytes: u64 = DEFAULT_GROUP_BYTES,
 }
 
 /// The limits of a build that may hold `mib` MiB of keys in memory, and reads spilled keys back
 /// as many at a time: what `3dgrep index --key-memory` asks for.
 pub fn BuildLimits.for_key_memory(mib: u64) -> BuildLimits {
-    BuildLimits { spill_keys: mib * 131_072, group_bytes: mib * 1_048_576 }
+    BuildLimits { spill_keys: mib * 262_144, group_bytes: mib * 1_048_576 }
 }
 
 /// Indexes every structure file inside `dir` and the folders below it, and writes the index to
@@ -171,7 +182,13 @@ priv fn index_files(dir: str, out: str, opts: BuildOptions, limits: BuildLimits,
     let started = std.sys.Clock.now()
     let paths = list_structure_files(dir)?
     let ids = structure_ids_below(dir, paths)
-    let stats = IndexStats { structures: 0, residues: 0, triplets: 0, keys: 0, postings: 0, bytes: 0, layout: IndexLayout { residue_table: 0, directory: 0, postings: 0 }, skipped: [], runs: 0, elapsed_ns: 0, hash_ns: 0, shard_ns: 0, write_ns: 0 }
+    // Which files are fragments of a protein modelled in several, and which fragment each is.
+    let places = fragment_places(ids)
+    let cut: Map<str, bool> = Map.new()
+    for i in 0..ids.len() {
+        if places[i] is .Some(_) { cut.insert(ids[i].clone(), true) }
+    }
+    let stats = IndexStats { structures: 0, residues: 0, pairs: 0, keys: 0, postings: 0, bytes: 0, layout: IndexLayout { residue_table: 0, directory: 0, postings: 0 }, skipped: [], runs: 0, elapsed_ns: 0, hash_ns: 0, shard_ns: 0, write_ns: 0 }
 
     // Phase 1: one structure per file, files in parallel, a worker per file as it comes free.
     // `parts` is in the order the files were hashed in until it is sorted below.
@@ -187,7 +204,7 @@ priv fn index_files(dir: str, out: str, opts: BuildOptions, limits: BuildLimits,
         for i in next..end {
             let read = try read_file(paths[i])
             match read {
-                .Ok(data) => jobs.push(IndexJob { id: ids[i].clone(), path: paths[i].clone(), data, opts }),
+                .Ok(data) => jobs.push(IndexJob { id: ids[i].clone(), path: paths[i].clone(), data, opts, fragment: places[i] }),
                 .Err(e) => stats.skipped.push("${e.path}: ${e.why}"),
             }
         }
@@ -196,8 +213,9 @@ priv fn index_files(dir: str, out: str, opts: BuildOptions, limits: BuildLimits,
             match move outcome {
                 .Hashed { part } => {
                     stats.structures += 1
+                    if cut.lookup(part.id) is .Some(_) { stats.fragments += 1 }
                     stats.residues += part.residue_count()
-                    stats.triplets += part.triplets
+                    stats.pairs += part.pairs
                     held_keys += part.keys.len()
                     parts.push(part)
                 },
@@ -274,23 +292,22 @@ priv fn index_files(dir: str, out: str, opts: BuildOptions, limits: BuildLimits,
 
 /// What a spilled build has written of the key shards so far.
 priv struct ShardsWritten {
-    sizes: Vec<ShardSize>,
+    sizes: Vec<u64>,
     keys: u64,
     postings: u64,
     bytes: u64,
+    /// How many of `bytes` are key directories.
+    directory: u64,
 }
 
 /// Appends one finished shard to the index being written and counts it.
-priv fn put_shard(fd: std.os.Fd, directory: [u8], postings: [u8], listed: u64, mut done: ShardsWritten) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
-    if postings.len > MAX_SHARD_POSTINGS {
-        fail IndexError { why: "one key shard holds more than 4 GiB of postings" }
-    }
-    std.sys.Fs.write_all(fd, directory)?
-    std.sys.Fs.write_all(fd, postings)?
-    done.sizes.push(ShardSize { directory: directory.len, postings: postings.len })
-    done.keys += directory.len / 8
-    done.postings += listed
-    done.bytes += directory.len + postings.len
+priv fn put_shard(fd: std.os.Fd, shard: ShardImage, mut done: ShardsWritten) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, shard.bytes)?
+    done.sizes.push(shard.bytes.len())
+    done.keys += shard.keys
+    done.postings += shard.listed
+    done.bytes += shard.bytes.len()
+    done.directory += shard.directory
 }
 
 /// How many bytes of keys the runs hold for shard `shard`.
@@ -317,9 +334,8 @@ priv fn BuildLimits.slice_keys(l: BuildLimits) -> u64 {
 /// Encodes a shard whose keys do not fit `limits.group_bytes`: the keys are counted by where
 /// they fall in the shard, cut into consecutive slices of the key range, and the slices that
 /// fit the limit together are picked out of the runs, encoded side by side and laid after the
-/// ones before. The runs are read once to count and once per group of slices. The shard lands
-/// in `directory` and `postings`; returns how many structure numbers its posting lists hold.
-priv fn encode_in_slices(runs: [KeyRun], shard: u64, number_of: [u32], limits: BuildLimits, mut directory: std.bytes.Bytes, mut postings: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError, IndexError } {
+/// ones before. The runs are read once to count and once per group of slices.
+priv fn encode_in_slices(runs: [KeyRun], shard: u64, number_of: [u32], limits: BuildLimits) -> ShardImage needs { std.sys.Fs, std.tasks.Tasks } fails { StoreError, IndexError } {
     let counts: Vec<u64> = Vec.filled<u64>(SLICE_BUCKETS, 0)
     for run in runs {
         let len = run.shard_bytes(shard)
@@ -334,7 +350,7 @@ priv fn encode_in_slices(runs: [KeyRun], shard: u64, number_of: [u32], limits: B
     }
     let ends = plan_slices(counts, limits.slice_keys())
 
-    let listed: u64 = 0
+    let builder = ShardBuilder.new()
     let slice: u64 = 0
     while slice < ends.len() {
         // The next slices whose keys fit the limit together, and at least one.
@@ -361,14 +377,11 @@ priv fn encode_in_slices(runs: [KeyRun], shard: u64, number_of: [u32], limits: B
         for image in move images {
             match move image {
                 .Err(e) => fail e,
-                .Ok(made) => {
-                    listed += made.listed
-                    append_slice(mut directory, mut postings, made)
-                },
+                .Ok(made) => builder.append(made),
             }
         }
     }
-    listed
+    builder.finish()
 }
 
 /// Phases 2 and 3 of a spilled build: writes the index of `parts` (in `sort_parts` order) to
@@ -382,19 +395,16 @@ priv fn write_spilled(path: str, parts: [HashedStructure], runs: [KeyRun], numbe
     let head = assemble_head(parts)?
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
-    let unknown: Vec<ShardSize> = Vec.filled<ShardSize>(KEY_SHARDS, ShardSize { directory: 0, postings: 0 })
+    let unknown: Vec<u64> = Vec.filled<u64>(KEY_SHARDS, 0)
     std.sys.Fs.write_all(fd, head.header(opts, 0, 0, 0).view_of())?
     std.sys.Fs.write_all(fd, head.body.view_of())?
     std.sys.Fs.write_all(fd, shard_table(head.off_keys(), unknown).view_of())?
 
-    let done = ShardsWritten { sizes: [], keys: 0, postings: 0, bytes: 0 }
+    let done = ShardsWritten { sizes: [], keys: 0, postings: 0, bytes: 0, directory: 0 }
     let shard: u64 = 0
     while shard < KEY_SHARDS {
         if spilled_bytes(runs, shard) > limits.group_bytes {
-            let directory = std.bytes.Bytes.new()
-            let postings = std.bytes.Bytes.new()
-            let listed = encode_in_slices(runs, shard, number_of, limits, mut directory, mut postings)?
-            put_shard(fd, directory.view_of(), postings.view_of(), listed, mut done)?
+            put_shard(fd, encode_in_slices(runs, shard, number_of, limits)?, mut done)?
             shard += 1
             continue
         }
@@ -425,29 +435,19 @@ priv fn write_spilled(path: str, parts: [HashedStructure], runs: [KeyRun], numbe
             pieces_of.push(pieces.len() - before)
         }
         let images = std.tasks.par_map_dynamic(pieces, 1) { keys => encode_spilled(keys, number_of) }
-        // The images come back in the order of the pieces: shard by shard, slices in key order.
+        // The pieces come back in the order they went out: shard by shard, slices in key order.
         let which: u64 = 0
         let taken: u64 = 0
-        let listed: u64 = 0
-        let directory = std.bytes.Bytes.new()
-        let postings = std.bytes.Bytes.new()
+        let builder = ShardBuilder.new()
         for image in move images {
             match move image {
                 .Err(e) => fail e,
                 .Ok(made) => {
-                    if pieces_of[which] == 1 {
-                        put_shard(fd, made.directory, made.postings, made.listed, mut done)?
-                        which += 1
-                        continue
-                    }
-                    listed += made.listed
-                    append_slice(mut directory, mut postings, made)
+                    builder.append(made)
                     taken += 1
                     if taken == pieces_of[which] {
-                        put_shard(fd, directory.view_of(), postings.view_of(), listed, mut done)?
-                        directory.clear()
-                        postings.clear()
-                        listed = 0
+                        put_shard(fd, builder.finish(), mut done)?
+                        builder = ShardBuilder.new()
                         taken = 0
                         which += 1
                     }
@@ -460,5 +460,5 @@ priv fn write_spilled(path: str, parts: [HashedStructure], runs: [KeyRun], numbe
     stats.keys = done.keys
     stats.postings = done.postings
     stats.bytes = head.off_keys() + done.bytes
-    stats.layout = IndexLayout { residue_table: head.body.len(), directory: SHARD_TABLE_BYTES + done.keys * 8, postings: done.bytes - done.keys * 8 }
+    stats.layout = IndexLayout { residue_table: head.body.len(), directory: SHARD_TABLE_BYTES + done.directory, postings: done.bytes - done.directory }
 }

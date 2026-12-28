@@ -1,0 +1,191 @@
+namespace grep3d
+
+// Proteins modelled in overlapping AlphaFold fragments: cores, padding, the protein's numbering.
+
+/// A chain along x, one residue every 3.8 Å, numbered `first..=last` and placed by number, so
+/// that the same residue of a protein is at the same place in every fragment that holds it.
+/// `skip` numbers are left out.
+priv fn line_residues(first: i64, last: i64, skip: [i64]) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for g in first..(last + 1) {
+        let left_out = for k in skip { if k == g { break true } } else { false }
+        if left_out { continue }
+        out.push(placed_frame("ALA", g, Vec3.new(3.8 * g.to_f64(), 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)))
+    }
+    out
+}
+
+/// `fixed_site("SER")` as residues 798, 799, 802 and 803 of a long protein, 40 Å off its chain.
+priv fn long_site() -> Vec<ResidueFrame> {
+    let numbers: [i64; 4] = [798, 799, 802, 803]
+    let site = fixed_site("SER")
+    let base = Vec3.new(3.8 * 800.0, 40.0, 0.0)
+    let out: Vec<ResidueFrame> = []
+    for i in 0..4 {
+        let r = site[i]
+        out.push(ResidueFrame { res_seq: numbers[i], n: r.n.add(base), ca: r.ca.add(base), c: r.c.add(base), o: r.o.add(base), cb: r.cb.add(base), ..r.clone() })
+    }
+    out
+}
+
+/// Residues `first..=last` of an 1,800-residue protein with the site of `long_site`, in order
+/// of residue number.
+priv fn long_protein(first: i64, last: i64) -> Vec<ResidueFrame> {
+    let out = line_residues(first, last, [798, 799, 802, 803])
+    for r in long_site() {
+        if r.res_seq >= first && r.res_seq <= last { out.push(r.clone()) }
+    }
+    out.sort_by { a, b => a.res_seq.cmp(b.res_seq) }
+    out
+}
+
+/// Fragment `number` of the protein as its file has it: 1,400 residues numbered from 1.
+priv fn fragment_file(number: i64) -> str {
+    let shift = FRAGMENT_STEP * (number - 1)
+    let whole = long_protein(shift + 1, shift + 1400)
+    pdb_text([ResidueFrame { res_seq: r.res_seq - shift, ..r.clone() } for r in whole])
+}
+
+priv fn numbers_of(residues: [ResidueFrame]) -> Vec<i64> { [r.res_seq for r in residues] }
+
+test "fragments: an AlphaFold id names its protein and fragment, and a protein of several gives each its place" {
+    assert fragment_of("AF-Q8WZ42-F12-model_v4") is .Some(f) && f.accession == "Q8WZ42" && f.number == 12
+    assert fragment_of("long/AF-Q8WZ42-F2-model_v4") is .Some(f) && f.accession == "Q8WZ42" && f.number == 2
+    assert fragment_of("AF-A0A024R1R8-F1") is .Some(f) && f.accession == "A0A024R1R8" && f.number == 1
+    assert fragment_of("AF-Q8WZ42-model_v4") is .None
+    assert fragment_of("AF-Q8WZ42-Fx-model_v4") is .None
+    assert fragment_of("AF-Q8WZ42-F-model_v4") is .None
+    assert fragment_of("AF-Q8WZ42-F0-model_v4") is .None
+    assert fragment_of("AF--F1-model_v4") is .None
+    assert fragment_of("1abc") is .None && fragment_of("") is .None
+
+    let ids: Vec<str> = ["AF-P1-F1-model_v4", "1abc", "AF-P2-F2-model_v4", "AF-P2-F1-model_v4", "AF-P2-F3-model_v4", "AF-P3-F2-model_v4"]
+    let places = fragment_places(ids)
+    assert places.len() == 6
+    // A protein with one model, and a file that is no AlphaFold model: untouched.
+    assert places[0] is .None && places[1] is .None
+    assert places[2] is .Some(p) && p.number == 2 && p.of == 3
+    assert places[3] is .Some(p) && p.number == 1 && p.of == 3
+    assert places[4] is .Some(p) && p.number == 3 && p.of == 3
+    // A second fragment met alone is still a second fragment: numbered as one, and its core
+    // runs to its end.
+    assert places[5] is .Some(p) && p.number == 2 && p.of == 2
+
+    let first = FragmentPlace { number: 1, of: 3 }
+    assert first.shift() == 0 && first.core_from() == 1 && first.core_to() == .Some(800)
+    let middle = FragmentPlace { number: 2, of: 3 }
+    assert middle.shift() == 200 && middle.core_from() == 601 && middle.core_to() == .Some(800)
+    let last = FragmentPlace { number: 3, of: 3 }
+    assert last.shift() == 400 && last.core_from() == 601 && last.core_to() is .None
+}
+
+test "fragments: the cores of a protein's fragments hold every residue once" (seed: u64, mut t: std.Tape) {
+    // A protein of `count` windows of 1,400 that start every 200; the last ends with the protein.
+    let count = t.uint_span(2, 40)
+    let tail = t.uint_span(1201, 1400).to_i64()
+    let length = FRAGMENT_STEP * (count.to_i64() - 1) + tail
+    let held: Vec<u8> = Vec.filled<u8>(length.to_u64() + 1, 0)
+    for n in 1..(count + 1) {
+        let place = FragmentPlace { number: n, of: count }
+        let size: i64 = if n == count { tail } else { 1400 }
+        let to = if place.core_to() is .Some(last) { last } else { size }
+        assert place.core_from() >= 1 && to <= size
+        // Never closer than 600 residues to an end of its window that is not an end of the protein.
+        if n > 1 { assert place.core_from() > 600 }
+        if n < count { assert size - to >= 600 }
+        for local in place.core_from()..(to + 1) {
+            held[(local + place.shift()).to_u64()] += 1
+        }
+    }
+    for g in 1..(length.to_u64() + 1) { assert held[g] == 1 }
+}
+
+test "fragments: a fragment is cut to its core and what lies within 18 Å of it, numbered as the protein" {
+    // Four residues of a straight chain are within 18 Å of the core's end, the fifth is not.
+    let window = line_residues(1, 1400, [])
+    let first = trim_fragment(window, FragmentPlace { number: 1, of: 3 })
+    assert first.len() == 804 && first[0].res_seq == 1 && first[803].res_seq == 804
+    let middle = trim_fragment(window, FragmentPlace { number: 2, of: 3 })
+    assert middle.len() == 208 && middle[0].res_seq == 797 && middle[207].res_seq == 1004
+    let last = trim_fragment(window, FragmentPlace { number: 3, of: 3 })
+    assert last.len() == 804 && last[0].res_seq == 997 && last[803].res_seq == 1800
+    // The residues are otherwise what they were.
+    assert middle[0].ca == window[596].ca && middle[0].cb == window[596].cb && middle[0].aa == window[596].aa
+
+    // What the sequence puts far away and the fold brings back is kept: residue 1300, 10 Å
+    // from residue 700 of the core, and nothing of its neighbours on the chain.
+    let folded: Vec<ResidueFrame> = [if r.res_seq == 1300 { placed_frame("ALA", 1300, Vec3.new(3.8 * 700.0, 10.0, 0.0), Vec3.new(0.0, 0.0, 1.0)) } else { r.clone() } for r in window]
+    let kept = numbers_of(trim_fragment(folded, FragmentPlace { number: 2, of: 3 }))
+    assert kept.len() == 209 && kept.contains(1500) && !kept.contains(1499) && !kept.contains(1501)
+    // Exactly 18 Å is within reach, a little more is not.
+    let at_edge: Vec<ResidueFrame> = [if r.res_seq == 1300 { placed_frame("ALA", 1300, Vec3.new(3.8 * 700.0, 18.0, 0.0), Vec3.new(0.0, 0.0, 1.0)) } else { r.clone() } for r in window]
+    assert numbers_of(trim_fragment(at_edge, FragmentPlace { number: 2, of: 3 })).contains(1500)
+    let past: Vec<ResidueFrame> = [if r.res_seq == 1300 { placed_frame("ALA", 1300, Vec3.new(3.8 * 700.0, 18.05, 0.0), Vec3.new(0.0, 0.0, 1.0)) } else { r.clone() } for r in window]
+    assert !numbers_of(trim_fragment(past, FragmentPlace { number: 2, of: 3 })).contains(1500)
+
+    // A site across the border of two cores is whole in both fragments, under the same numbers.
+    let one = structure_of("AF-P11111-F1-model_v4", fragment_file(1))?
+    let two = structure_of("AF-P11111-F2-model_v4", fragment_file(2))?
+    assert one.residues.len() == 1400 && two.residues.len() == 1400 && two.residues[597].res_name == "HIS"
+    let in_one = labels_of(trim_fragment(one.residues, FragmentPlace { number: 1, of: 3 }))
+    let in_two = labels_of(trim_fragment(two.residues, FragmentPlace { number: 2, of: 3 }))
+    for label in ["A:HIS798", "A:ASP799", "A:SER802", "A:LEU803"] {
+        assert in_one.contains(label) && in_two.contains(label)
+    }
+    // The third fragment's core starts 200 residues on: the site is not its to report.
+    let three = structure_of("AF-P11111-F3-model_v4", fragment_file(3))?
+    assert !labels_of(trim_fragment(three.residues, FragmentPlace { number: 3, of: 3 })).contains("A:HIS798")
+
+    // A file read back for its atoms is numbered the same way.
+    let read = fragment_numbered(move two, "AF-P11111-F2-model_v4")
+    assert read.residues[597].label() == "A:HIS798" && read.atoms[0].res_seq == 201
+    let untouched = fragment_numbered(move one, "AF-P11111-F1-model_v4")
+    assert untouched.residues[0].res_seq == 1 && untouched.atoms[0].res_seq == 1
+    let plain = fragment_numbered(structure_of("1abc", pdb_text(fixed_site("SER")))?, "1abc")
+    assert plain.residues[0].res_seq == 1
+}
+
+test "fragments: a long protein's fragments are indexed by their cores and its site is found once, by the protein's numbering" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/q")?
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.make_dir_all("/late")?
+        std.sys.Fs.write("/q/site.pdb", bytes_of(pdb_text(fixed_site("SER"))))?
+        for n in 1..4 {
+            std.sys.Fs.write("/db/AF-P11111-F$n-model_v4.pdb", bytes_of(fragment_file(n.to_i64())))?
+            if n > 1 { std.sys.Fs.write("/late/AF-P11111-F$n-model_v4.pdb", bytes_of(fragment_file(n.to_i64())))? }
+        }
+        // A protein with one model and a structure that is no model: both as they are.
+        std.sys.Fs.write("/db/AF-P22222-F1-model_v4.pdb", bytes_of(pdb_text(renumbered(moved_pocket(fixed_site("SER"), fixed_motion()), 1000))))?
+        std.sys.Fs.write("/db/plain.pdb", bytes_of(pdb_text(renumbered(fixed_site("SER"), 700))))?
+
+        let built = exec_index("/db", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
+        // 804 + 208 + 804 residues of the three fragments' 4,200, and two sites of four.
+        assert built.contains("indexed 5 structures (1824 residues")
+        assert built.contains("3 of the structures are AlphaFold fragments")
+
+        let args = cli_query_args(.Some("A:1,A:2,A:3,A:4"), .None)
+        args.sort = .Rmsd
+        args.calibration = .Fixed
+        let found = exec_query(args)?
+        // Once in the long protein, though two of its fragments hold the site.
+        assert found.report.total_hits == 3 && found.report.hits.len() == 3
+        let ids: Vec<str> = [h.structure_id.clone() for h in found.report.hits]
+        ids.sort()
+        assert ids == ["AF-P11111-F1-model_v4", "AF-P22222-F1-model_v4", "plain"]
+        for h in found.report.hits {
+            assert h.matches.len() == 4 && h.rmsd < STORED_SLACK
+            let labels: Vec<str> = [m.hit_label.clone() for m in h.matches]
+            if h.structure_id == "AF-P11111-F1-model_v4" { assert labels == ["A:HIS798", "A:ASP799", "A:SER802", "A:LEU803"] }
+            if h.structure_id == "AF-P22222-F1-model_v4" { assert labels == ["A:HIS1001", "A:ASP1002", "A:SER1003", "A:LEU1004"] }
+            if h.structure_id == "plain" { assert labels == ["A:HIS701", "A:ASP702", "A:SER703", "A:LEU704"] }
+        }
+
+        // Without the first fragment the second reports the site, under the same numbers.
+        let late = exec_index("/late", "/out/idx/pockets.3dg", BuildOptions {}, BuildLimits {})?
+        assert late.contains("indexed 2 structures (1012 residues") && late.contains("2 of the structures are AlphaFold fragments")
+        let again = exec_query(args)?
+        assert again.report.total_hits == 1 && again.report.hits[0].structure_id == "AF-P11111-F2-model_v4"
+        assert [m.hit_label.clone() for m in again.report.hits[0].matches] == ["A:HIS798", "A:ASP799", "A:SER802", "A:LEU803"]
+    }
+}

@@ -47,9 +47,6 @@ pub struct AuditRun {
 /// Checks `plan` against the index it will be searched in, before any file is read: a wrong
 /// option is one error, not one per site.
 priv fn check_audit_plan(index: IndexView, plan: AuditPlan) fails { QueryError } {
-    if plan.search.mode is .Group && !index.groups {
-        fail QueryError { why: "matching by physicochemical group needs a training index built with --groups" }
-    }
     if !(plan.search.coverage > 0.0) || plan.search.coverage > 1.0 {
         fail QueryError { why: "the share of a site that must match is above 0 and at most 1" }
     }
@@ -58,6 +55,9 @@ priv fn check_audit_plan(index: IndexView, plan: AuditPlan) fails { QueryError }
     }
     if PocketRadius.check(plan.radius) is .None {
         fail QueryError { why: "radius must be above 0 and at most 30 Å" }
+    }
+    if plan.max_pocket_residues < MIN_POCKET_RESIDUES || plan.max_pocket_residues > MAX_POCKET_RESIDUES {
+        fail QueryError { why: "a pocket is cut to $MIN_POCKET_RESIDUES to $MAX_POCKET_RESIDUES residues, not to ${plan.max_pocket_residues}" }
     }
     if plan.min_residues < 3 {
         fail QueryError { why: "a site has at least 3 residues" }

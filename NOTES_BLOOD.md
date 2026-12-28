@@ -711,3 +711,278 @@ pass of Milestone 10 now writes to `bench/tmp/`). `bench/HUMAN_PROTEOME.md` is f
   same-class training complex, 0.0 % of fold-disjoint ones; the predictor gap between leaked
   and disjoint test complexes is +26 points pooled and about zero inside a class (46 leaked
   test complexes in all).
+
+## v2 (`3DGIDX05`): pair keys, Elias-Fano postings, hinges, E-values, metals, long chains
+
+Task text: `../dev_notes/TASK_V2_PAPER.md`. Numbers: `bench/PAPER_BENCHMARK.md`. The v0.1
+reports (`bench/HUMAN_PROTEOME.md`, `bench/SPLIT_LEAKAGE.md`, `bench/FOLDDISCO_COMPARISON.md`,
+this file as it stood) are frozen in `bench/archive_v01/`. The v0.1 engine is not in `src/`
+any more (`geom_hash.blood` and the `3DGIDX04` reader are gone); the benchmark compares against
+its frozen binary, `bench/bin/3dgrep_m10`. A v2 binary does not read a `3DGIDX04` file and
+says so.
+
+### Pair keys (`src/core/pair_key.blood`)
+
+- A residue is two points, its CA and its functional tip F (CB where there is no tip, the ion
+  itself for a metal). Every unordered pair with tips within 15 Å or CA atoms within 16 Å
+  (`PairWindow`, `--max-tip-dist`, `--max-dist`) gets one 26-bit key: 8 bits pair id (the
+  shard), 5 bits d(F,F) in 32 uneven bins, 3 bits d(CA,CA) in 2 Å bins, 3 + 3 bits for the two
+  cone cosines, 4 bits for the dihedral CA_u, F_u, F_v, CA_v. The layout table is the file's
+  header comment.
+- No N, C or O enters a key. That is the point: v0.1 triangles carried backbone direction,
+  and two convergent sites on unrelated folds disagree on exactly that.
+- Pair ids: 0..209 two amino acids, 210..251 an amino acid beside a metal (six metals times
+  seven partner classes, `metal_partner`: histidine and cysteine each their own class, the
+  other amino acids by physicochemical group), 252 two metals, 253..255 pairs with a residue
+  of unknown type.
+- Order inside a pair: lower type code first; two residues of one type by cone cosine. A
+  query pair of one type whose cosines are within the lookup slack is looked up in both
+  orders (`pair_lookups`, `tied`).
+- The dihedral reads the same from either end and flips sign in a mirror image. It is the one
+  field that tells a site from its reflection, and what makes mirror-image queries usable as
+  decoys. Where either CA lies within 10.4° of the F-F axis (`TAU_MIN_SIN = 0.18`), and for
+  any pair with a metal, the field holds `TAU_GUARD`, the bin that starts at τ = 0. A query
+  pair near the guard is looked up under the guard bin and under its measured bins.
+- Property tests (`pair_key_tests.blood`, 200 seeds): τ_uv = τ_vu, keys unchanged by a random
+  rigid motion, τ negated by a reflection, every stored pair found again by the probe of its
+  own key, and the probe of a pair moved by less than the slack still admits the stored key.
+- A key is a bucket, not the test. `pair_probe` lists every bucket a stored pair could fall in
+  when atoms sit up to a slack from the query's: the CA-CA slack is `--tolerance` (1.25 Å),
+  the tip-tip slack 0.6 of it, the slack behind the angles 0.4 of it (`FF_SLACK_SHARE`,
+  `ANGLE_SLACK_SHARE`; tips move less than backbones). Both shares were set on the 1SGT/1CSE
+  pair and the Tier 2 development templates and not touched afterwards.
+
+### Index image (`src/core/index.blood`, `src/core/elias_fano.blood`, `src/io/indexer.blood`)
+
+- One file, read through `mmap_ro_os`: header (192 bytes), structure rows, chain runs, odd
+  residue names, coordinate blocks, residue rows, strings, background, 257 shard offsets, 256
+  shards. The layout table is the header comment of `index.blood`.
+- A posting list is the ascending structure ids that hold a key at least once. The count of
+  pairs per structure is not stored: stage 1 needs "is it there", and stage 2 recomputes the
+  keys of a candidate from its stored coordinates. That is the main saving against
+  `3DGIDX04`, which stored one entry per triangle.
+- Elias-Fano (`elias_fano.blood`): `l = floor(log2(universe / count))` low bits packed, the
+  high parts as a unary bit vector. `EfCursor.next_geq` skips by whole words of the upper
+  vector. Round-trip (in exactly the bytes the count and universe give) and `next_geq` are
+  property-tested against the plain sorted list over 200 seeds, next to one hand-worked list.
+- A shard's directory is a sorted list of its local keys when few are used and a bitmap with
+  a rank sample every 512 bits when many are; offsets are sampled every 64 keys and the
+  posting lengths are varints in between.
+- Residue rows hold CA, CB and F as `i16` steps of 0.002 Å from the origin of their block. A
+  block is at most 128 consecutive residues, all within 64 Å of its `f32` origin; a residue
+  further away starts a new block. So precision does not depend on how large the structure
+  is, and the row is 20 bytes (9 coordinates, type, pLDDT). Residue offsets and counts are
+  `u32`, sequence numbers `i32`.
+- Pairing is linear in chain length: residues go into a 5.5 Å voxel grid (`grid.blood`) and
+  each residue looks at the cells its window reaches. The 40,000-residue stress test
+  (`index_tests.blood`) builds, reads back and queries one such chain.
+- The background block is what E-values need: counts of the 27 type codes, mean pairs per
+  structure, mean residues per structure, mean partners per residue (`rho0`).
+- `--key-memory` (MiB of keys held before spilling) is unchanged in meaning from Milestone
+  10. A shard is one pair of residue types and very uneven in size, so a large shard is cut
+  by the top 12 bits of its local key and the slices sorted side by side (`plan_slices`).
+  The image is byte-identical whichever way it was built (tested).
+
+### Search (`src/core/search.blood`)
+
+- Stage 1 (`stage_one`): query pairs are taken rarest first. A structure that is to hold
+  `need_pairs` of them holds one of the first `pairs - need_pairs + 1`, so only those lists
+  are decoded whole; the others are stepped through with `next_geq` for the structures still
+  alive. A structure passes when enough different query residues and enough query pairs
+  (`--pair-share`, default half) were met. When more pass than `--max-candidates`, those with
+  the most query residues met and then the rarest pairs (sum of `ln(N / df)`) are kept and
+  the report says `truncated`.
+- Stage 2: a candidate's residues are decoded from the image, the pairs with a looked-up key
+  are the seeds, a seed is superposed and grown residue by residue, the whole correspondence
+  is refitted on (CA, CB, F). No structure file is opened until hits are printed.
+- Hits are sorted by E-value by default (`--sort evalue|rmsd|score`).
+
+### Hinges (`--flexible`; `second_lobe`, `tether`, `bend_seeds`)
+
+- Tried only on a structure that gave no rigid match, so `--flexible` never changes or
+  removes a rigid hit; it adds hits.
+- Two pieces: each of two residues or more, each fitted within 0.90 Å, the second turned by
+  at most 45° against the first and the midpoint between the pieces moved by at most 12 Å.
+- Core plus one residue: the core (all but one residue) within 0.70 Å and matching the query
+  pair by pair on all six key measures; the swung residue on a core residue's chain, no
+  further from where the core puts it than 3.8 Å per residue of chain between them and never
+  more than 12 Å, its side chain pointing to the core's side.
+- A hit reports `match_mode` (`rigid`, `two_lobe`, `tethered`), `hinge_shift_A` and
+  `hinge_deg` in the text output, `--json`, the TUI and the MCP tool. Its E-value has 6 or 3
+  degrees of freedom fewer.
+- The limits (0.90, 0.70, 45°, 12 Å, 3.8 Å) are the task's. None was fitted.
+
+### E-values (`src/core/stats.blood`, `search.blood` `ln_trials`, `fit_sigma`)
+
+- `incgamma_p(a, x)`: series below `x < a + 1`, continued fraction above, `ln_gamma` by
+  Lanczos (g = 7). Tested against closed forms (`P(1, x) = 1 - e^-x`, `P(2, x) = 1 - (1 + x)
+  e^-x`), chi-square table points, the recurrence in `a`, a numerical integral, and for range
+  and monotonicity over 200 seeds.
+- Model: under chance the weighted squared deviation of a fit of `m` points is a scaled
+  chi-square, `P(RMSD <= r) = P(nu / 2, m r² / (2 σ²))` with `nu = max(1, 3 m - 6 - hinge)`.
+  The number of tries is `(pairs of the structure / mean pairs) * mean length * C(n, m) *
+  prod(type share of each matched residue) * rho0^(m - 1)`; with `--group` a residue's type
+  share is the sum over its group. E = structures × tries × that probability.
+- σ is fitted per query. The query's mirror image is searched the same way (same options,
+  same index); every hit of it is a chance match by construction. σ is the value at which
+  the tenth-best decoy (the last, with fewer) is expected exactly as often as its rank
+  (`CALIBRATION_RANK`). With no decoy at all, σ is at least `DEFAULT_SIGMA0`. `--calibrate
+  fixed` skips the mirror search (half the time), `even` / `odd` fit on the mirror hits of
+  every other structure so that the other half can check the fit.
+- `--mirror` searches the mirror image itself: the benchmark's decoy arm.
+- Two constants were set on the mirror images of the M-CSA development split (189 sites; no
+  held-out site, no human query). The table is in `bench/PAPER_BENCHMARK.md`.
+  - `POINT_SHARE = 0.72`. CA, CB and tip of one residue are not three independent points:
+    they hang together. Counted as three (with the fit weights, 2.78 a residue) the E-values
+    of decoys were about ten times too small at the low end (0.107 matches a search at
+    E <= 0.01, on unrelated structures, σ fitted on the other half of the corpus). At 0.72 a
+    residue counts for two points, the six degrees of freedom of a rigid body, and the same
+    column reads 0 / 0.14 / 0.83 at E <= 0.01 / 0.1 / 1. At 0.54 and 0.40 it is too cautious
+    (0.02 at E <= 0.1).
+  - `DEFAULT_SIGMA0 = 2.5` (was 2.0), the scale used when there is no decoy to fit to and
+    under `--calibrate fixed`. Of 2.0, 2.5 and 3.0 it is the one at which decoys came as
+    often as said: 0.12 a search at E <= 0.1 and 1.05 at E <= 1, against 0 and 0.10 at 2.0,
+    and 0.83 and 3.4 at 3.0.
+  - Neither changes which structures are found or their RMSD, only the E-values and with
+    them the default order: on the development split the rigid search gave 393 true and 719
+    false positives before and after.
+- What the calibration cannot show: at the default `--max-rmsd 1.5` only three-residue
+  sites have mirror-image matches at all in 2,527 structures. For four residues and more
+  the table has zeros on both sides, which is consistent and proves nothing.
+- A mirror-image match is not always chance. Three residues nearly in a plane, or a site on
+  a symmetry axis, are close to their own mirror image and are found in their homologues
+  (1XA8: 13 such hits at 0.61 Å). The table therefore also counts unrelated structures only.
+- `audit-split` runs with `--calibrate fixed` (it prints no E-value).
+
+### Pockets, metals and the two Milestone 10B edge cases (`src/core/cif.blood`, `audit.blood`)
+
+- A pocket is cut to its first shell: at most `--max-pocket-residues` (16) residues, those
+  with a polar or aromatic atom within 3.8 Å of a ligand heavy atom first, then by nearest
+  heavy atom. Kept residues stay in file order. This changes the pockets of Milestone 10B
+  (which took every residue within the radius), so v2 audit numbers are not the v0.1 numbers
+  re-measured; both are in the report.
+- A `ZN`, `MG`, `MN`, `FE`, `CU` or `CA` ion with side-chain donor atoms (His ND1/NE2, Cys
+  SG, Asp OD1/OD2, Glu OE1/OE2) of two residues or more within 3.0 Å becomes a residue of
+  its own with type code 20..25, CA = CB = F = the ion. A query names it like any residue
+  (`A:301`). An ion held by one side chain or none is not indexed.
+- Alternate conformers: an atom keeps altloc blank, `.`, `?` or `A`; where an atom name of a
+  residue has none of those, the first conformer in the file is kept
+  (`drop_spare_conformers`). The ten holo complexes whose ligand exists only as conformer
+  `B` are read now.
+- Automatic `audit-split` leaves out a pocket of fewer residues than `--min-matched` and
+  lists it (`left_out`); a named `--ligand` is audited whatever its size.
+
+### Long proteins (`src/core/fragments.blood`, `bench/fetch_human_proteome.py --fragments`)
+
+- AlphaFold models a protein longer than 2,700 residues as windows of 1,400 residues every
+  200, each file numbered from 1. Indexing every window whole would store most residues
+  seven times. Each window is cut to its core (window n: residues `200 (n - 1) + 601` to
+  `200 (n - 1) + 800` of the protein; the first from 1, the last to its end) plus every
+  residue with a CA within 18 Å of a core residue, and renumbered to the protein's own
+  numbering. A hit on a window is in UniProt numbering, and the same site found in two
+  neighbouring windows is reported once.
+- A motif wider than 18 Å that straddles a core boundary can be cut in both windows that
+  hold it. The pad is the task's value.
+
+### Benchmarks of v2 (`bench/PAPER_BENCHMARK.md`)
+
+The report has every table; this is what to remember from it.
+
+- Harness, all Python standard library, run with `python3 -I`: `fetch_mcsa_full.py` (corpus
+  and truth from M-CSA and RCSB, no tool involved), `run_paper_benchmark.py` (M-CSA: index,
+  search, mirror, report), `run_paper_human.py` (index, latency, templates, kinase, giants,
+  report), `run_paper_holo.py` (the audit study; it has no steps, every call runs the whole
+  study), `run_swissprot_542k.py` (fetch, index, query, report, clean). Results are JSON
+  files in `bench/`; the report tables are printed from them and never typed.
+- Counts and timings are separate passes. Counts were taken while a download ran; timings
+  come from a pass that starts each step only at a load average below 1.0.
+- M-CSA, 743 sites, 2,527 structures (sensitivity to the first false positive / false
+  positives): v2 65.9% / 2,432; `--partial auto` 79.0% / 5,309; `--flexible` 73.0% / 29,645;
+  v0.1 54.1% / 2,575 (it cannot search 147 of the sites); Folddisco 81.3% / 335,485;
+  Folddisco `--confident` 75.4% / 468; Foldseek 98.8%.
+- What v2 did not win:
+  - On the 596 sites v0.1 can search, v0.1's default is 1.3 points ahead of v2's (68.2%
+    against 66.9%), with more false positives (2,575 against 1,696). v2's default lead on
+    the whole set is reach: the pair index has no three-residue window.
+  - Folddisco `--confident` beats v2's default on both axes; v2 passes it on sensitivity only
+    with `--partial auto`.
+  - `--flexible` costs twelve times the false positives. The tethered mode (a rigid core plus
+    one hinged residue) gives 93 true and 26,473 false positives; on a three-residue query
+    its core is a pair. The two-lobe mode is cheap (36 / 108). No gain on the 37 human
+    tyrosine phosphatases.
+  - `--group`, metal ions in the query, `--atoms cacb`: negative. `--plddt-weight`, ranking
+    by E-value instead of RMSD: neutral.
+  - Convergent sites in other folds: 0 on-site hits by default, 8 with `--partial auto`, the
+    same as v0.1.
+  - Fold-disjoint splits of the holo set pass 3 of 5 (a Walker-A loop shared by two P-loop
+    families, 7 residues at 0.21 Å), pocket-disjoint 5 of 5; 1,112 of 1,112 complexes read.
+- What v2 did win: the index (107 MiB against 745 MiB on M-CSA; 24.5 KiB a model against
+  118.5 on the human proteome, with the coordinates inside), reach (three-residue sites that
+  are wide apart, giant proteins by window), and an E-value that is calibrated in its fixed
+  mode (0.008 / 0.040 / 0.164 / 0.637 chance matches a search at E <= 0.01 / 0.1 / 1 / 10
+  over 743 mirror-image queries).
+- The fitted scale (`--calibrate mirror`, the default) is optimistic for three-residue
+  queries on held-out sites: ten times too many chance matches at E <= 0.01, four times at
+  E <= 0.1. It did not show on the development sites. Not retuned, because the only data
+  that shows it is the held-out data. Quote E-values from `--calibrate fixed`.
+- 2,378 of v2's 2,432 false positives on M-CSA are on three-residue sites.
+- Query time (idle machine, 12 threads, whole command): on the M-CSA development split the
+  median is 227 ms for v2, 29 ms for v0.1, 571 ms for Folddisco; on the human proteome
+  558 ms, 91 ms, 841 ms. v2 is six to eight times slower than v0.1. Half of that is the
+  second search, of the mirror image, that fits the E-value scale (`--calibrate fixed`
+  skips it: 112 ms and 283 ms). The other half was not profiled; the likely cause is that a
+  pair key lets more candidates through to verification than a triangle key did.
+  `--flexible` is three to six times the default; `--group` is twelve to twenty times.
+- Human proteome, 15 templates, 20,288 reviewed proteins (positives / false positives):
+  v2 1,786 / 591; v0.1 1,777 / 501; Folddisco `--confident` 1,707 / 102. With
+  `--max-evalue 0.01` v2 has 1,742 / 86, the one place there where its hit list is ahead,
+  and the lead comes from one template (the four-residue zinc finger). The 86 are far
+  below chance (0.15 expected) and were not examined: other zinc sites and other
+  proteases, most likely, which a benchmark that judges by family counts as false.
+- Imatinib pocket of 1IEP against the human proteome: 356 kinases among 364 proteins hit,
+  323 ahead of the first other protein, all ten targets; 317 kinases and nothing else at
+  E <= 0.1. `--flexible` gives the same list in six times the time. The TTN kinase domain
+  is found only with `--group --flexible` on the all-windows index (rank 172, E 1.2e-07,
+  window F158); OBSCN's kinase domains are not found.
+- AlphaFold Swiss-Prot, 550,122 models (`swissprot_cif_v6.tar`): the v2 index is 9.86 GiB
+  (18.8 KiB a model), built in 37.7 min with a peak of 10.27 GiB; Folddisco's is 22.27 GiB,
+  112.7 min, 59.67 GiB. Query, median of the 15 templates: v2 6.5 s and 3.8 GiB, Folddisco
+  7.6 s and 0.8 GiB. Every human positive found in the human proteome alone is found again
+  (1,777 of 1,786; the nine others have no model in the archive).
+- Not met at that scale: the build's 4 GiB memory target. `--key-memory` bounds the keys;
+  something else grows with the corpus and was not traced. A first place to look is what
+  the build keeps for every structure until the header is written.
+- Also seen there and not followed up: the query process was on one core both times it was
+  looked at, with `BLOOD_THREADS=12`.
+- Gates on the tree the benchmark binary was built from: `blood check` ok, `blood lint`
+  0 findings, `blood test` 182 of 182, `blood test --seeds 0:200` 42 of 42, no `.Net`,
+  `.Process` or `std.Unsafe` in `package.blood` or `src/`.
+
+### Lessons from running the benchmarks
+
+- Building on a Linux host without a system compiler: a conda clang works as `BLOOD_CC`
+  through a one-line wrapper, `exec .../clang --sysroot=/ "$@"`. Blood passes the target
+  itself, and the sysroot makes clang link against the machine's own libc and not conda's.
+- A test that hard-codes the text of a constant (`2.000 Å` in `evalue_tests.blood`) fails
+  when the constant is recalibrated. Run `blood test` after every change of a constant, not
+  only `blood check`.
+- `--flexible` loosens the stage-1 gate as well as allowing hinges, so part of what it adds
+  (77 of 206 positives on M-CSA) are plain rigid fits. An ablation of "hinges" has to
+  separate the two; the fit-mode column of the JSON does.
+- The harness once read a metal's label wrongly, and the figures of the metal arm were wrong
+  until it was fixed. Check a new arm by printing three of its queries before believing its
+  table.
+- EBI and RCSB refuse connections now and then under a long fetch. Retry with a pause
+  (`patient_open`), keep the fetch resumable, and send a generic User-Agent.
+- A script whose name ends in a step word is not thereby a script with steps:
+  `run_paper_holo.py report` re-ran the ten-minute study. Read `--help` first. (The second
+  run gave the same counts as the first.)
+- 550,000 small files on a hard disk: the index build waits for the disk, and its wall
+  time says little about the indexer. Time a build on the disk the users will have, or say
+  which disk it was.
+- An E-value grows with the database. The same match is significant among 20,000 proteins
+  and may not be among 550,000; compare counts at a cut-off only within one database.
+- Comparing two trees by a hash of hashes needs the same sort order on both machines
+  (`LC_ALL=C sort`); macOS and a French-locale Linux order file names differently.
+- Unpacked, the Swiss-Prot models are 183 GB for a 40 GB archive. Read the archive as a
+  stream and check free space before, not after.

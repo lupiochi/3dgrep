@@ -99,8 +99,10 @@ priv fn seed_audit_files() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/test/broken.cif", bytes_of("data_X\nloop_\n_atom_site.id\n1\n"))?
 }
 
+/// The four-residue pockets of the test folder are audited when four residues make a match,
+/// and at three quarters of a site four residues of six do not.
 priv fn audit_test_args(train: str) -> AuditArgs {
-    AuditArgs { train: train.clone(), test_dir: "/test", radius: 8.0 }
+    AuditArgs { train: train.clone(), test_dir: "/test", radius: 8.0, coverage: 0.75, min_matched: 4 }
 }
 
 priv fn audit_row(audit: AuditJson, structure: str) -> SiteAudit {
@@ -227,7 +229,7 @@ test "test_mock_fs: audit-split tells a leaked site from a clean one, against a 
         assert s.leaked_sites == 2 && s.leaked_structures == 2
         assert s.fully_matched_sites == 2 && s.same_id_sites == 1
         assert s.sites_left_out == 1 && s.incomplete_sites == 0
-        assert done.audit.coverage == 0.5 && done.audit.min_matched == 6 && done.audit.max_rmsd == 1.5
+        assert done.audit.coverage == 0.75 && done.audit.min_matched == 4 && done.audit.max_rmsd == 1.5
         assert !done.audit.truncated
 
         // Leaked rows come first.
@@ -238,7 +240,7 @@ test "test_mock_fs: audit-split tells a leaked site from a clean one, against a 
         assert lig.rmsd < 0.01 && lig.seq_identity == 1.0 && lig.train_hits == 1 && !lig.same_id
         let own = audit_row(done.audit, "HOST")
         assert own.leaked && own.same_id && own.train == "host"
-        // Four of the six residues are in the training set: fewer than the six a leak takes.
+        // Four of the six residues are in the training set: fewer than the five a leak takes.
         let six = audit_row(done.audit, "six")
         assert six.site == "DRG" && !six.leaked && six.residues.len() == 6
         let clean = audit_row(done.audit, "clean")
@@ -251,7 +253,7 @@ test "test_mock_fs: audit-split tells a leaked site from a clean one, against a 
 
         let text = render_audit_text(done.audit)
         assert text.starts_with("audit-split: 4 sites of 4 test structures (6 read) against 2 training structures\n")
-        assert text.contains("  leaked sites: 2 of 4 (50.0%): a training structure holds at least 50% of the site's residues (and at least 6) in the same arrangement, within 1.50 Å\n")
+        assert text.contains("  leaked sites: 2 of 4 (50.0%): a training structure holds at least 75% of the site's residues (and at least 4) in the same arrangement, within 1.50 Å\n")
         assert text.contains("  matched residue for residue: 2\n")
         assert text.contains("  sites matched by a training structure of the same id: 1\n")
         assert text.contains("  not audited: 1 sites, 1 files (listed below)\n")
@@ -269,7 +271,7 @@ test "test_mock_fs: audit-split tells a leaked site from a clean one, against a 
         assert again.indexed is .None
         assert render_audit_json(again.audit) == json
         // --index-out says where the index of a folder goes.
-        let placed = exec_audit(AuditArgs { train: "/train/", test_dir: "/test", radius: 8.0, index_out: .Some("/tmp/t.3dg") })?
+        let placed = exec_audit(AuditArgs { train: "/train/", test_dir: "/test", radius: 8.0, coverage: 0.75, min_matched: 4, index_out: .Some("/tmp/t.3dg") })?
         assert placed.indexed == .Some("/tmp/t.3dg") && render_audit_json(placed.audit) == json
     }
 }
@@ -285,10 +287,24 @@ test "test_mock_fs: audit-split thresholds, one ligand, named sites and wrong ar
         let six = audit_row(four.audit, "six")
         assert six.leaked && six.matched == 4 && six.residues.len() == 6 && six.train == "host"
         // They are not the whole site, and not five.
-        let whole = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, coverage: 1.0 })?
+        let whole = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, coverage: 1.0, min_matched: 4 })?
         assert whole.audit.summary.leaked_sites == 2 && !audit_row(whole.audit, "six").leaked
+        // A pocket found automatically that has fewer residues than a match needs is not
+        // audited: with five asked for (and with the six of the default) only the pocket of
+        // six is, and its four residues in the training set are too few.
         let five = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, min_matched: 5 })?
-        assert five.audit.summary.leaked_sites == 2 && !audit_row(five.audit, "six").leaked
+        assert five.audit.summary.sites == 1 && five.audit.summary.leaked_sites == 0 && !audit_row(five.audit, "six").leaked
+        assert five.audit.summary.sites_left_out == 4
+        assert five.audit.left_out.contains("lig LIG: 4 residues, fewer than the 5 a match needs")
+        assert five.audit.left_out.contains("clean LIG: 4 residues, fewer than the 5 a match needs")
+        assert five.audit.left_out.contains("tiny LIG: 3 residues, fewer than 4")
+        let usual = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0 })?
+        assert usual.audit.min_matched == 6 && usual.audit.summary.sites == 1 && usual.audit.summary.leaked_sites == 0
+        assert usual.audit.left_out.contains("HOST LIG: 4 residues, fewer than the 6 a match needs")
+        // A ligand named by the caller is audited whatever its pocket's size: matched whole.
+        let asked = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, ligand: .Some("LIG") })?
+        assert asked.audit.summary.sites == 3 && asked.audit.summary.leaked_sites == 2
+        assert audit_row(asked.audit, "lig").leaked && audit_row(asked.audit, "lig").matched == 4
         // A tighter RMSD limit keeps an exact copy.
         let tight = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, max_rmsd: 0.2, atoms: .CaCb, min_matched: 4 })?
         assert tight.audit.summary.leaked_sites == 3
@@ -298,7 +314,7 @@ test "test_mock_fs: audit-split thresholds, one ligand, named sites and wrong ar
         assert one.audit.summary.sites == 1 && one.audit.summary.leaked_sites == 1 && one.audit.summary.sites_left_out == 0
         assert one.audit.sites[0].structure == "six"
         // A smaller site is audited when asked, and must match whole.
-        let small = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, min_residues: 3 })?
+        let small = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, min_residues: 3, min_matched: 3 })?
         assert small.audit.summary.sites == 5 && small.audit.summary.sites_left_out == 0
         assert audit_row(small.audit, "tiny").leaked && audit_row(small.audit, "tiny").matched == 3
 
@@ -326,12 +342,13 @@ test "test_mock_fs: audit-split thresholds, one ligand, named sites and wrong ar
         assert empty is .Err(e) && e.why.contains("no structure file")
         let share = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", coverage: 0.0 })
         assert share is .Err(e) && e.why.contains("above 0 and at most 1")
-        let grouped = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", group: true })
-        assert grouped is .Err(e) && e.why.contains("--groups")
+        // Group matching needs nothing from the index: any index answers it.
+        let grouped = exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", radius: 8.0, group: true, min_matched: 4 })?
+        assert grouped.audit.summary.leaked_sites == 3
         let few = try exec_audit(AuditArgs { train: "/t.3dg", test_dir: "/test", min_matched: 2 })
         assert few is .Err(e) && e.why.contains("at least 3 residues")
 
-        // A training folder given with --group is indexed with group keys, and then matches.
+        // A training folder given with --group is indexed like any other, and then matches.
         let by_group = exec_audit(AuditArgs { train: "/train", test_dir: "/test", radius: 8.0, group: true, min_matched: 4, index_out: .Some("/g.3dg") })?
         assert by_group.audit.summary.leaked_sites == 3
     }

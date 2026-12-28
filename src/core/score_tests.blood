@@ -1,6 +1,6 @@
 namespace grep3d
 
-// The specificity score: how rare the matched query triplets are in the index, held against the
+// The specificity score: how rare the matched query pairs are in the index, held against the
 // structure's size and the fit. `--sort score` orders hits by it.
 
 // ---- helpers --------------------------------------------------------------------------------
@@ -38,11 +38,11 @@ priv fn close_to(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-9 }
 
 // ---- tests ----------------------------------------------------------------------------------
 
-test "score: a triplet met everywhere is worth nothing, one met once the most" {
+test "score: a pair met everywhere is worth nothing, one met once the most" {
     assert specificity(1000, 1000) == 0.0
     assert close_to(specificity(1000, 1), ln_ratio(1001.0, 2.0))
     assert close_to(specificity(11, 2), ln_ratio(12.0, 3.0))
-    // More structures holding the triplet, less it says; never below zero, even for a count
+    // More structures holding the pair, less it says; never below zero, even for a count
     // larger than the index.
     for df in 1..1000 { assert specificity(1000, df) > specificity(1000, df + 1) }
     assert specificity(10, 11) == 0.0 && specificity(10, 5000) == 0.0
@@ -59,29 +59,29 @@ test "score: a worse fit and a larger structure both lower it" {
     assert close_to(hit_score(6.0, 0, 0.0), 6.0)
 }
 
-test "score: every hit carries the specificity of the triplets it matched, whatever the order asked for" {
+test "score: every hit carries the specificity of the pairs it matched, whatever the order asked for" {
     let image = score_index()?
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: six_site() }
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.coverage = 0.5
 
     // By RMSD: all six, then the nine with four residues, then the one with three.
-    let by_rmsd = search(index, query, opts)?
-    assert by_rmsd.total_hits == 11
-    assert by_rmsd.hits[0].structure_id == "whole" && by_rmsd.hits[0].matches.len() == 6
-    for i in 1..10 { assert by_rmsd.hits[i].structure_id == "c${i - 1}" && by_rmsd.hits[i].matches.len() == 4 }
-    assert by_rmsd.hits[10].structure_id == "rare" && by_rmsd.hits[10].matches.len() == 3
+    let ranked = search(index, query, opts)?
+    assert ranked.total_hits == 11
+    assert ranked.hits[0].structure_id == "whole" && ranked.hits[0].matches.len() == 6
+    for i in 1..10 { assert ranked.hits[i].structure_id == "c${i - 1}" && ranked.hits[i].matches.len() == 4 }
+    assert ranked.hits[10].structure_id == "rare" && ranked.hits[10].matches.len() == 3
 
-    // The four triplets of the common part are in ten of the eleven structures, the triplet of
-    // `rare` in two, and the other fifteen triplets of the site in `whole` alone.
-    let common = 4.0 * ln_ratio(12.0, 11.0)
-    let rare = ln_ratio(12.0, 3.0)
-    let whole = common + rare + 15.0 * ln_ratio(12.0, 2.0)
-    assert close_to(by_rmsd.hits[0].idf, whole)
-    for i in 1..10 { assert close_to(by_rmsd.hits[i].idf, common) }
-    assert close_to(by_rmsd.hits[10].idf, rare)
-    for h in by_rmsd.hits {
+    // The six pairs of the common part are in ten of the eleven structures, the three pairs
+    // of `rare` in two, and the other six pairs of the site in `whole` alone.
+    let common = 6.0 * ln_ratio(12.0, 11.0)
+    let rare = 3.0 * ln_ratio(12.0, 3.0)
+    let whole = common + rare + 6.0 * ln_ratio(12.0, 2.0)
+    assert close_to(ranked.hits[0].idf, whole)
+    for i in 1..10 { assert close_to(ranked.hits[i].idf, common) }
+    assert close_to(ranked.hits[10].idf, rare)
+    for h in ranked.hits {
         assert h.target_residues == 6
         assert close_to(h.score, hit_score(h.idf, 6, h.rmsd))
     }
@@ -96,12 +96,12 @@ test "score: every hit carries the specificity of the triplets it matched, whate
     for i in 1..11 { assert by_score.hits[i - 1].score >= by_score.hits[i].score }
     // The order is all that changed: the same hits, with the same numbers.
     for h in by_score.hits {
-        let .Some(at) = first_hit_in(by_rmsd, h.structure_id) else {
+        let .Some(at) = first_hit_in(ranked, h.structure_id) else {
             assert false
             return
         }
-        assert same_hit(h, by_rmsd.hits[at], 1.0e-9)
-        assert close_to(h.idf, by_rmsd.hits[at].idf) && close_to(h.score, by_rmsd.hits[at].score)
+        assert same_hit(h, ranked.hits[at], 1.0e-9)
+        assert close_to(h.idf, ranked.hits[at].idf) && close_to(h.score, ranked.hits[at].score)
     }
 
     // max_hits keeps the best by the order asked for.
@@ -120,7 +120,7 @@ test "score: every hit carries the specificity of the triplets it matched, whate
     }
 }
 
-test "score: with every residue matched the triplets are the same for all hits, so size and fit decide" {
+test "score: with every residue matched the pairs are the same for all hits, so size and fit decide" {
     // The same four-residue site in a small structure, slightly off, and exactly in a structure
     // nine times the size.
     let site = fixed_site("SER")
@@ -129,15 +129,15 @@ test "score: with every residue matched the triplets are the same for all hits, 
     let index = IndexView.open(image.view_of())?
     let query = MotifQuery { id: "site", residues: site.clone() }
 
-    let by_rmsd = search(index, query, SearchOptions.new())?
-    assert by_rmsd.hits.len() == 2
-    assert by_rmsd.hits[0].structure_id == "large" && by_rmsd.hits[0].rmsd < STORED_SLACK
-    assert by_rmsd.hits[1].structure_id == "small" && by_rmsd.hits[1].rmsd > 0.01
-    assert by_rmsd.hits[0].target_residues == 36 && by_rmsd.hits[1].target_residues == 4
-    // Both of the two structures hold all four triplets: each is worth ln(3 / 3) = 0.
-    assert by_rmsd.hits[0].idf == 0.0 && by_rmsd.hits[1].idf == 0.0
+    let ranked = search(index, query, by_rmsd())?
+    assert ranked.hits.len() == 2
+    assert ranked.hits[0].structure_id == "large" && ranked.hits[0].rmsd < STORED_SLACK
+    assert ranked.hits[1].structure_id == "small" && ranked.hits[1].rmsd > 0.01
+    assert ranked.hits[0].target_residues == 36 && ranked.hits[1].target_residues == 4
+    // Both of the two structures hold all six pairs: each is worth ln(3 / 3) = 0.
+    assert ranked.hits[0].idf == 0.0 && ranked.hits[1].idf == 0.0
 
-    let opts = SearchOptions.new()
+    let opts = by_rmsd()
     opts.sort = .Score
     let by_score = search(index, query, opts)?
     assert by_score.hits.len() == 2
@@ -145,7 +145,7 @@ test "score: with every residue matched the triplets are the same for all hits, 
     assert by_score.hits[0].score == 0.0 && by_score.hits[1].score == 0.0
     assert by_score.hits[0].structure_id == "large"
 
-    // A third structure without the site makes the triplets worth something; now the exact
+    // A third structure without the site makes the pairs worth something; now the exact
     // copy in the large structure scores below the near copy in the small one.
     let other = with_residue_renamed(site, 1, "MET")
     let image3 = build_index([
@@ -158,6 +158,6 @@ test "score: with every residue matched the triplets are the same for all hits, 
     assert scored.hits.len() == 2
     assert scored.hits[0].structure_id == "small" && scored.hits[1].structure_id == "large"
     assert scored.hits[0].rmsd > scored.hits[1].rmsd && scored.hits[0].score > scored.hits[1].score
-    // The three triplets with HIS 1 are in two of the three structures, the fourth in all.
+    // The three pairs with HIS 1 are in two of the three structures, the other three in all.
     assert close_to(scored.hits[0].idf, 3.0 * ln_ratio(4.0, 3.0))
 }

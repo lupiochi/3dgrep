@@ -15,14 +15,17 @@ priv fn cli_query_args(residues: Option<str>, ligand: Option<str>) -> QueryArgs 
 
 test "cli: index parses with its defaults and with every option" {
     let plain = cli.parse<Cmd>(["index", "structures"])?
-    assert plain is .Index { dir, out, min_dist, max_dist, groups, key_memory } && dir == "structures" && out == "index.3dg" && min_dist == 3.0 && max_dist == 12.0 && !groups && key_memory == 512
-    let full = cli.parse<Cmd>(["index", "structures", "-o", "x.3dg", "--min-dist", "4", "--max-dist", "12.5", "--groups", "--key-memory", "64"])?
-    assert full is .Index { dir, out, min_dist, max_dist, groups, key_memory } && dir == "structures" && out == "x.3dg" && min_dist == 4.0 && max_dist == 12.5 && groups && key_memory == 64
+    assert plain is .Index { dir, out, max_dist, max_tip_dist, groups, key_memory } && dir == "structures" && out == "index.3dg" && max_dist == DEFAULT_MAX_CA && max_tip_dist == DEFAULT_MAX_FF && !groups && key_memory == 512
+    assert DEFAULT_MAX_CA == 16.0 && DEFAULT_MAX_FF == 15.0
+    let full = cli.parse<Cmd>(["index", "structures", "-o", "x.3dg", "--max-dist", "12.5", "--max-tip-dist", "11", "--groups", "--key-memory", "64"])?
+    assert full is .Index { dir, out, max_dist, max_tip_dist, groups, key_memory } && dir == "structures" && out == "x.3dg" && max_dist == 12.5 && max_tip_dist == 11.0 && groups && key_memory == 64
+    // The lower bound of the triangle index is gone with the triangles.
+    assert (try cli.parse<Cmd>(["index", "structures", "--min-dist", "4"])) is .Err(_)
     // The default of the flag is the default of the build, and the flag scales both limits.
     let usual = BuildLimits.for_key_memory(512)
     assert usual.spill_keys == DEFAULT_SPILL_KEYS && usual.group_bytes == DEFAULT_GROUP_BYTES
     assert usual.batch_files == DEFAULT_BATCH_FILES
-    assert BuildLimits.for_key_memory(1).spill_keys == 131_072
+    assert BuildLimits.for_key_memory(1).spill_keys == 262_144
 }
 
 test "cli: query parses with its defaults and with every option" {
@@ -53,7 +56,15 @@ test "cli: query parses with its defaults and with every option" {
         _ => assert false,
     }
     let viewer = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--tui"])?
-    assert viewer is .Query { tui, sort, .. } && tui && sort == "rmsd"
+    assert viewer is .Query { tui, sort, .. } && tui && sort == "evalue"
+    // What a v2 search adds: hinged matches, E-values and what they are calibrated on, and how
+    // much of the motif the index must hold before a structure is verified.
+    assert viewer is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, .. } && !flexible && max_evalue is .None && calibrate == "mirror" && !mirror && pair_share is .None && max_candidates == 4_000_000
+    let hinged = cli.parse<Cmd>([
+        "query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--flexible", "--max-evalue", "0.1", "--calibrate", "fixed",
+        "--mirror", "--pair-share", "0.8", "--max-candidates", "100", "--sort", "rmsd",
+    ])?
+    assert hinged is .Query { flexible, max_evalue, calibrate, mirror, pair_share, max_candidates, sort, .. } && flexible && max_evalue == .Some(0.1) && calibrate == "fixed" && mirror && pair_share == .Some(0.8) && max_candidates == 100 && sort == "rmsd"
     let scored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--sort", "score"])?
     assert scored is .Query { sort, min_plddt, .. } && sort == "score" && min_plddt == 0
     let floored = cli.parse<Cmd>(["query", "idx.3dg", "-s", "a.pdb", "-r", "A:1,A:2,A:3", "--min-plddt", "50"])?
@@ -182,7 +193,8 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
         assert text.contains("1 of 1 hits shown, 0.00 ms")
         // One alignment scored is no sample: the z column says so. The identity column counts
         // motif residues, and is named for that.
-        assert text.contains("  aa_id  votes       z   score  mapping\n") && text.contains("  4/4 ")
+        assert text.contains("  aa_id  votes       z   score  mode             hinge  mapping\n") && text.contains("  4/4 ")
+        assert text.contains("    evalue    rmsd ") && text.contains(" rigid ")
         assert text.contains("n/a")
 
         // The JSON form says the same thing and reads back as what was written.
@@ -197,8 +209,13 @@ test "index and query: files in, hit table and JSON out, through an in-memory fi
         assert hit.rotation.len() == 9 && hit.translation.len() == 3
         // No z-score from one alignment, and the file the hit was indexed from.
         assert hit.zscore is .None && json.contains("null")
-        // The score and what it is made of: both structures hold the site's triplets, so
-        // they say nothing here, and the host has four residues.
+        // How many matches this good chance alone would give, and how the motif was laid on
+        // the hit: in one piece, so there is no hinge to report.
+        assert hit.evalue == found.report.hits[0].evalue && hit.evalue >= 0.0 && hit.evalue < 1.0
+        assert hit.match_mode == "rigid" && hit.hinge_shift_A == 0.0 && hit.hinge_deg == 0.0
+        assert json.contains("\"evalue\":") && json.contains("\"match_mode\":\"rigid\"") && json.contains("\"hinge_shift_A\":") && json.contains("\"hinge_deg\":")
+        assert back.sigma0 == found.report.sigma0 && back.decoys == found.report.decoys && back.gated == found.report.gated
+        // The score and what it is made of, and the host's four residues.
         assert json.contains("\"idf\":") && json.contains("\"score\":")
         assert hit.target_residues == 4 && hit.idf == found.report.hits[0].idf && hit.score == found.report.hits[0].score
         assert hit.source == "/db/host.pdb"
@@ -259,15 +276,16 @@ test "query: coverage defaults to the whole motif for named residues and to 0.3 
     }
 }
 
-test "query: hits are ordered by rmsd unless score is asked for, and by nothing else" {
+test "query: hits are ordered by E-value unless rmsd or score is asked for, and by nothing else" {
+    assert sort_named("evalue")? == .Evalue
     assert sort_named("rmsd")? == .Rmsd
     assert sort_named("score")? == .Score
     let wrong = try sort_named("best")
-    assert wrong is .Err(e) && e.why.contains("rmsd or by score") && e.why.contains("best")
+    assert wrong is .Err(e) && e.why.contains("by rmsd or by score") && e.why.contains("best")
     let empty = try sort_named("")
     assert empty is .Err(_)
     // The order asked for reaches the search.
-    assert search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?.sort == .Rmsd
+    assert search_options(cli_query_args(.Some("A:1,A:2,A:3"), .None))?.sort == .Evalue
     let args = QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, sort: .Score }
     assert search_options(args)?.sort == .Score
 }
@@ -295,12 +313,14 @@ test "query: every way to ask wrongly is a one-line error, and nothing was found
         // A structure file is not an index.
         let not_index = try exec_query(QueryArgs { index: "/db/host.pdb", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None })
         assert not_index is .Err(e) && e.why.starts_with("/db/host.pdb: ")
-        // Group matching needs an index built with --groups.
-        let grouped = try exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, group: true })
-        assert grouped is .Err(e) && e.why.contains("--groups")
+        // Group matching needs nothing from the index: every index answers it.
+        let grouped = exec_query(QueryArgs { index: "/out/idx/pockets.3dg", structure: "/q/site.pdb", residues: .Some("A:1,A:2,A:3"), ligand: .None, group: true })?
+        assert grouped.report.hits.len() == 1 && grouped.report.hits[0].structure_id == "host"
 
-        let bad_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { min_dist: 9.0, max_dist: 4.0 }, BuildLimits {})
-        assert bad_window is .Err(_)
+        let bad_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { max_ff: 0.5 }, BuildLimits {})
+        assert bad_window is .Err(e) && e.why.contains("pair window")
+        let wide_window = try exec_index("/db", "/out/bad.3dg", BuildOptions { max_ca: 40.0 }, BuildLimits {})
+        assert wide_window is .Err(_)
         let no_folder = try exec_index("/nowhere", "/out/none.3dg", BuildOptions {}, BuildLimits {})
         assert no_folder is .Err(e) && e.why.starts_with("/nowhere: ")
 

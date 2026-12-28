@@ -613,6 +613,50 @@ test "screen: near ink is bold and bright, far ink dim and muted, in both colour
     }
 }
 
+test "screen: each hit shows its E-value, and a hinged one its mode and how far the hinge moves" {
+    let rigid = viewer_hit("1CSE", 0.842, 0.5)
+    rigid.evalue = 0.0000032
+    let hinged = viewer_hit("2HNP", 0.613, 0.4)
+    hinged.evalue = 0.04
+    hinged.match_mode = "tethered"
+    hinged.hinge_shift = 7.84
+    hinged.hinge_deg = 0.0
+    let lobes = viewer_hit("1LYZ", 0.71, 0.4)
+    lobes.evalue = 12.5
+    lobes.match_mode = "two_lobe"
+    lobes.hinge_shift = 4.21
+    lobes.hinge_deg = 30.6
+    let s = ViewerState.new("1SGT", [rigid, hinged, lobes])
+
+    // The table: a column of E-values under its heading, and `~` before a hinged mapping.
+    assert hit_row_text(s, 0) == ">   1 1CSE       3.2e-06 0.842  H57>H64 D102>D32 S195>S221"
+    assert hit_row_text(s, 1) == "    2 2HNP        0.0400 0.613 ~H57>H64 D102>D32 S195>S221"
+    assert hit_row_text(s, 2) == "    3 1LYZ          12.5 0.710 ~H57>H64 D102>D32 S195>S221"
+    assert HIT_TABLE_HEADING.len() == "    3 1LYZ          12.5 0.710  mapping".len()
+    assert mode_line(s.hits[0]) == "    aa_id 100%  mode rigid"
+    assert mode_line(s.hits[1]) == "    aa_id 100%  mode tethered  hinge 7.8 Å, 0°"
+    assert mode_line(s.hits[2]) == "    aa_id 100%  mode two_lobe  hinge 4.2 Å, 31°"
+
+    let app = tui.TestApp.new<ViewerMsg>(130, 30)
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("structure   evalue  rmsd  mapping")
+    assert app.contains("3.2e-06") && app.contains("0.0400") && app.contains("12.5")
+    assert app.contains("1CSE  rmsd 0.842 Å  E 3.2e-06")
+    assert app.contains("mode rigid") && !app.contains("hinge")
+    let _ = viewer_key(mut s, key_press('n'))
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("2HNP  rmsd 0.613 Å  E 0.0400")
+    assert app.contains("mode tethered  hinge 7.8 Å, 0°") && !app.contains("mode rigid")
+    let _ = viewer_key(mut s, key_press('n'))
+    app.draw { mut v => draw_viewer(s, mut v) }
+    assert app.contains("mode two_lobe  hinge 4.2 Å, 31°")
+
+    // A table too short for every hit still shows the open hit, its mapping and its mode.
+    let low = tui.TestApp.new<ViewerMsg>(130, 11)
+    low.draw { mut v => draw_viewer(s, mut v) }
+    assert low.contains("mode two_lobe") && low.contains("1LYZ")
+}
+
 test "screen: clicking a hit row opens that hit" {
     let s = viewer_state()
     let app = tui.TestApp.new<ViewerMsg>(110, 30)

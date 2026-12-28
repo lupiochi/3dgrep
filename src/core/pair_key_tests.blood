@@ -1,0 +1,506 @@
+namespace grep3d
+
+// The single-key forms of what the search does a range at a time: what the tests measure it against.
+
+/// The key's place inside its shard: its low 18 bits.
+priv fn key_local(k: PairKey) -> u64 { k.bits.to_u64() & 0x3_ffff }
+
+/// Appends the probe's keys under pair id `id` to `out`, all different.
+priv fn probe_keys(p: PairProbe, id: u64, mut out: Vec<PairKey>) {
+    for ff in p.ff_lo.to_u64()..(p.ff_hi.to_u64() + 1) {
+        for ca in p.ca_lo.to_u64()..(p.ca_hi.to_u64() + 1) {
+            for cu in p.cu_lo.to_u64()..(p.cu_hi.to_u64() + 1) {
+                for cv in p.cv_lo.to_u64()..(p.cv_hi.to_u64() + 1) {
+                    for tau in 0..16 {
+                        if (p.tau.to_u64() >> tau) & 1 == 0 { continue }
+                        out.push(pack_pair_key(id, ff, ca, cu, cv, tau))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The slack a query tolerance of `tolerance` Å gives.
+priv fn slack_of(tolerance: f64) -> ProbeSlack {
+    let tol = if tolerance > 0.0 { tolerance } else { 0.0 }
+    ProbeSlack { ff: tol * FF_SLACK_SHARE, ca: tol, atom: tol * ANGLE_SLACK_SHARE }
+}
+
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+/// How far apart two angles are around the circle, in radians.
+priv fn angle_gap(a: f64, b: f64) -> f64 {
+    let d = (a - b).abs()
+    while d > 2.0 * std.f64.PI { d -= 2.0 * std.f64.PI }
+    if d > std.f64.PI { 2.0 * std.f64.PI - d } else { d }
+}
+
+/// A point within `span` Å of the origin on every axis.
+priv fn gen_point(mut t: std.Tape, span: f64) -> Vec3 {
+    Vec3.new(gen_unit(mut t) * span, gen_unit(mut t) * span, gen_unit(mut t) * span)
+}
+
+/// A step of up to `amount` Å in a random direction.
+priv fn gen_step(mut t: std.Tape, amount: f64) -> Vec3 {
+    gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+}
+
+/// The two residues of a pair: CA atoms 3 to 17 Å apart, tips 1.5 to 6.5 Å off their CA.
+priv struct TwoEnds {
+    ca_u: Vec3,
+    f_u: Vec3,
+    ca_v: Vec3,
+    f_v: Vec3,
+}
+
+priv fn gen_two_ends(mut t: std.Tape) -> TwoEnds {
+    let ca_u = gen_point(mut t, 20.0)
+    let ca_v = ca_u.add(gen_direction(mut t).scale(3.0 + t.pick(14_001).to_f64() / 1000.0))
+    let f_u = ca_u.add(gen_direction(mut t).scale(1.5 + t.pick(5001).to_f64() / 1000.0))
+    let f_v = ca_v.add(gen_direction(mut t).scale(1.5 + t.pick(5001).to_f64() / 1000.0))
+    TwoEnds { ca_u, f_u, ca_v, f_v }
+}
+
+priv fn TwoEnds.geom(e: TwoEnds) -> PairGeom { pair_geom(e.ca_u, e.f_u, e.ca_v, e.f_v) }
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1.0e-7 }
+
+/// True when `a` and `b` measure the same pair, to rounding.
+priv fn same_geom(a: PairGeom, b: PairGeom) -> bool {
+    close(a.dff, b.dff) && close(a.dca, b.dca) && close(a.cos_u, b.cos_u) && close(a.cos_v, b.cos_v)
+        && close(a.sin_u, b.sin_u) && close(a.sin_v, b.sin_v) && close(a.arm_u, b.arm_u) && close(a.arm_v, b.arm_v)
+}
+
+/// True when some lookup of `lookups` names `key`.
+priv fn looked_up(lookups: Vec<PairLookup>, key: PairKey) -> bool {
+    for l in lookups {
+        if l.id == key.shard() && l.probe.admits(key) { return true }
+    }
+    false
+}
+
+priv fn tips_of(pocket: Vec<ResidueFrame>) -> Vec<Tip> { [Tip.of(r) for r in pocket] }
+
+priv fn pair_sites_of(pocket: Vec<ResidueFrame>) -> Vec<Site> { [Site.of(r) for r in pocket] }
+
+// ---- the voxel grid --------------------------------------------------------------------------
+
+test "grid: a lookup returns every point within one cell width, and each point at most once" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(0, 90)
+    let cell = 0.6 + t.pick(1200).to_f64() / 100.0
+    let points: Vec<Vec3> = []
+    for _ in 0..n {
+        // One point in eight is far out, so cells are sparse as well as crowded.
+        let span = if t.pick(8) == 0 { 400.0 } else { 18.0 }
+        points.push(gen_point(mut t, span))
+    }
+    let grid = VoxelGrid.build(points, cell)
+    let near: Vec<u32> = []
+    for trial in 0..(n + 4) {
+        let p = if trial < n { points[trial] } else { gen_point(mut t, 60.0) }
+        grid.near(p, mut near)
+        let seen: Vec<bool> = [false for _ in 0..n]
+        for at in near {
+            assert at.to_u64() < n
+            assert !seen[at.to_u64()]
+            seen[at.to_u64()] = true
+            // Nothing from further than the two cells a 27-cube block spans, plus the one
+            // cell a position below the lowest point is taken in by.
+            let d = points[at.to_u64()].sub(p)
+            assert d.x.abs() <= 3.0 * cell + 1.0e-9 && d.y.abs() <= 3.0 * cell + 1.0e-9 && d.z.abs() <= 3.0 * cell + 1.0e-9
+        }
+        for i in 0..n {
+            if points[i].dist(p) <= cell { assert seen[i] }
+        }
+    }
+}
+
+test "grid: 40,000 residues along a 3 km chain are paired in linear time" {
+    // A helix-like walk: 1.5 Å of rise per residue around a 2.3 Å radius, and a second strand
+    // of the same shape 9 Å away, so that every residue has partners near and far in sequence.
+    let n: u64 = 40_000
+    let sites: Vec<Site> = Vec.with_capacity<Site>(n)
+    let tips: Vec<Tip> = Vec.with_capacity<Tip>(n)
+    for i in 0..n {
+        let half = i / 2
+        let turn = half.to_f64() * 1.745
+        let side = if i % 2 == 0 { 0.0 } else { 9.0 }
+        let ca = Vec3.new(2.3 * std.f64.cos(turn) + side, 2.3 * std.f64.sin(turn), half.to_f64() * 1.5)
+        let out = Vec3.new(std.f64.cos(turn), std.f64.sin(turn), 0.0)
+        let cb = ca.add(out.scale(1.53))
+        sites.push(Site { aa: (i % 20).to_u8(), ca, cb })
+        tips.push(Tip { at: ca.add(out.scale(3.0)), present: true, plddt: 100.0 })
+    }
+    let keys: Vec<u32> = []
+    let window = PairWindow { max_ff: 8.0, max_ca: 8.0 }
+    let found = enumerate_pairs(sites, tips, window, mut keys)
+    assert found == keys.len()
+    // The same count by brute force over a stretch in the middle: a residue's partners are
+    // all within 12 residues of it along the chain (8 Å of rise is 5.3 residue pairs).
+    let brute: u64 = 0
+    let counted: u64 = 0
+    let near: Vec<u32> = []
+    let cas: Vec<Vec3> = [s.ca for s in sites]
+    let grid = VoxelGrid.build(cas, 8.0)
+    for i in 20_000..20_200 {
+        for j in (i - 40)..(i + 41) {
+            if j == i { continue }
+            if cas[i].dist(cas[j]) <= 8.0 || tips[i].at.dist(tips[j].at) <= 8.0 { brute += 1 }
+        }
+        grid.near(cas[i], mut near)
+        for at in near {
+            let j = at.to_u64()
+            if j != i && (cas[i].dist(cas[j]) <= 8.0 || tips[i].at.dist(tips[j].at) <= 8.0) { counted += 1 }
+        }
+    }
+    assert brute > 1000
+    assert counted == brute
+    // Every residue away from the two ends has the same neighbourhood, so the total is the
+    // per-residue count times the length, give or take the ends.
+    let per_residue = brute.to_f64() / 200.0
+    let expected = per_residue * n.to_f64() / 2.0
+    assert found.to_f64() > expected * 0.99 && found.to_f64() < expected * 1.01
+}
+
+// ---- bins and bits ---------------------------------------------------------------------------
+
+test "pair key: every field lands in its own bits, 26 of them, and the shard is the pair id" {
+    let k = pack_pair_key(255, 31, 7, 7, 7, 15)
+    assert k.bits == 0x3ff_ffff
+    assert k.shard() == 255
+    assert key_local(k) == 0x3_ffff
+    assert pack_pair_key(1, 0, 0, 0, 0, 0).bits == 1 << 18
+    assert pack_pair_key(0, 1, 0, 0, 0, 0).bits == 1 << 13
+    assert pack_pair_key(0, 0, 1, 0, 0, 0).bits == 1 << 10
+    assert pack_pair_key(0, 0, 0, 1, 0, 0).bits == 1 << 7
+    assert pack_pair_key(0, 0, 0, 0, 1, 0).bits == 1 << 4
+    assert pack_pair_key(0, 0, 0, 0, 0, 1).bits == 1
+    assert pack_pair_key(210, 9, 3, 2, 5, 11).shard() == 210
+}
+
+test "pair key: the distance bins are 0.35, 0.6 and 1.05 Å wide where the task says" {
+    assert ff_bin(0.0) == 0
+    assert ff_bin(1.79) == 0
+    assert ff_bin(1.81) == 1
+    assert ff_bin(2.16) == 2
+    assert ff_bin(5.99) == 12
+    assert ff_bin(6.01) == 13
+    assert ff_bin(6.61) == 14
+    assert ff_bin(10.19) == 19
+    assert ff_bin(10.21) == 20
+    assert ff_bin(11.26) == 21
+    assert ff_bin(16.49) == 25
+    assert ff_bin(16.51) == 26
+    assert ff_bin(18.51) == 27
+    assert ff_bin(1000.0) == 31
+    assert ff_bin(0.0 / 0.0) == 0
+    assert dca_bin(0.0) == 0
+    assert dca_bin(2.6) == 0
+    assert dca_bin(4.51) == 1
+    assert dca_bin(16.4) == 6
+    assert dca_bin(16.6) == 7
+    assert dca_bin(500.0) == 7
+    assert cos_bin(-1.0) == 0
+    assert cos_bin(-0.74) == 1
+    assert cos_bin(0.01) == 4
+    assert cos_bin(1.0) == 7
+    assert tau_bin(0.0 - std.f64.PI) == 0
+    assert tau_bin(-0.01) == 7
+    assert tau_bin(0.01) == 8
+    assert tau_bin(std.f64.PI) == 15
+    // Bins never go down as the measure goes up.
+    let last_ff: u64 = 0
+    let last_ca: u64 = 0
+    for step in 0..3000 {
+        let d = step.to_f64() * 0.01
+        assert ff_bin(d) >= last_ff && ff_bin(d) <= last_ff + 1
+        assert dca_bin(d) >= last_ca && dca_bin(d) <= last_ca + 1
+        last_ff = ff_bin(d)
+        last_ca = dca_bin(d)
+    }
+    assert last_ff == 31 && last_ca == 7
+}
+
+test "pair key: 210 amino-acid pairs, 42 metal-neighbour classes and 4 buckets fill the 256 pair ids" {
+    let seen: Vec<bool> = [false for _ in 0..256]
+    for b in 0..20 {
+        for a in 0..(b + 1) {
+            let id = pair_id(a.to_u8(), b.to_u8())
+            assert id < 210
+            assert !seen[id]
+            seen[id] = true
+        }
+    }
+    for metal in 20..26 {
+        for a in 0..20 {
+            let id = pair_id(a.to_u8(), metal.to_u8())
+            assert id >= 210 && id < 252
+            assert id == 210 + (metal - 20) * 7 + metal_partner(a.to_u8())
+            // Histidine is a class of its own; every other amino acid goes by its group.
+            assert (metal_partner(a.to_u8()) == metal_partner(6)) == (a == 6)
+            seen[id] = true
+        }
+        for other in 20..(metal + 1) { assert pair_id(other.to_u8(), metal.to_u8()) == 252 }
+        assert pair_id(metal.to_u8(), AA_UNKNOWN) == 254
+    }
+    assert pair_id(3, AA_UNKNOWN) == 253
+    assert pair_id(AA_UNKNOWN, AA_UNKNOWN) == 255
+    for id in 0..252 { assert seen[id] }
+}
+
+// ---- geometry --------------------------------------------------------------------------------
+
+test "pair geometry: the dihedral reads the same from both ends, and the cones swap" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let forward = e.geom()
+    let backward = pair_geom(e.ca_v, e.f_v, e.ca_u, e.f_u)
+    assert same_geom(forward.swapped(), backward)
+    assert forward.tau_ok == backward.tau_ok
+    assert forward.cone_u && forward.cone_v
+    if forward.tau_ok { assert angle_gap(forward.tau, backward.tau) < 1.0e-9 }
+    // The key does not depend on which residue is handed over first, whatever the two types.
+    let a = Site { aa: t.pick(20).to_u8(), ca: e.ca_u, cb: e.f_u }
+    let same_type = t.bool()
+    let b = Site { aa: if same_type { a.aa } else { t.pick(20).to_u8() }, ca: e.ca_v, cb: e.f_v }
+    let one = site_pair_key(a, e.f_u, b, e.f_v)
+    let other = site_pair_key(b, e.f_v, a, e.f_u)
+    if one != other {
+        // Only rounding on a bin edge can tell the two apart: a lookup a millionth of an Å
+        // wide finds either.
+        let lookups: Vec<PairLookup> = []
+        pair_lookups(.Exact, a.aa, b.aa, forward, ProbeSlack { ff: 1.0e-6, ca: 1.0e-6, atom: 1.0e-6 }, mut lookups)
+        assert looked_up(lookups, one) && looked_up(lookups, other)
+    }
+    let lo = if a.aa < b.aa { a.aa } else { b.aa }
+    let hi = if a.aa < b.aa { b.aa } else { a.aa }
+    assert one.shard() == pair_id(lo, hi)
+}
+
+test "pair geometry: rotation and translation change nothing" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let m = gen_rigid(mut t)
+    let before = e.geom()
+    let after = pair_geom(m.apply(e.ca_u), m.apply(e.f_u), m.apply(e.ca_v), m.apply(e.f_v))
+    assert same_geom(before, after)
+    if before.sin_u > TAU_MIN_SIN + 1.0e-6 && before.sin_v > TAU_MIN_SIN + 1.0e-6 {
+        assert before.tau_ok && after.tau_ok
+        assert angle_gap(before.tau, after.tau) < 1.0e-6
+    }
+    // The moved pair is found under the unmoved one's lookups, with no slack to speak of.
+    let a = Site { aa: t.pick(20).to_u8(), ca: e.ca_u, cb: e.f_u }
+    let b = Site { aa: t.pick(20).to_u8(), ca: e.ca_v, cb: e.f_v }
+    let ma = Site { ca: m.apply(a.ca), cb: m.apply(a.cb), ..a }
+    let mb = Site { ca: m.apply(b.ca), cb: m.apply(b.cb), ..b }
+    let lookups: Vec<PairLookup> = []
+    pair_lookups(.Exact, a.aa, b.aa, before, ProbeSlack { ff: 1.0e-6, ca: 1.0e-6, atom: 1.0e-6 }, mut lookups)
+    assert looked_up(lookups, site_pair_key(ma, m.apply(e.f_u), mb, m.apply(e.f_v)))
+    assert looked_up(lookups, site_pair_key(a, e.f_u, b, e.f_v))
+}
+
+test "pair geometry: a mirror image negates the dihedral and changes nothing else" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let g = e.geom()
+    let r = pair_geom(mirror_x(e.ca_u), mirror_x(e.f_u), mirror_x(e.ca_v), mirror_x(e.f_v))
+    assert same_geom(g, r)
+    assert g.tau_ok == r.tau_ok
+    if !g.tau_ok { return }
+    assert angle_gap(g.tau, 0.0 - r.tau) < 1.0e-9
+    // In the key that is the dihedral field read from the other end of its range, and so
+    // another key: no dihedral bin is its own mirror image.
+    if g.tau.abs() < 1.0e-6 || g.tau.abs() > std.f64.PI - 1.0e-6 { return }
+    let key = g.key(7)
+    let mirrored = r.key(7)
+    assert (mirrored.bits & 15) == 15 - (key.bits & 15)
+    assert (mirrored.bits >> 4) == (key.bits >> 4)
+    assert mirrored != key
+}
+
+test "pair geometry: the dihedral is guarded where either CA lies along the F-F axis" {
+    let f_u = Vec3.new(0.0, 0.0, 0.0)
+    let f_v = Vec3.new(6.0, 0.0, 0.0)
+    let ca_v = Vec3.new(7.0, 2.0, 0.5)
+    // 5.7° off the axis: guarded. 30° off: measured.
+    let on_axis = pair_geom(Vec3.new(-2.0, 0.2, 0.0), f_u, ca_v, f_v)
+    assert !on_axis.tau_ok
+    assert on_axis.key(0).bits & 15 == TAU_GUARD.to_u32()
+    let off_axis = pair_geom(Vec3.new(-2.0, 1.1547, 0.0), f_u, ca_v, f_v)
+    assert off_axis.tau_ok
+    // A metal has no cone at all: its tip is its CA.
+    let metal = pair_geom(f_u, f_u, ca_v, f_v)
+    assert !metal.cone_u && metal.cone_v && !metal.tau_ok
+    assert (metal.key(0).bits >> 7) & 7 == 0
+    let probe = pair_probe(metal, slack_of(1.25))
+    assert probe.cu_lo == 0 && probe.cu_hi == 0
+    assert probe.tau == (1 << TAU_GUARD).to_u16()
+    // A hand-built dihedral: CA_u up, CA_v towards the viewer looking down the axis from u.
+    let quarter = pair_geom(Vec3.new(0.0, 2.0, 0.0), f_u, Vec3.new(6.0, 0.0, 2.0), f_v)
+    assert quarter.tau_ok
+    assert angle_gap(quarter.tau.abs(), std.f64.PI / 2.0) < 1.0e-9
+    let opposite = pair_geom(Vec3.new(0.0, 2.0, 0.0), f_u, Vec3.new(6.0, 0.0, -2.0), f_v)
+    assert angle_gap(opposite.tau, 0.0 - quarter.tau) < 1.0e-9
+    let cis = pair_geom(Vec3.new(0.0, 2.0, 0.0), f_u, Vec3.new(6.0, 2.0, 0.0), f_v)
+    assert angle_gap(cis.tau, 0.0) < 1.0e-9
+    let trans = pair_geom(Vec3.new(0.0, 2.0, 0.0), f_u, Vec3.new(6.0, -2.0, 0.0), f_v)
+    assert angle_gap(trans.tau, std.f64.PI) < 1.0e-9
+}
+
+// ---- lookups ---------------------------------------------------------------------------------
+
+test "pair lookups: a copy with every atom moved by up to the slack is always found" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let amount = 0.02 + t.pick(600).to_f64() / 1000.0
+    let moved = TwoEnds {
+        ca_u: e.ca_u.add(gen_step(mut t, amount)),
+        f_u: e.f_u.add(gen_step(mut t, amount)),
+        ca_v: e.ca_v.add(gen_step(mut t, amount)),
+        f_v: e.f_v.add(gen_step(mut t, amount)),
+    }
+    // Two atoms moved by `amount` change the distance between them by up to twice that.
+    let slack = ProbeSlack { ff: 2.0 * amount + 1.0e-9, ca: 2.0 * amount + 1.0e-9, atom: amount + 1.0e-9 }
+    let ta = t.pick(20).to_u8()
+    let tb = if t.pick(3) == 0 { ta } else { t.pick(20).to_u8() }
+    let a = Site { aa: ta, ca: moved.ca_u, cb: moved.f_u }
+    let b = Site { aa: tb, ca: moved.ca_v, cb: moved.f_v }
+    let stored = if t.bool() { site_pair_key(a, moved.f_u, b, moved.f_v) } else { site_pair_key(b, moved.f_v, a, moved.f_u) }
+    let lookups: Vec<PairLookup> = []
+    pair_lookups(.Exact, ta, tb, e.geom(), slack, mut lookups)
+    assert looked_up(lookups, stored)
+    // The lookups of one pair never name a key twice.
+    let named: Vec<PairKey> = []
+    let total: u64 = 0
+    for l in lookups {
+        probe_keys(l.probe, l.id, mut named)
+        total += l.probe.count()
+    }
+    assert named.len() == total
+    for k in named { assert looked_up(lookups, k) }
+    if ta != tb {
+        named.sort()
+        for i in 1..named.len() { assert named[i - 1] != named[i] }
+    }
+}
+
+test "pair lookups: group mode reaches every pair of the two groups, exact mode only its own" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let g = e.geom()
+    let ta = t.pick(20).to_u8()
+    let tb = t.pick(20).to_u8()
+    let slack = slack_of(DEFAULT_TOLERANCE)
+    let exact: Vec<PairLookup> = []
+    pair_lookups(.Exact, ta, tb, g, slack, mut exact)
+    let lo = if ta < tb { ta } else { tb }
+    let hi = if ta < tb { tb } else { ta }
+    for l in exact { assert l.id == pair_id(lo, hi) }
+    assert exact.len() >= 1 && exact.len() <= 2
+    let grouped: Vec<PairLookup> = []
+    pair_lookups(.Group, ta, tb, g, slack, mut grouped)
+    // A stored pair of any two members, handed over in either order, is found.
+    for a in 0..20 {
+        if aa_group(a.to_u8()) != aa_group(ta) { continue }
+        for b in 0..20 {
+            if aa_group(b.to_u8()) != aa_group(tb) { continue }
+            let sa = Site { aa: a.to_u8(), ca: e.ca_u, cb: e.f_u }
+            let sb = Site { aa: b.to_u8(), ca: e.ca_v, cb: e.f_v }
+            assert looked_up(grouped, site_pair_key(sa, e.f_u, sb, e.f_v))
+            assert looked_up(grouped, site_pair_key(sb, e.f_v, sa, e.f_u))
+        }
+    }
+    for l in grouped {
+        // Nothing outside the two groups: every pair id named is one of two members.
+        let found = false
+        for a in 0..20 {
+            for b in a..20 {
+                if pair_id(a.to_u8(), b.to_u8()) != l.id { continue }
+                let straight = aa_group(a.to_u8()) == aa_group(ta) && aa_group(b.to_u8()) == aa_group(tb)
+                let crossed = aa_group(b.to_u8()) == aa_group(ta) && aa_group(a.to_u8()) == aa_group(tb)
+                if straight || crossed { found = true }
+            }
+        }
+        assert found
+    }
+}
+
+test "pair lookups: a tolerance of 1.25 Å names a small share of a shard's keys" (seed: u64, mut t: std.Tape) {
+    let e = gen_two_ends(mut t)
+    let g = e.geom()
+    let probe = pair_probe(g, slack_of(DEFAULT_TOLERANCE))
+    assert probe.count() >= 1
+    assert probe.count() <= LOCAL_KEYS
+    assert probe.admits(g.key(0))
+    // No slack at all names exactly the pair's own key.
+    let own = pair_probe(g, slack_of(0.0))
+    assert own.count() == 1
+    let keys: Vec<PairKey> = []
+    probe_keys(own, 3, mut keys)
+    assert keys.len() == 1 && keys[0] == g.key(3)
+}
+
+// ---- enumeration -----------------------------------------------------------------------------
+
+test "pairs: every pair inside the window once, none outside, in any residue order" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(0, 24)
+    let pocket = gen_pocket(mut t, n, 4)
+    let sites = pair_sites_of(pocket)
+    let tips = tips_of(pocket)
+    let window = PairWindow { max_ff: 4.0 + t.pick(900).to_f64() / 100.0, max_ca: 4.0 + t.pick(900).to_f64() / 100.0 }
+    let keys: Vec<u32> = []
+    let found = enumerate_pairs(sites, tips, window, mut keys)
+    assert found == keys.len()
+    let expected: Vec<u32> = []
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if window.holds(tips[i].at.dist(tips[j].at), sites[i].ca.dist(sites[j].ca)) {
+                expected.push(site_pair_key(sites[i], tips[i].at, sites[j], tips[j].at).bits)
+            }
+        }
+    }
+    keys.sort()
+    expected.sort()
+    assert keys == expected
+    // A moved and shuffled copy has the same pairs.
+    let moved = shuffled_pocket(mut t, moved_pocket(pocket, gen_rigid(mut t)))
+    let again: Vec<u32> = []
+    assert enumerate_pairs(pair_sites_of(moved), tips_of(moved), window, mut again) == found
+}
+
+/// The alignment sites of `pocket`.
+priv fn sites_of(pocket: Vec<ResidueFrame>) -> Vec<Site> { [Site.of(r) for r in pocket] }
+
+/// `pocket` with every CA, CB and tip pushed up to `amount` Å in its own random direction.
+priv fn jittered_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>, amount: f64) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for r in pocket {
+        let ca_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        let cb_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        let tip_step = gen_direction(mut t).scale(amount * t.pick(1001).to_f64() / 1000.0)
+        out.push(ResidueFrame { ca: r.ca.add(ca_step), cb: r.cb.add(cb_step), tip: r.tip.add(tip_step), ..r.clone() })
+    }
+    out
+}
+
+/// `pocket` with residue `i` given amino acid `(first + i) % 20`: no two residues alike.
+priv fn with_distinct_types(pocket: Vec<ResidueFrame>, first: u64) -> Vec<ResidueFrame> {
+    let out: Vec<ResidueFrame> = []
+    for i in 0..pocket.len() {
+        let r = pocket[i]
+        let aa = ((first + i) % 20).to_u8()
+        out.push(ResidueFrame { res_name: aa_name(aa), aa, ..r.clone() })
+    }
+    out
+}
+
+/// `pocket` in a random order.
+priv fn shuffled_pocket(mut t: std.Tape, pocket: Vec<ResidueFrame>) -> Vec<ResidueFrame> {
+    let order: Vec<u64> = [i for i in 0..pocket.len()]
+    let i = order.len()
+    while i > 1 {
+        let j = t.pick(i)
+        let s = order[i - 1]
+        order[i - 1] = order[j]
+        order[j] = s
+        i -= 1
+    }
+    [pocket[k].clone() for k in order]
+}

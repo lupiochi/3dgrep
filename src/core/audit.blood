@@ -59,6 +59,8 @@ pub struct AuditPlan {
     pub ligand: Option<str> = .None,
     /// Residues with an atom this close to a ligand form its pocket, in Å.
     pub radius: f64 = DEFAULT_POCKET_RADIUS,
+    /// A pocket of more residues is cut to this many, those nearest the ligand.
+    pub max_pocket_residues: u64 = DEFAULT_MAX_POCKET_RESIDUES,
     pub min_ligand_atoms: u64 = AUDIT_MIN_LIGAND_ATOMS,
     /// Sites of fewer residues are left out and counted.
     pub min_residues: u64 = AUDIT_MIN_RESIDUES,
@@ -71,11 +73,13 @@ pub struct AuditPlan {
 }
 
 /// The search a site is audited with unless the caller says otherwise: exact amino acids, CA,
-/// CB and functional tip under 1.5 Å, at least `AUDIT_COVERAGE` of the site.
+/// CB and functional tip under 1.5 Å, at least `AUDIT_COVERAGE` of the site. An audit reports
+/// no E-value, so it does not search for each site's mirror image either.
 pub fn audit_search_options() -> SearchOptions {
     let opts = SearchOptions.new()
     opts.coverage = AUDIT_COVERAGE
     opts.adaptive = false
+    opts.calibration = .Fixed
     opts.max_hits = AUDIT_HITS_READ
     opts
 }
@@ -304,7 +308,7 @@ priv fn audit_sites_of(structure: Structure, plan: AuditPlan, mut left_out: Vec<
         .None => ligand_ids(structure, plan.min_ligand_atoms),
     }
     for het_id in ligands {
-        let pocket = try { extract_pocket_around_ligand(structure, het_id, plan.radius)? } catch {
+        let pocket = try { extract_pocket_around_ligand(structure, het_id, plan.radius, plan.max_pocket_residues)? } catch {
             PocketError { why } => {
                 // A structure without the one ligand asked for has no site; that is not news.
                 if plan.ligand is .None { left_out.push("${structure.id} $het_id: $why") }
@@ -329,9 +333,17 @@ pub fn site_coverage(n: u64, plan: AuditPlan) -> f64 {
 pub fn audit_structure(index: IndexView, structure: Structure, plan: AuditPlan) -> FileAudit {
     let found = FileAudit { id: structure.id.clone(), sites: [], left_out: [] }
     let asked = audit_sites_of(structure, plan, mut found.left_out)
+    // A pocket found automatically that is smaller than the smallest match that counts could
+    // only leak by being matched whole, on fewer residues than `min_matched` was set to trust:
+    // it is left out. A site the caller named, by ligand or by residues, is audited as asked.
+    let automatic = plan.named.len() == 0 && plan.ligand is .None
     for site in move asked {
         if site.residues.len() < plan.min_residues {
             found.left_out.push("${structure.id} ${site.name}: ${site.residues.len()} residues, fewer than ${plan.min_residues}")
+            continue
+        }
+        if automatic && site.residues.len() < plan.min_matched {
+            found.left_out.push("${structure.id} ${site.name}: ${site.residues.len()} residues, fewer than the ${plan.min_matched} a match needs")
             continue
         }
         let labels: Vec<str> = [r.label() for r in site.residues]

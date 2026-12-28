@@ -157,20 +157,20 @@ test "virtual CB is L-handed and moves rigidly with the backbone" {
 test "pocket: residues within the radius of the first ligand copy" {
     let data = bytes_of(sample_cif())
     let s = parse_structure("T", data.view_of())?
-    let pocket = extract_pocket_around_ligand(s, "BEN", 4.0)?
+    let pocket = extract_pocket_around_ligand(s, "BEN", 4.0, DEFAULT_MAX_POCKET_RESIDUES)?
     assert pocket.len() == 1
     assert pocket[0].label() == "A:SER2A"
     // A wider radius reaches further residues.
-    let wide = extract_pocket_around_ligand(s, "BEN", 12.0)?
+    let wide = extract_pocket_around_ligand(s, "BEN", 12.0, DEFAULT_MAX_POCKET_RESIDUES)?
     assert wide.len() == 3
 }
 
 test "pocket: a missing ligand or a bad radius is a typed error" {
     let data = bytes_of(sample_cif())
     let s = parse_structure("T", data.view_of())?
-    let missing = try extract_pocket_around_ligand(s, "ZZZ", 5.0)
+    let missing = try extract_pocket_around_ligand(s, "ZZZ", 5.0, DEFAULT_MAX_POCKET_RESIDUES)
     assert missing is .Err(_)
-    let bad = try extract_pocket_around_ligand(s, "BEN", -1.0)
+    let bad = try extract_pocket_around_ligand(s, "BEN", -1.0, DEFAULT_MAX_POCKET_RESIDUES)
     assert bad is .Err(_)
 }
 
@@ -283,7 +283,7 @@ test "test_cif_fuzz: truncated and corrupted input ends in ParseError, never a t
         .Ok(s) => {
             assert atoms_are_sane(s.atoms)
             // Pocket extraction on whatever survived must also end cleanly.
-            let pocket = try extract_pocket_around_ligand(s, "BEN", 6.0)
+            let pocket = try extract_pocket_around_ligand(s, "BEN", 6.0, DEFAULT_MAX_POCKET_RESIDUES)
             match pocket {
                 .Ok(p) => assert p.len() > 0,
                 .Err(e) => assert e.why.len > 0,

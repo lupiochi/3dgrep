@@ -10,26 +10,21 @@
 *.exp
 *.o
 *.obj
-
 # Windows debug symbols share their extension with PDB structure files, so only the ones a
 # build drops next to the binary are ignored: a structure in a subfolder such as testdata/ is
 # still tracked.
 /*.pdb
-
 # Index outputs of `3dgrep index`
 *.3dg
 *.idx
 *.db
-
 # Temporary test and smoke-test artifacts
 *.tmp
 *.log
 /tmp/
 /scratch/
-
 # macOS
 .DS_Store
-
 # Benchmark (bench/): the downloaded corpus, the indexes built from it and the runner's raw
 # output stay out of git. The scripts, bench/manifest.json and bench/RESULTS.md are tracked.
 /bench/data/
@@ -76,7 +71,6 @@
 !/bench/HUMAN_PROTEOME.md
 !/bench/SPLIT_LEAKAGE.md
 !/bench/holo_manifest.json
-
 # Launch media. film/ (the trailer) and web/ (the browser viewer's WebAssembly module) are Blood
 # packages of their own with their own build folders; site/ is the static site and is tracked
 # whole, the shipped site/*.wasm included, as are the finished trailer and stills in film/out/.
@@ -94,3 +88,19 @@
 /web/**/*.wat
 !/film/out/*.mp4
 !/film/out/*.png
+# Full M-CSA benchmark structures
+bench/data_mcsa/
+# v2 corpora, partial downloads, and built indexes (kept on disk)
+bench/*.part
+bench/*.tar
+bench/*.tar.gz
+bench/*.3dg
+bench/data_holo/structures/4PTH.cif
+bench/bin/foldseek/bin/foldseek
+bench/human_afdb/index/human_groups.3dg
+bench/human_afdb/index/human.3dg
+bench/human_afdb/index/folddisco/index.offset
+bench/human_afdb/index/folddisco/index
+bench/tmp/mcsa_full/homologues_residues.json
+bench/tmp/holo_v2_xdwm4h_z/random_1/train/4PTH.cif
+bench/UP000005640_9606_HUMAN_v6.tar.part

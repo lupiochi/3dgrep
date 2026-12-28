@@ -2,51 +2,61 @@
 /// reads the bytes; getting them on and off disk is `src/io/store.blood`.
 ///
 /// Part A is a compact residue table: every structure's residues as three quantized points
-/// each, enough to verify and superpose a match without opening the structure's file again.
-/// Part B says which structures hold which triplet keys, and nothing about where: a key's
-/// posting is a list of structure numbers. A search votes with part B and then finds the
-/// matching triplets of each voted structure in part A (`search.blood`).
+/// each (CA, CB and the functional tip F), enough to verify and superpose a match without
+/// opening the structure's file again, and the background statistics E-values are worked out
+/// from. Part B says which structures hold which residue-pair keys (`pair_key.blood`), and
+/// nothing about where: a key's posting is a list of structure numbers. A search gathers
+/// candidates from part B and then finds the matching residues of each in part A
+/// (`search.blood`).
 ///
 /// All integers are little-endian. Layout:
 ///
 /// ```text
-/// header      160 bytes   magic "3DGIDX04", flags, CA window, counts, section offsets, length
-/// structures  (S+1) x 48  name and source path string ids (u32), first residue, first chain
-///                         run, first odd name (u32), coordinate step (f32), box centre (3 f64);
-///                         the last row is a sentinel
-/// chain runs  C x 8       first residue (u32), chain string id (u32): a chain is named once
-///                         per run of residues, not once per residue
+/// header      192 bytes   magic "3DGIDX05", flags, pair window, counts, section offsets, length
+/// structures  (S+1) x 32  name and source path string ids, first residue, first chain run,
+///                         first odd name, first block, residue pairs inside the window (u32
+///                         each), padding; the last row is a sentinel
+/// chain runs  C x 16      first residue (u32), chain string id (u32), residue number of the
+///                         first residue (i32), its insertion code (u8), padding: a run is a
+///                         stretch of one chain numbered consecutively, so a residue's number
+///                         is its run's plus its place in the run
 /// odd names   O x 8       residue (u32), name string id (u32): the residues whose name is not
-///                         the standard one of their amino acid (`MSE`, `SEC`, ...)
-/// residues    R x 24      CA, CB and functional tip as 9 x i16 steps from the box centre,
-///                         amino acid (bits 0..4; bit 6 virtual CB, bit 7 odd name), confidence
-///                         (bits 0..6 pLDDT 0..100, bit 7 has a tip), insertion code, residue
-///                         number (i24)
+///                         the standard one of their type (`MSE`, `SEC`, `MN3`, ...)
+/// blocks      (B+1) x 16  origin (3 x f32, Å), first residue (u32); the last row is a sentinel
+/// residues    R x 20      CA, CB and F as 9 x i16 steps of 0.002 Å from the block's origin,
+///                         type (bits 0..4 type code; bit 5 has a tip, bit 6 virtual CB, bit 7
+///                         odd name), pLDDT (0..100)
 /// strings     (N+1) x 8   end-to-end offsets into the string bytes, then the bytes, padded to 8
-/// shards      257 x 16    where each of the 256 key shards keeps its directory and its
-///                         postings (two u64 file offsets); the last row is a sentinel
-/// shard data  per shard   directory: K x 8, a key's low 32 bits and the byte offset of its
-///                         posting list inside the shard (u32 each), sorted by key; then the
-///                         posting lists: ascending structure numbers, the first as a varint,
-///                         the rest as varint differences
+/// background  240 bytes   residues of each of the 27 type codes (u64), then mean pairs per
+///                         structure, mean residues per structure and mean pair partners per
+///                         residue (f64)
+/// shards      257 x 8     where each of the 256 key shards starts (u64 file offsets); the
+///                         last entry is where the last one ends
+/// shard data  per shard   key count (u32), directory kind (u32), where the posting lists
+///                         start (u64, from the shard's start); one u64 per 64 keys: where the
+///                         list of key 64 j starts among the posting lists; the directory; the
+///                         posting lists, key after key: the list's length as a varint, then
+///                         its structure numbers in Elias-Fano code (`elias_fano.blood`)
 /// ```
 ///
-/// A structure's coordinates are stored as 16-bit steps from the centre of its bounding box. The
-/// step is the structure's own: its largest extent divided by 65534 (0.0008 Å for a protein
-/// 50 Å across, 0.004 Å for a 256 Å complex) and never finer than `QUANT_STEP`. So a stored
-/// atom is within half a step of the file's on each axis, and nothing ever overflows. Keys are
-/// computed from the stored coordinates, not the file's, so what a search verifies is exactly
-/// what was hashed.
+/// A shard's directory says which of its 262,144 possible keys it holds, and the rank of each
+/// among them. A shard with few keys lists them (`u32` each, ascending); one with many keeps a
+/// bit per possible key and, for every 512 bits, how many keys come before (`u32`). A lookup
+/// finds the key's rank, jumps to the nearest sampled list before it and steps over at most 63
+/// lists, each by its length alone.
 ///
-/// A key's shard is its top 8 bits (`TripletKey.shard`). Shards share nothing, which is what
-/// lets `encode_shard` run for all 256 at once (`src/io/indexer.blood`).
+/// Coordinates are stored in blocks: at most 128 consecutive residues whose atoms all lie
+/// within 64 Å of the block's origin on every axis (the CA of its first residue). Inside a
+/// block every coordinate is a 16-bit count of 0.002 Å steps, so a stored atom is within
+/// 0.001 Å of the file's on each axis whatever the size of the structure. Keys are computed
+/// from the stored coordinates, not the file's, so what a search verifies is exactly what was
+/// hashed.
 ///
-/// The header's CA window is the one queries draw their triplets from. The keys cover a wider
-/// envelope around it (`envelope_min` to `envelope_max`), so a triplet whose sides sit just
-/// outside the window in one structure and just inside in another is still met.
+/// A key's shard is its pair id (`PairKey.shard`). Shards share nothing, which is what lets
+/// `encode_shard` run for all 256 at once (`src/io/indexer.blood`).
 ///
 /// A reader never decodes the whole image: `IndexView` keeps the bytes (usually a read-only
-/// memory map), binary-searches a shard's directory in place and decodes one structure's
+/// memory map), looks a key up in its shard's directory in place and decodes one structure's
 /// residues at a time. Every accessor checks its bounds and fails with `IndexError` on a damaged
 /// image instead of trapping.
 namespace grep3d
@@ -57,143 +67,123 @@ pub struct IndexError {
     pub why: str,
 }
 
-priv const INDEX_MAGIC: str = "3DGIDX04"
-/// The magic of images written before the 1.5 Å / 1.25 Å bins: other keys.
-priv const INDEX_MAGIC_V1: str = "3DGIDX01"
-/// The magic of images written before a structure row named its source file: 16-byte rows.
-priv const INDEX_MAGIC_V2: str = "3DGIDX02"
-/// The magic of images that listed three residues per triplet: 64-bit keys, 12-byte postings.
-priv const INDEX_MAGIC_V3: str = "3DGIDX03"
-priv const INDEX_HEADER_LEN: u64 = 160
-priv const STRUCTURE_ROW: u64 = 48
-priv const PAIR_ROW: u64 = 8
+priv const INDEX_MAGIC: str = "3DGIDX05"
+/// What the magic of every earlier format starts with; the eighth byte is `1` to `4`.
+priv const INDEX_MAGIC_STEM: str = "3DGIDX0"
+priv const INDEX_HEADER_LEN: u64 = 192
+priv const STRUCTURE_ROW: u64 = 32
+priv const RUN_ROW: u64 = 16
+priv const ODD_ROW: u64 = 8
+priv const BLOCK_ROW: u64 = 16
 /// Bytes one residue takes in an index.
-pub const RESIDUE_ROW: u64 = 24
-priv const SHARD_ROW: u64 = 16
-priv const KEY_ROW: u64 = 8
-priv const FLAG_GROUPS: u64 = 1
-priv const AA_MASK: u8 = 31
-priv const AA_VIRTUAL_CB: u8 = 64
-priv const AA_ODD_NAME: u8 = 128
-priv const CONF_HAS_TIP: u8 = 128
-priv const CONF_MASK: u8 = 127
-priv const SEQ_LIMIT: i64 = 8_388_607
+pub const RESIDUE_ROW: u64 = 20
+priv const STATS_BYTES: u64 = (TYPE_CODES + 3) * 8
+priv const TYPE_MASK: u8 = 31
+priv const TYPE_HAS_TIP: u8 = 32
+priv const TYPE_VIRTUAL_CB: u8 = 64
+priv const TYPE_ODD_NAME: u8 = 128
+priv const SEQ_LIMIT: i64 = 2_147_483_647
 
-/// The finest step coordinates are stored in, in Å (1/4096): what a structure up to 16 Å across
-/// gets. A larger one gets the finest step that still spans it in 16 bits.
-pub const QUANT_STEP: f64 = 0.000244140625
+/// The step coordinates are stored in, in Å.
+pub const QUANT_STEP: f64 = 0.002
 priv const QUANT_MAX: f64 = 32767.0
+/// The most residues one coordinate block holds.
+pub const BLOCK_RESIDUES: u64 = 128
+/// How far from its block's origin an atom may lie on each axis, in Å.
+pub const BLOCK_REACH: f64 = 64.0
 
 /// What goes into an index.
 @derive(Copy, Show)
 pub struct BuildOptions {
-    /// CA-CA window of query triplets, in Å. The index stores a padded envelope around it.
-    pub min_dist: f64 = DEFAULT_MIN_DIST,
-    pub max_dist: f64 = DEFAULT_MAX_DIST,
-    /// Also store physicochemical-group keys, so queries can match by group. Doubles the keys.
-    pub groups: bool = false,
+    /// The pairs an index holds: residues whose functional tips are within `max_ff` Å or whose
+    /// CA atoms are within `max_ca` Å.
+    pub max_ff: f64 = DEFAULT_MAX_FF,
+    pub max_ca: f64 = DEFAULT_MAX_CA,
 }
 
 /// Refuses windows the key cannot represent.
 pub fn BuildOptions.validate(opts: BuildOptions) fails { IndexError } {
-    if !(opts.min_dist >= 0.0) || !(opts.max_dist > opts.min_dist) {
-        fail IndexError { why: "the CA-CA window must satisfy 0 <= min < max" }
+    if !(opts.max_ff > WINDOW_PAD) || !(opts.max_ca > WINDOW_PAD) {
+        fail IndexError { why: "the pair window must reach past $WINDOW_PAD Å on both distances" }
     }
-    if opts.max_dist > MAX_INDEXABLE_DIST {
-        fail IndexError { why: "the CA-CA window cannot reach past $MAX_INDEXABLE_DIST Å" }
+    if opts.max_ff > MAX_PAIR_DIST || opts.max_ca > MAX_PAIR_DIST {
+        fail IndexError { why: "the pair window cannot reach past $MAX_PAIR_DIST Å" }
     }
 }
 
-/// The shortest CA-CA side of a stored triplet for a window that starts at `min_dist`.
-pub fn envelope_min(min_dist: f64) -> f64 {
-    if min_dist > ENVELOPE_PAD_BELOW { min_dist - ENVELOPE_PAD_BELOW } else { 0.0 }
-}
-
-/// The longest CA-CA side of a stored triplet for a window that ends at `max_dist`.
-pub fn envelope_max(max_dist: f64) -> f64 { max_dist + ENVELOPE_PAD_ABOVE }
+/// The window of pairs these options store.
+pub fn BuildOptions.window(opts: BuildOptions) -> PairWindow { PairWindow { max_ff: opts.max_ff, max_ca: opts.max_ca } }
 
 // ── quantized coordinates ────────────────────────────────────────────────────────────────────
 
-/// How one structure's coordinates are stored: `origin + steps * scale`, steps in 16 bits.
+/// One coordinate block: the residues from `first` on (numbered from the structure's first
+/// residue) are stored as steps from `origin`, whose coordinates are values an `f32` holds
+/// exactly, since that is what the file stores.
 @derive(Copy, Show)
-pub struct Quantizer {
-    /// The centre of the structure's bounding box.
+pub struct Block {
     pub origin: Vec3,
-    /// Å per step: the structure's largest extent over 65534, and at least `QUANT_STEP`: 0.0008 Å
-    /// for a 50 Å protein, 0.004 Å for a 256 Å complex, never an overflow. Always a value an
-    /// `f32` holds exactly, since that is what the file stores.
-    pub scale: f64,
+    pub first: u32,
 }
 
-priv fn lower(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
-priv fn upper(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
-
-/// The quantizer that fits every CA, CB and tip of `residues`.
-pub fn Quantizer.fit(residues: [ResidueFrame]) -> Quantizer {
-    if residues.len == 0 { return Quantizer { origin: Vec3.zero(), scale: QUANT_STEP } }
-    let lo = residues[0].ca
-    let hi = residues[0].ca
-    for r in residues {
-        let tip = if r.has_tip { r.tip } else { r.cb }
-        let points: [Vec3; 3] = [r.ca, r.cb, tip]
-        for p in points {
-            lo = Vec3 { x: lower(lo.x, p.x), y: lower(lo.y, p.y), z: lower(lo.z, p.z) }
-            hi = Vec3 { x: upper(hi.x, p.x), y: upper(hi.y, p.y), z: upper(hi.z, p.z) }
-        }
-    }
-    let origin = lo.add(hi).scale(0.5)
-    let half = upper(upper(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z) * 0.5
-    // A millionth of slack: rounding the step to an f32 cannot then leave it too small.
-    let need = half / QUANT_MAX * 1.000001
-    let scale = if need > QUANT_STEP { need } else { QUANT_STEP }
-    Quantizer { origin, scale: scale.to_f32().to_f64() }
-}
-
-/// The step count of coordinate `x` along an axis centred on `centre`, held to 16 bits.
-priv fn Quantizer.steps(q: Quantizer, x: f64, centre: f64) -> u16 {
-    let s = ((x - centre) / q.scale).round()
+/// The step count of coordinate `x` along an axis that starts at `origin`, held to 16 bits.
+priv fn quant_steps(x: f64, origin: f64) -> u16 {
+    let s = ((x - origin) / QUANT_STEP).round()
     let held = if !(s >= 0.0 - QUANT_MAX) { 0.0 - QUANT_MAX } else if s > QUANT_MAX { QUANT_MAX } else { s }
     ((held.to_i64() + 65536).to_u64() & 0xffff).to_u16()
 }
 
-priv fn push_point(mut out: std.bytes.Bytes, q: Quantizer, p: Vec3) {
-    out.push_u16_le(q.steps(p.x, q.origin.x))
-    out.push_u16_le(q.steps(p.y, q.origin.y))
-    out.push_u16_le(q.steps(p.z, q.origin.z))
+priv fn push_point(mut out: std.bytes.Bytes, origin: Vec3, p: Vec3) {
+    out.push_u16_le(quant_steps(p.x, origin.x))
+    out.push_u16_le(quant_steps(p.y, origin.y))
+    out.push_u16_le(quant_steps(p.z, origin.z))
 }
 
-/// The point stored at byte `at` of `rows`.
-priv fn Quantizer.point(q: Quantizer, rows: [u8], at: u64) -> Vec3 {
+/// The point stored at byte `at` of `rows`, in a block that starts at `origin`.
+priv fn stored_point(rows: [u8], at: u64, origin: Vec3) -> Vec3 {
     Vec3 {
-        x: q.origin.x + std.bytes.load_i16_le(rows, at).to_f64() * q.scale,
-        y: q.origin.y + std.bytes.load_i16_le(rows, at + 2).to_f64() * q.scale,
-        z: q.origin.z + std.bytes.load_i16_le(rows, at + 4).to_f64() * q.scale,
+        x: origin.x + std.bytes.load_i16_le(rows, at).to_f64() * QUANT_STEP,
+        y: origin.y + std.bytes.load_i16_le(rows, at + 2).to_f64() * QUANT_STEP,
+        z: origin.z + std.bytes.load_i16_le(rows, at + 4).to_f64() * QUANT_STEP,
     }
 }
 
+/// True when `p` can be stored in a block that starts at `origin`.
+priv fn within_block(p: Vec3, origin: Vec3) -> bool {
+    (p.x - origin.x).abs() <= BLOCK_REACH && (p.y - origin.y).abs() <= BLOCK_REACH && (p.z - origin.z).abs() <= BLOCK_REACH
+}
+
 /// Decodes residue rows (`RESIDUE_ROW` bytes each) into what hashing and alignment use: appends
-/// one `Site` and one `Tip` per residue. `rows.len` must be a multiple of `RESIDUE_ROW`.
-pub fn decode_rows(rows: [u8], q: Quantizer, mut sites: Vec<Site>, mut tips: Vec<Tip>) {
+/// one `Site` and one `Tip` per residue. `rows.len` must be a multiple of `RESIDUE_ROW`, and
+/// `blocks` must start with a block whose first residue is 0 unless there are no rows.
+pub fn decode_rows(rows: [u8], blocks: [Block], mut sites: Vec<Site>, mut tips: Vec<Tip>) {
     let n = rows.len / RESIDUE_ROW
+    if blocks.len == 0 { return }
+    let b: u64 = 0
     for i in 0..n {
+        while b + 1 < blocks.len && blocks[b + 1].first.to_u64() <= i { b += 1 }
+        let origin = blocks[b].origin
         let at = i * RESIDUE_ROW
-        let conf = rows[at + 19]
-        let cb = q.point(rows, at + 6)
-        let has_tip = conf & CONF_HAS_TIP != 0
-        sites.push(Site { aa: rows[at + 18] & AA_MASK, ca: q.point(rows, at), cb })
-        tips.push(Tip { at: if has_tip { q.point(rows, at + 12) } else { cb }, present: has_tip, plddt: (conf & CONF_MASK).to_f64() })
+        let kind = rows[at + 18]
+        let cb = stored_point(rows, at + 6, origin)
+        let has_tip = kind & TYPE_HAS_TIP != 0
+        sites.push(Site { aa: kind & TYPE_MASK, ca: stored_point(rows, at, origin), cb })
+        tips.push(Tip { at: if has_tip { stored_point(rows, at + 12, origin) } else { cb }, present: has_tip, plddt: rows[at + 19].to_f64() })
     }
 }
 
 // ── building ─────────────────────────────────────────────────────────────────────────────────
 
-/// A run of residues of one chain, starting at residue `first` of its structure.
+/// A run of consecutively numbered residues of one chain, starting at residue `first` of its
+/// structure, which is numbered `seq` and has insertion code `ins` (a space for none). A
+/// residue with an insertion code is a run by itself.
 pub struct ChainRun {
     pub first: u32,
     pub chain: str,
+    pub seq: i64,
+    pub ins: u8,
 }
 
-/// A residue whose name is not the standard one of its amino acid.
+/// A residue whose name is not the standard one of its type.
 pub struct OddName {
     pub residue: u32,
     pub name: str,
@@ -205,15 +195,15 @@ pub struct HashedStructure {
     /// The file the structure was read from, as the indexer was given it; empty when there is
     /// none. The index only records it: a viewer uses it to fetch the atoms the index leaves out.
     pub source: str = "",
-    pub quant: Quantizer,
     /// `RESIDUE_ROW` bytes per residue, as they go into the image.
     pub rows: Vec<u8>,
+    pub blocks: Vec<Block>,
     pub chains: Vec<ChainRun>,
     pub odd_names: Vec<OddName>,
-    /// The keys of the structure's triplets, ascending, each once.
-    pub keys: Vec<u64>,
-    /// How many triplets were hashed, before equal keys were merged.
-    pub triplets: u64,
+    /// The keys of the structure's residue pairs, ascending, each once.
+    pub keys: Vec<u32>,
+    /// How many pairs were hashed, before equal keys were merged.
+    pub pairs: u64,
 }
 
 /// How many residues the structure holds.
@@ -222,57 +212,86 @@ pub fn HashedStructure.residue_count(h: HashedStructure) -> u64 { h.rows.len() /
 /// Quantizes and hashes one structure's residues. This is the per-file work the indexer runs in
 /// parallel. The keys are those of the quantized coordinates.
 pub fn hash_structure(id: str, residues: [ResidueFrame], opts: BuildOptions) -> HashedStructure fails { IndexError } {
-    let quant = Quantizer.fit(residues)
-    let rows = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.with_capacity(residues.len * RESIDUE_ROW)
+    let blocks: Vec<Block> = []
     let chains: Vec<ChainRun> = []
     let odd_names: Vec<OddName> = []
+    let origin = Vec3.zero()
+    let held: u64 = 0
+    let last_ins: u8 = ' '
     for i in 0..residues.len {
         let r = residues[i]
         if r.res_seq > SEQ_LIMIT || r.res_seq < 0 - SEQ_LIMIT {
-            fail IndexError { why: "residue number ${r.res_seq} does not fit an index (24 bits)" }
+            fail IndexError { why: "residue number ${r.res_seq} does not fit an index (32 bits)" }
         }
-        if i == 0 || residues[i - 1].chain != r.chain {
-            chains.push(ChainRun { first: i.to_u32(), chain: r.chain.clone() })
+        let tip = if r.has_tip { r.tip } else { r.cb }
+        if blocks.len() == 0 || held == BLOCK_RESIDUES || !within_block(r.ca, origin) || !within_block(r.cb, origin) || !within_block(tip, origin) {
+            origin = Vec3 { x: r.ca.x.to_f32().to_f64(), y: r.ca.y.to_f32().to_f64(), z: r.ca.z.to_f32().to_f64() }
+            if !origin.is_finite() || !r.cb.is_finite() || !tip.is_finite() {
+                fail IndexError { why: "residue ${r.label()} has a coordinate that is not finite" }
+            }
+            blocks.push(Block { origin, first: i.to_u32() })
+            held = 0
         }
+        held += 1
+        let ins: u8 = if r.ins_code > ' ' && r.ins_code < 127 { r.ins_code } else { ' ' }
+        if i == 0 || residues[i - 1].chain != r.chain || residues[i - 1].res_seq + 1 != r.res_seq || ins != ' ' || last_ins != ' ' {
+            chains.push(ChainRun { first: i.to_u32(), chain: r.chain.clone(), seq: r.res_seq, ins })
+        }
+        last_ins = ins
         let aa = if r.aa < AA_UNKNOWN { r.aa } else { AA_UNKNOWN }
         let odd = r.res_name != aa_name(aa)
         if odd { odd_names.push(OddName { residue: i.to_u32(), name: r.res_name.clone() }) }
-        push_point(mut rows, quant, r.ca)
-        push_point(mut rows, quant, r.cb)
-        push_point(mut rows, quant, if r.has_tip { r.tip } else { r.cb })
-        rows.push_byte(aa | (if r.virtual_cb { AA_VIRTUAL_CB } else { 0 }) | (if odd { AA_ODD_NAME } else { 0 }))
+        push_point(mut rows, origin, r.ca)
+        push_point(mut rows, origin, r.cb)
+        push_point(mut rows, origin, tip)
+        rows.push_byte(aa | (if r.has_tip { TYPE_HAS_TIP } else { 0 }) | (if r.virtual_cb { TYPE_VIRTUAL_CB } else { 0 }) | (if odd { TYPE_ODD_NAME } else { 0 }))
         let plddt = if !(r.plddt >= 0.0) { 0.0 } else if r.plddt > 100.0 { 100.0 } else { r.plddt.round() }
-        rows.push_byte(plddt.to_u64().to_u8() | (if r.has_tip { CONF_HAS_TIP } else { 0 }))
-        rows.push_byte(if r.ins_code > ' ' && r.ins_code < 127 { r.ins_code } else { ' ' })
-        rows.push_u24_le(((r.res_seq + 16_777_216).to_u64() & 0xff_ffff).to_u32())
+        rows.push_byte(plddt.to_u64().to_u8())
     }
     let sites: Vec<Site> = []
     let tips: Vec<Tip> = []
-    decode_rows(rows.view_of(), quant, mut sites, mut tips)
-    let found: Vec<Triplet> = []
-    let lo = envelope_min(opts.min_dist)
-    let hi = envelope_max(opts.max_dist)
-    enumerate_triplets(sites, .Exact, lo, hi, mut found)
-    if opts.groups {
-        enumerate_triplets(sites, .Group, lo, hi, mut found)
-    }
-    let all: Vec<u64> = [t.key.bits for t in found]
+    decode_rows(rows.view_of(), blocks, mut sites, mut tips)
+    let all: Vec<u32> = []
+    let pairs = enumerate_pairs(sites, tips, opts.window(), mut all)
     all.sort()
-    let keys: Vec<u64> = []
+    let keys: Vec<u32> = []
     for k in all {
         if keys.len() == 0 || keys[keys.len() - 1] != k { keys.push(k) }
     }
-    HashedStructure { id: id.clone(), quant, rows: rows.into_vec(), chains, odd_names, keys, triplets: all.len() }
+    HashedStructure { id: id.clone(), rows: rows.into_vec(), blocks, chains, odd_names, keys, pairs }
 }
 
-/// One shard of the key section, ready to be written.
-pub struct ShardImage {
-    /// `KEY_ROW` bytes per key.
-    pub directory: Vec<u8>,
+/// A stretch of one shard's keys, encoded: what a worker makes of the keys it is handed.
+pub struct ShardPiece {
+    /// The keys' places in the shard, ascending.
+    pub locals: Vec<u32>,
+    /// Where each key's posting list starts in `postings`.
+    pub starts: Vec<u64>,
     pub postings: Vec<u8>,
     /// How many structure numbers the posting lists hold.
     pub listed: u64,
 }
+
+/// One shard of the key section, ready to be written.
+pub struct ShardImage {
+    pub bytes: Vec<u8>,
+    /// How many of `bytes` come before the posting lists.
+    pub directory: u64,
+    pub keys: u64,
+    /// How many structure numbers the posting lists hold.
+    pub listed: u64,
+}
+
+/// One list offset is kept for every this many keys of a shard.
+priv const SAMPLE_EVERY: u64 = 64
+priv const SHARD_HEAD: u64 = 16
+priv const KIND_SPARSE: u32 = 0
+priv const KIND_DENSE: u32 = 1
+priv const DENSE_WORDS: u64 = LOCAL_KEYS / 64
+priv const DENSE_BLOCKS: u64 = LOCAL_KEYS / 512
+/// Bytes of a dense directory: the bitmap, a rank per 512 bits and one past the end, padding.
+priv const DENSE_BYTES: u64 = DENSE_WORDS * 8 + (DENSE_BLOCKS + 1) * 4 + 4
 
 priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
     let v = value
@@ -283,82 +302,162 @@ priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
     out.push_byte(v.to_u8())
 }
 
+/// The varint at `at` of `data`, which ends at `end`; moves `at` past it. None when it is cut
+/// short or longer than a count can be.
+priv fn read_varint(data: [u8], mut at: u64, end: u64) -> Option<u64> {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= end || shift > 35 { return .None }
+        let b = data[at]
+        at += 1
+        value = value | ((b & 127).to_u64() << shift)
+        if b < 128 { break }
+        shift += 7
+    }
+    .Some(value)
+}
+
 /// The first position of ascending `keys` that holds `bound` or more.
-priv fn first_at_least(keys: [u64], bound: u64) -> u64 {
+priv fn first_at_least(keys: [u32], bound: u64) -> u64 {
     let lo: u64 = 0
     let hi: u64 = keys.len
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if keys[mid] < bound { lo = mid + 1 } else { hi = mid }
+        if keys[mid].to_u64() < bound { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// Encodes a stretch of a shard from its (key place << 32 | structure number) pairs, given in
+/// any order. `universe` is how many structures the index holds.
+priv fn encode_pairs(mut pairs: Vec<u64>, universe: u64) -> ShardPiece {
+    pairs.sort()
+    let locals: Vec<u32> = []
+    let starts: Vec<u64> = []
+    let postings = std.bytes.Bytes.new()
+    let list: Vec<u32> = []
+    let listed: u64 = 0
+    let i: u64 = 0
+    while i < pairs.len() {
+        let local = pairs[i] >> 32
+        list.clear()
+        while i < pairs.len() && pairs[i] >> 32 == local {
+            let s = (pairs[i] & 0xffff_ffff).to_u32()
+            if list.len() == 0 || list[list.len() - 1] != s { list.push(s) }
+            i += 1
+        }
+        locals.push(local.to_u32())
+        starts.push(postings.len())
+        push_varint(mut postings, list.len())
+        ef_encode(list, universe, mut postings)
+        listed += list.len()
+    }
+    ShardPiece { locals, starts, postings: postings.into_vec(), listed }
+}
+
+/// Puts the stretches of one shard together, in key order.
+pub struct ShardBuilder {
+    priv locals: Vec<u32>,
+    priv samples: Vec<u64>,
+    priv postings: std.bytes.Bytes,
+    priv listed: u64,
+}
+
+pub fn ShardBuilder.new() -> ShardBuilder {
+    ShardBuilder { locals: [], samples: [], postings: std.bytes.Bytes.new(), listed: 0 }
+}
+
+/// Lays `piece` after what the builder holds already. The keys of `piece` must all sort after
+/// the keys already there (the next slice of the shard).
+pub fn ShardBuilder.append(mut b: ShardBuilder, piece: ShardPiece) {
+    let base = b.postings.len()
+    for k in 0..piece.locals.len() {
+        if b.locals.len() % SAMPLE_EVERY == 0 { b.samples.push(base + piece.starts[k]) }
+        b.locals.push(piece.locals[k])
+    }
+    b.postings.push_bytes(piece.postings)
+    b.listed += piece.listed
+}
+
+/// The finished shard.
+pub fn ShardBuilder.finish(b: ShardBuilder) -> ShardImage {
+    let n = b.locals.len()
+    let dense = n * 4 > DENSE_BYTES
+    let dir_bytes = if dense { DENSE_BYTES } else { (n * 4 + 7) / 8 * 8 }
+    let directory = SHARD_HEAD + b.samples.len() * 8 + dir_bytes
+    let out = std.bytes.Bytes.with_capacity(directory + b.postings.len() + 8)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(if dense { KIND_DENSE } else { KIND_SPARSE })
+    out.push_u64_le(directory)
+    for s in b.samples { out.push_u64_le(s) }
+    if dense {
+        let words: Vec<u64> = Vec.filled<u64>(DENSE_WORDS, 0)
+        for local in b.locals {
+            let at = local.to_u64() >> 6
+            let bit: u64 = 1
+            words[at] = words[at] | (bit << (local.to_u64() & 63))
+        }
+        for w in words { out.push_u64_le(w) }
+        let before: u64 = 0
+        for block in 0..DENSE_BLOCKS {
+            out.push_u32_le(before.to_u32())
+            for w in 0..8 { before += std.u64.popcount(words[block * 8 + w]) }
+        }
+        out.push_u32_le(before.to_u32())
+        out.push_u32_le(0)
+    } else {
+        for local in b.locals { out.push_u32_le(local) }
+        if n % 2 == 1 { out.push_u32_le(0) }
+    }
+    out.push_bytes(b.postings.view_of())
+    while out.len() % 8 != 0 { out.push_byte(0) }
+    ShardImage { bytes: out.into_vec(), directory, keys: n, listed: b.listed }
 }
 
 /// Builds shard `shard` (below `KEY_SHARDS`) from the keys of `parts`, where a structure's
 /// number is its position in `parts`. Reads `parts` and nothing else: every shard can be built
 /// at the same time. `parts` must be in the order they will be stored in (`sort_parts`).
 pub fn encode_shard(parts: [HashedStructure], shard: u64) -> ShardImage {
-    let lo = shard << 32
-    let hi = lo + 0x1_0000_0000
-    // (key low bits, structure) pairs: sorting them groups a key's structures in ascending order.
+    let lo = shard * LOCAL_KEYS
+    let hi = lo + LOCAL_KEYS
+    // (key place, structure) pairs: sorting them groups a key's structures in ascending order.
     let pairs: Vec<u64> = []
     for s in 0..parts.len {
         let at = first_at_least(parts[s].keys, lo)
-        while at < parts[s].keys.len() && parts[s].keys[at] < hi {
-            pairs.push(((parts[s].keys[at] & 0xffff_ffff) << 32) | s)
+        while at < parts[s].keys.len() && parts[s].keys[at].to_u64() < hi {
+            pairs.push(((parts[s].keys[at].to_u64() - lo) << 32) | s)
             at += 1
         }
     }
-    encode_pairs(mut pairs)
-}
-
-/// Encodes one shard from its (key low bits, structure number) pairs, given in any order.
-priv fn encode_pairs(mut pairs: Vec<u64>) -> ShardImage {
-    pairs.sort()
-    let directory = std.bytes.Bytes.new()
-    let postings = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < pairs.len() {
-        let local = pairs[i] >> 32
-        // A shard past 4 GiB cannot be addressed; `assemble_index` refuses it by its length.
-        let offset = if postings.len() > 0xffff_ffff { 0xffff_ffff } else { postings.len() }
-        directory.push_u32_le(local.to_u32())
-        directory.push_u32_le(offset.to_u32())
-        let last: u64 = 0
-        let first = true
-        while i < pairs.len() && pairs[i] >> 32 == local {
-            let s = pairs[i] & 0xffff_ffff
-            push_varint(mut postings, if first { s } else { s - last })
-            last = s
-            first = false
-            i += 1
-        }
-    }
-    ShardImage { directory: directory.into_vec(), postings: postings.into_vec(), listed: pairs.len() }
+    let builder = ShardBuilder.new()
+    builder.append(encode_pairs(mut pairs, parts.len))
+    builder.finish()
 }
 
 /// The keys of shard `shard` that `parts[from..]` hold, as they are written to a temporary run
 /// when an index is too large to build in memory (`src/io/indexer.blood`): 8 bytes per key and
-/// structure, little-endian, the key's low 32 bits above the structure's position in `parts`.
-/// The position is the order the structures were hashed in, not yet their number in the index.
+/// structure, little-endian, the key's place in the shard above the structure's position in
+/// `parts`. The position is the order the structures were hashed in, not yet their number in
+/// the index.
 pub fn spill_shard(parts: [HashedStructure], from: u64, shard: u64) -> Vec<u8> {
-    let lo = shard << 32
-    let hi = lo + 0x1_0000_0000
+    let lo = shard * LOCAL_KEYS
+    let hi = lo + LOCAL_KEYS
     let out = std.bytes.Bytes.new()
     for s in from..parts.len {
         let at = first_at_least(parts[s].keys, lo)
-        while at < parts[s].keys.len() && parts[s].keys[at] < hi {
-            out.push_u64_le(((parts[s].keys[at] & 0xffff_ffff) << 32) | s)
+        while at < parts[s].keys.len() && parts[s].keys[at].to_u64() < hi {
+            out.push_u64_le(((parts[s].keys[at].to_u64() - lo) << 32) | s)
             at += 1
         }
     }
     out.into_vec()
 }
 
-/// Builds a shard from what `spill_shard` wrote for it, over any number of runs laid end to end.
-/// `number_of[p]` is the index number of the structure hashed at position `p`. The result is
-/// the shard `encode_shard` builds from the same structures held in memory.
-pub fn encode_spilled(spilled: [u8], number_of: [u32]) -> Result<ShardImage, IndexError> {
+/// Encodes what `spill_shard` wrote for a shard, or for a slice of one, over any number of runs
+/// laid end to end. `number_of[p]` is the index number of the structure hashed at position `p`.
+/// A whole shard gives what `encode_shard` builds from the same structures held in memory.
+pub fn encode_spilled(spilled: [u8], number_of: [u32]) -> Result<ShardPiece, IndexError> {
     if spilled.len % 8 != 0 {
         return .Err(IndexError { why: "a temporary run of keys is cut short" })
     }
@@ -367,22 +466,22 @@ pub fn encode_spilled(spilled: [u8], number_of: [u32]) -> Result<ShardImage, Ind
     for i in 0..n {
         let pair = std.bytes.load_u64_le(spilled, i * 8)
         let position = pair & 0xffff_ffff
-        if position >= number_of.len {
+        if position >= number_of.len || pair >> 32 >= LOCAL_KEYS {
             return .Err(IndexError { why: "a temporary run of keys names a structure that was not hashed" })
         }
         pairs.push(((pair >> 32) << 32) | number_of[position].to_u64())
     }
-    .Ok(encode_pairs(mut pairs))
+    .Ok(encode_pairs(mut pairs, number_of.len))
 }
 
-/// How finely a shard too large to encode at once is cut: by the top 16 bits of a key's place
+/// How finely a shard too large to encode at once is cut: by the top 12 bits of a key's place
 /// in its shard, into this many buckets. Buckets are in key order: every key of one sorts
-/// before every key of the next, so shards encoded bucket range by bucket range and laid end to
-/// end are the shard encoded whole.
-pub const SLICE_BUCKETS: u64 = 65_536
+/// before every key of the next, so stretches encoded bucket range by bucket range and laid end
+/// to end are the shard encoded whole.
+pub const SLICE_BUCKETS: u64 = 4096
 
 /// The bucket of one entry of a temporary run (`spill_shard`).
-priv fn slice_bucket(entry: u64) -> u64 { entry >> 48 }
+priv fn slice_bucket(entry: u64) -> u64 { (entry >> 38) & (SLICE_BUCKETS - 1) }
 
 /// Adds to `counts`, one cell per bucket, how many entries of `spilled` fall in each. Bytes
 /// after the last whole entry are not counted; `encode_spilled` is what refuses them.
@@ -457,19 +556,6 @@ pub fn cut_slices(spilled: [u8], limit: u64, mut pieces: Vec<Vec<u8>>) {
     for slice in move slices { pieces.push(std.bytes.Bytes.into_vec(move slice)) }
 }
 
-/// Lays the shard image `part` after what `directory` and `postings` hold of a shard already.
-/// The keys of `part` must all sort after the keys already there (the next slice of the shard).
-pub fn append_slice(mut directory: std.bytes.Bytes, mut postings: std.bytes.Bytes, part: ShardImage) {
-    let base = postings.len()
-    for k in 0..part.directory.len() / 8 {
-        directory.push_u32_le(std.bytes.load_u32_le(part.directory, k * 8))
-        // As in `encode_pairs`: a shard past 4 GiB is refused by its length, not here.
-        let offset = base + std.bytes.load_u32_le(part.directory, k * 8 + 4).to_u64()
-        directory.push_u32_le((if offset > 0xffff_ffff { 0xffff_ffff } else { offset }).to_u32())
-    }
-    postings.push_bytes(part.postings)
-}
-
 /// Puts `parts` in the order an index stores them, by id, and refuses two with the same id.
 pub fn sort_parts(mut parts: Vec<HashedStructure>) fails { IndexError } {
     parts.sort_by { a, b => a.id.cmp(b.id) }
@@ -495,31 +581,25 @@ priv fn intern(mut pool: StringPool, s: str) -> u64 {
 
 /// Part A of an image without its header: what lies between the header and the shard table.
 pub struct IndexHead {
-    /// Structure rows, chain runs, odd names, residue rows, string offsets and string bytes.
+    /// Structure rows, chain runs, odd names, blocks, residue rows, strings and background.
     pub body: std.bytes.Bytes,
     pub n_structures: u64,
     pub n_residues: u64,
     pub n_strings: u64,
     pub n_runs: u64,
     pub n_odd: u64,
-    pub n_triplets: u64,
-    priv structure_bytes: u64,
-    priv run_bytes: u64,
-    priv odd_bytes: u64,
+    pub n_blocks: u64,
+    pub n_pairs: u64,
     priv string_offset_bytes: u64,
+    priv string_bytes: u64,
 }
 
-/// How many bytes one shard's directory and posting lists take.
-@derive(Copy, Show)
-pub struct ShardSize {
-    pub directory: u64,
-    pub postings: u64,
-}
+/// Bytes of the table that says where each shard starts.
+pub const SHARD_TABLE_BYTES: u64 = (KEY_SHARDS + 1) * 8
 
-/// Bytes of an image's shard table.
-pub const SHARD_TABLE_BYTES: u64 = (KEY_SHARDS + 1) * SHARD_ROW
-/// The most posting bytes one shard can hold: a key's list is found by a 32-bit offset.
-pub const MAX_SHARD_POSTINGS: u64 = 0xffff_ffff
+priv fn push_i32_le(mut out: std.bytes.Bytes, value: i64) {
+    out.push_u32_le(((value + 4_294_967_296).to_u64() & 0xffff_ffff).to_u32())
+}
 
 /// Lays out part A for `parts`, which must be in `sort_parts` order.
 pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError } {
@@ -530,10 +610,13 @@ pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError }
     let structure_rows = std.bytes.Bytes.new()
     let run_rows = std.bytes.Bytes.new()
     let odd_rows = std.bytes.Bytes.new()
+    let block_rows = std.bytes.Bytes.new()
+    let type_counts: Vec<u64> = Vec.filled<u64>(TYPE_CODES, 0)
     let n_residues: u64 = 0
     let n_runs: u64 = 0
     let n_odd: u64 = 0
-    let n_triplets: u64 = 0
+    let n_blocks: u64 = 0
+    let n_pairs: u64 = 0
     for i in 0..parts.len {
         let part = parts[i]
         if i > 0 && !(parts[i - 1].id < part.id) {
@@ -543,18 +626,25 @@ pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError }
         if first + part.residue_count() > 0xffff_ffff {
             fail IndexError { why: "an index holds at most 4294967295 residues" }
         }
+        if part.pairs > 0xffff_ffff {
+            fail IndexError { why: "structure '${part.id}' holds more residue pairs than an index can count" }
+        }
         structure_rows.push_u32_le(intern(mut pool, part.id).to_u32())
         structure_rows.push_u32_le(intern(mut pool, part.source).to_u32())
         structure_rows.push_u32_le(first.to_u32())
         structure_rows.push_u32_le(n_runs.to_u32())
         structure_rows.push_u32_le(n_odd.to_u32())
-        structure_rows.push_u32_le(part.quant.scale.to_f32().to_bits())
-        structure_rows.push_u64_le(part.quant.origin.x.to_bits())
-        structure_rows.push_u64_le(part.quant.origin.y.to_bits())
-        structure_rows.push_u64_le(part.quant.origin.z.to_bits())
+        structure_rows.push_u32_le(n_blocks.to_u32())
+        structure_rows.push_u32_le(part.pairs.to_u32())
+        structure_rows.push_u32_le(0)
         for run in part.chains {
             run_rows.push_u32_le((first + run.first.to_u64()).to_u32())
             run_rows.push_u32_le(intern(mut pool, run.chain).to_u32())
+            push_i32_le(mut run_rows, run.seq)
+            run_rows.push_byte(run.ins)
+            run_rows.push_byte(0)
+            run_rows.push_byte(0)
+            run_rows.push_byte(0)
             n_runs += 1
         }
         for odd in part.odd_names {
@@ -562,19 +652,34 @@ pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError }
             odd_rows.push_u32_le(intern(mut pool, odd.name).to_u32())
             n_odd += 1
         }
+        for block in part.blocks {
+            block_rows.push_u32_le(block.origin.x.to_f32().to_bits())
+            block_rows.push_u32_le(block.origin.y.to_f32().to_bits())
+            block_rows.push_u32_le(block.origin.z.to_f32().to_bits())
+            block_rows.push_u32_le((first + block.first.to_u64()).to_u32())
+            n_blocks += 1
+        }
+        for r in 0..part.residue_count() {
+            type_counts[(part.rows[r * RESIDUE_ROW + 18] & TYPE_MASK).to_u64()] += 1
+        }
         n_residues += part.residue_count()
-        n_triplets += part.triplets
+        n_pairs += part.pairs
     }
-    // The sentinel: where the next structure would start.
+    if n_runs > 0xffff_ffff || n_blocks > 0xffff_ffff {
+        fail IndexError { why: "an index holds at most 4294967295 chain runs and coordinate blocks" }
+    }
+    // The sentinels: where the next structure and the next block would start.
     structure_rows.push_u32_le(0)
     structure_rows.push_u32_le(0)
     structure_rows.push_u32_le(n_residues.to_u32())
     structure_rows.push_u32_le(n_runs.to_u32())
     structure_rows.push_u32_le(n_odd.to_u32())
-    structure_rows.push_u32_le(0)
+    structure_rows.push_u32_le(n_blocks.to_u32())
     structure_rows.push_u64_le(0)
-    structure_rows.push_u64_le(0)
-    structure_rows.push_u64_le(0)
+    block_rows.push_u32_le(0)
+    block_rows.push_u32_le(0)
+    block_rows.push_u32_le(0)
+    block_rows.push_u32_le(n_residues.to_u32())
 
     let string_offsets = std.bytes.Bytes.new()
     let string_bytes = std.bytes.Bytes.new()
@@ -585,13 +690,27 @@ pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError }
     }
     while string_bytes.len() % 8 != 0 { string_bytes.push_byte(0) }
 
+    let stats = std.bytes.Bytes.new()
+    for count in type_counts { stats.push_u64_le(count) }
+    let structures = if parts.len == 0 { 1.0 } else { parts.len.to_f64() }
+    let mean_pairs: f64 = n_pairs.to_f64() / structures
+    let mean_len: f64 = n_residues.to_f64() / structures
+    let rho0: f64 = if n_residues == 0 { 0.0 } else { 2.0 * n_pairs.to_f64() / n_residues.to_f64() }
+    stats.push_u64_le(mean_pairs.to_bits())
+    stats.push_u64_le(mean_len.to_bits())
+    stats.push_u64_le(rho0.to_bits())
+
     let body = std.bytes.Bytes.new()
     body.push_bytes(structure_rows.view_of())
     body.push_bytes(run_rows.view_of())
     body.push_bytes(odd_rows.view_of())
+    body.push_bytes(block_rows.view_of())
     for part in parts { body.push_bytes(part.rows) }
+    // Residue rows are 20 bytes: pad so that everything after them is 8-aligned again.
+    while body.len() % 8 != 0 { body.push_byte(0) }
     body.push_bytes(string_offsets.view_of())
     body.push_bytes(string_bytes.view_of())
+    body.push_bytes(stats.view_of())
     IndexHead {
         body,
         n_structures: parts.len,
@@ -599,34 +718,35 @@ pub fn assemble_head(parts: [HashedStructure]) -> IndexHead fails { IndexError }
         n_strings: pool.items.len(),
         n_runs,
         n_odd,
-        n_triplets,
-        structure_bytes: structure_rows.len(),
-        run_bytes: run_rows.len(),
-        odd_bytes: odd_rows.len(),
+        n_blocks,
+        n_pairs,
         string_offset_bytes: string_offsets.len(),
+        string_bytes: string_bytes.len(),
     }
 }
 
 /// Where the shard table of an image with this part A starts.
 pub fn IndexHead.off_shards(h: IndexHead) -> u64 { INDEX_HEADER_LEN + h.body.len() }
 
-/// Where the first shard's directory starts.
+/// Where the first shard starts.
 pub fn IndexHead.off_keys(h: IndexHead) -> u64 { h.off_shards() + SHARD_TABLE_BYTES }
 
 /// The header of an image with this part A, `n_keys` distinct keys, `n_postings` listed
 /// structures and `key_bytes` bytes of shard data.
 pub fn IndexHead.header(h: IndexHead, opts: BuildOptions, n_keys: u64, n_postings: u64, key_bytes: u64) -> std.bytes.Bytes {
     let off_structures = INDEX_HEADER_LEN
-    let off_runs = off_structures + h.structure_bytes
-    let off_odd = off_runs + h.run_bytes
-    let off_residues = off_odd + h.odd_bytes
-    let off_string_offsets = off_residues + h.n_residues * RESIDUE_ROW
-    let off_string_bytes = off_string_offsets + h.string_offset_bytes
+    let off_runs = off_structures + (h.n_structures + 1) * STRUCTURE_ROW
+    let off_odd = off_runs + h.n_runs * RUN_ROW
+    let off_blocks = off_odd + h.n_odd * ODD_ROW
+    let off_residues = off_blocks + (h.n_blocks + 1) * BLOCK_ROW
+    let off_stats = h.off_shards() - STATS_BYTES
+    let off_string_bytes = off_stats - h.string_bytes
+    let off_string_offsets = off_string_bytes - h.string_offset_bytes
     let out = std.bytes.Bytes.new()
     out.push_str(INDEX_MAGIC)
-    out.push_u64_le(if opts.groups { FLAG_GROUPS } else { 0 })
-    out.push_u64_le(opts.min_dist.to_bits())
-    out.push_u64_le(opts.max_dist.to_bits())
+    out.push_u64_le(0)
+    out.push_u64_le(opts.max_ff.to_bits())
+    out.push_u64_le(opts.max_ca.to_bits())
     out.push_u64_le(h.n_structures)
     out.push_u64_le(h.n_residues)
     out.push_u64_le(h.n_strings)
@@ -634,29 +754,31 @@ pub fn IndexHead.header(h: IndexHead, opts: BuildOptions, n_keys: u64, n_posting
     out.push_u64_le(n_postings)
     out.push_u64_le(h.n_runs)
     out.push_u64_le(h.n_odd)
+    out.push_u64_le(h.n_blocks)
     out.push_u64_le(off_structures)
     out.push_u64_le(off_runs)
     out.push_u64_le(off_odd)
+    out.push_u64_le(off_blocks)
     out.push_u64_le(off_residues)
     out.push_u64_le(off_string_offsets)
     out.push_u64_le(off_string_bytes)
+    out.push_u64_le(off_stats)
     out.push_u64_le(h.off_shards())
     out.push_u64_le(h.off_keys() + key_bytes)
-    out.push_u64_le(h.n_triplets)
+    out.push_u64_le(h.n_pairs)
+    out.push_u64_le(0)
     out
 }
 
 /// The shard table of an image whose first shard starts at `off_keys`: where each of the
-/// `sizes.len` shards keeps its directory and its postings, then the sentinel row.
-pub fn shard_table(off_keys: u64, sizes: [ShardSize]) -> std.bytes.Bytes {
+/// `sizes.len` shards (of that many bytes each) starts, then where the last one ends.
+pub fn shard_table(off_keys: u64, sizes: [u64]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let at = off_keys
     for size in sizes {
         out.push_u64_le(at)
-        out.push_u64_le(at + size.directory)
-        at += size.directory + size.postings
+        at += size
     }
-    out.push_u64_le(at)
     out.push_u64_le(at)
     out
 }
@@ -669,26 +791,20 @@ pub fn assemble_index(parts: [HashedStructure], shards: [ShardImage], opts: Buil
         fail IndexError { why: "an index is written from $KEY_SHARDS shards, got ${shards.len}" }
     }
     let head = assemble_head(parts)?
-    let sizes: Vec<ShardSize> = []
+    let sizes: Vec<u64> = []
     let n_keys: u64 = 0
     let n_postings: u64 = 0
     let key_bytes: u64 = 0
     for shard in shards {
-        if shard.postings.len() > MAX_SHARD_POSTINGS {
-            fail IndexError { why: "one key shard holds more than 4 GiB of postings" }
-        }
-        sizes.push(ShardSize { directory: shard.directory.len(), postings: shard.postings.len() })
-        n_keys += shard.directory.len() / KEY_ROW
+        sizes.push(shard.bytes.len())
+        n_keys += shard.keys
         n_postings += shard.listed
-        key_bytes += shard.directory.len() + shard.postings.len()
+        key_bytes += shard.bytes.len()
     }
     let out = head.header(opts, n_keys, n_postings, key_bytes)
     out.push_bytes(head.body.view_of())
     out.push_bytes(shard_table(head.off_keys(), sizes).view_of())
-    for shard in shards {
-        out.push_bytes(shard.directory)
-        out.push_bytes(shard.postings)
-    }
+    for shard in shards { out.push_bytes(shard.bytes) }
     out
 }
 
@@ -704,7 +820,7 @@ pub struct RowRange {
 /// How many bytes each part of an image takes.
 @derive(Copy, Show)
 pub struct IndexLayout {
-    /// Part A: structure rows, chain runs, odd names, residue rows and strings.
+    /// Part A: structure rows, chain runs, odd names, blocks, residue rows, strings, background.
     pub residue_table: u64,
     /// Part B, the shard table and every shard's key directory.
     pub directory: u64,
@@ -712,13 +828,43 @@ pub struct IndexLayout {
     pub postings: u64,
 }
 
+/// What an index says about the residues it holds as a whole: what the chance of a match is
+/// worked out against (`search.blood`).
+pub struct Background {
+    /// Structures in the index: |D|.
+    pub structures: u64,
+    pub residues: u64,
+    /// Residue pairs inside the pair window, over every structure.
+    pub pairs: u64,
+    /// How many residues have each type code.
+    pub type_counts: Vec<u64>,
+    /// Pairs inside the window per structure, and residues per structure.
+    pub mean_pairs: f64,
+    pub mean_len: f64,
+    /// How many residues a residue is paired with inside the window, on average.
+    pub rho0: f64,
+}
+
+/// The share of the index's residues that have type code `code`.
+pub fn Background.type_share(b: Background, code: u8) -> f64 {
+    if b.residues == 0 || code.to_u64() >= b.type_counts.len() { return 0.0 }
+    b.type_counts[code.to_u64()].to_f64() / b.residues.to_f64()
+}
+
+/// Where one key's posting list lies in an image: `count` structure numbers in Elias-Fano code
+/// from byte `at` on.
+@derive(Copy, Show)
+pub struct KeyList {
+    pub at: u64,
+    pub count: u64,
+}
+
 /// A read-only window onto an index image. Holds the bytes; decodes rows on demand.
 pub struct IndexView {
     pub data: [u8],
-    /// True when the index also holds physicochemical-group keys.
-    pub groups: bool,
-    pub min_dist: f64,
-    pub max_dist: f64,
+    /// The pair window the index was built with.
+    pub max_ff: f64,
+    pub max_ca: f64,
     pub n_structures: u64,
     pub n_residues: u64,
     pub n_strings: u64,
@@ -726,16 +872,19 @@ pub struct IndexView {
     pub n_keys: u64,
     /// Structure numbers listed under them: one per key per structure that holds it.
     pub n_postings: u64,
-    /// Triplets hashed when the index was built.
-    pub n_triplets: u64,
+    /// Residue pairs hashed when the index was built.
+    pub n_pairs: u64,
     priv n_runs: u64,
     priv n_odd: u64,
+    priv n_blocks: u64,
     priv off_structures: u64,
     priv off_runs: u64,
     priv off_odd: u64,
+    priv off_blocks: u64,
     priv off_residues: u64,
     priv off_string_offsets: u64,
     priv off_string_bytes: u64,
+    priv off_stats: u64,
     priv off_shards: u64,
 }
 
@@ -749,14 +898,8 @@ pub fn IndexView.open(data: [u8]) -> IndexView fails { IndexError } {
     if data.len < 8 {
         fail IndexError { why: "not a 3dgrep index: shorter than its header" }
     }
-    if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V1)) {
+    if std.bytes.eq(data[0..7], std.bytes.of_str(INDEX_MAGIC_STEM)) && data[7] >= '1' && data[7] <= '4' {
         fail IndexError { why: "this index was written by an older 3dgrep whose keys no longer match: rebuild it with `3dgrep index`" }
-    }
-    if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V2)) {
-        fail IndexError { why: "this index was written by an older 3dgrep that did not record source files: rebuild it with `3dgrep index`" }
-    }
-    if std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC_V3)) {
-        fail IndexError { why: "this index was written by an older 3dgrep that listed residues under every key: rebuild it with `3dgrep index`" }
     }
     if data.len < INDEX_HEADER_LEN {
         fail IndexError { why: "not a 3dgrep index: shorter than its header" }
@@ -764,12 +907,10 @@ pub fn IndexView.open(data: [u8]) -> IndexView fails { IndexError } {
     if !std.bytes.eq(data[0..8], std.bytes.of_str(INDEX_MAGIC)) {
         fail IndexError { why: "not a 3dgrep index: wrong magic" }
     }
-    let flags = std.bytes.load_u64_le(data, 8)
     let view = IndexView {
         data,
-        groups: flags & FLAG_GROUPS != 0,
-        min_dist: std.f64.from_bits(std.bytes.load_u64_le(data, 16)),
-        max_dist: std.f64.from_bits(std.bytes.load_u64_le(data, 24)),
+        max_ff: std.f64.from_bits(std.bytes.load_u64_le(data, 16)),
+        max_ca: std.f64.from_bits(std.bytes.load_u64_le(data, 24)),
         n_structures: std.bytes.load_u64_le(data, 32),
         n_residues: std.bytes.load_u64_le(data, 40),
         n_strings: std.bytes.load_u64_le(data, 48),
@@ -777,48 +918,83 @@ pub fn IndexView.open(data: [u8]) -> IndexView fails { IndexError } {
         n_postings: std.bytes.load_u64_le(data, 64),
         n_runs: std.bytes.load_u64_le(data, 72),
         n_odd: std.bytes.load_u64_le(data, 80),
-        off_structures: std.bytes.load_u64_le(data, 88),
-        off_runs: std.bytes.load_u64_le(data, 96),
-        off_odd: std.bytes.load_u64_le(data, 104),
-        off_residues: std.bytes.load_u64_le(data, 112),
-        off_string_offsets: std.bytes.load_u64_le(data, 120),
-        off_string_bytes: std.bytes.load_u64_le(data, 128),
-        off_shards: std.bytes.load_u64_le(data, 136),
-        n_triplets: std.bytes.load_u64_le(data, 152),
+        n_blocks: std.bytes.load_u64_le(data, 88),
+        off_structures: std.bytes.load_u64_le(data, 96),
+        off_runs: std.bytes.load_u64_le(data, 104),
+        off_odd: std.bytes.load_u64_le(data, 112),
+        off_blocks: std.bytes.load_u64_le(data, 120),
+        off_residues: std.bytes.load_u64_le(data, 128),
+        off_string_offsets: std.bytes.load_u64_le(data, 136),
+        off_string_bytes: std.bytes.load_u64_le(data, 144),
+        off_stats: std.bytes.load_u64_le(data, 152),
+        off_shards: std.bytes.load_u64_le(data, 160),
+        n_pairs: std.bytes.load_u64_le(data, 176),
     }
     let len = data.len
-    if std.bytes.load_u64_le(data, 144) != len {
+    if std.bytes.load_u64_le(data, 168) != len {
         fail IndexError { why: "index is truncated or has trailing bytes" }
     }
     // Row counts are bounded by the image length before any `+ 1`, so nothing below can wrap.
-    if view.n_structures >= len || view.n_strings >= len || view.n_residues >= len || view.n_runs >= len || view.n_odd >= len {
+    if view.n_structures >= len || view.n_strings >= len || view.n_residues >= len || view.n_runs >= len || view.n_odd >= len || view.n_blocks >= len {
         fail IndexError { why: "index header holds impossible counts" }
     }
     let ok = section_fits(view.off_structures, view.n_structures + 1, STRUCTURE_ROW, len)
-        && section_fits(view.off_runs, view.n_runs, PAIR_ROW, len)
-        && section_fits(view.off_odd, view.n_odd, PAIR_ROW, len)
+        && section_fits(view.off_runs, view.n_runs, RUN_ROW, len)
+        && section_fits(view.off_odd, view.n_odd, ODD_ROW, len)
+        && section_fits(view.off_blocks, view.n_blocks + 1, BLOCK_ROW, len)
         && section_fits(view.off_residues, view.n_residues, RESIDUE_ROW, len)
         && section_fits(view.off_string_offsets, view.n_strings + 1, 8, len)
         && view.off_string_bytes <= len
+        && section_fits(view.off_stats, 1, STATS_BYTES, len)
         && view.off_shards >= INDEX_HEADER_LEN
-        && section_fits(view.off_shards, KEY_SHARDS + 1, SHARD_ROW, len)
+        && section_fits(view.off_shards, KEY_SHARDS + 1, 8, len)
     if !ok {
         fail IndexError { why: "index sections do not fit inside the file" }
     }
-    if !std.f64.is_finite(view.min_dist) || !std.f64.is_finite(view.max_dist) {
-        fail IndexError { why: "index header holds a CA window that is not finite" }
+    if !std.f64.is_finite(view.max_ff) || !std.f64.is_finite(view.max_ca) {
+        fail IndexError { why: "index header holds a pair window that is not finite" }
     }
     view
 }
 
+/// Where shard `shard` starts and ends in the image.
+priv fn IndexView.shard_range(v: IndexView, shard: u64) -> RowRange fails { IndexError } {
+    let from = std.bytes.load_u64_le(v.data, v.off_shards + shard * 8)
+    let to = std.bytes.load_u64_le(v.data, v.off_shards + shard * 8 + 8)
+    if from > to || to > v.data.len || to - from < SHARD_HEAD {
+        fail IndexError { why: "index is damaged: key shard $shard lies outside the file" }
+    }
+    RowRange { from, to }
+}
+
 /// How the image's bytes divide between the residue table, the key directory and the postings.
 pub fn IndexView.layout(v: IndexView) -> IndexLayout {
-    let directory = (KEY_SHARDS + 1) * SHARD_ROW + v.n_keys * KEY_ROW
-    let keys = v.data.len - v.off_shards
-    IndexLayout {
-        residue_table: v.off_shards - INDEX_HEADER_LEN,
-        directory: if directory < keys { directory } else { keys },
-        postings: if directory < keys { keys - directory } else { 0 },
+    let directory = SHARD_TABLE_BYTES
+    let postings: u64 = 0
+    for shard in 0..KEY_SHARDS {
+        let range = try v.shard_range(shard)
+        if range is .Ok(r) {
+            let head = std.bytes.load_u64_le(v.data, r.from + 8)
+            let held = if head > r.to - r.from { r.to - r.from } else { head }
+            directory += held
+            postings += r.to - r.from - held
+        }
+    }
+    IndexLayout { residue_table: v.off_shards - INDEX_HEADER_LEN, directory, postings }
+}
+
+/// What the index says about its residues as a whole.
+pub fn IndexView.background(v: IndexView) -> Background {
+    let type_counts: Vec<u64> = [std.bytes.load_u64_le(v.data, v.off_stats + code * 8) for code in 0..TYPE_CODES]
+    let at = v.off_stats + TYPE_CODES * 8
+    Background {
+        structures: v.n_structures,
+        residues: v.n_residues,
+        pairs: v.n_pairs,
+        type_counts,
+        mean_pairs: std.f64.from_bits(std.bytes.load_u64_le(v.data, at)),
+        mean_len: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 8)),
+        rho0: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 16)),
     }
 }
 
@@ -860,6 +1036,14 @@ pub fn IndexView.structure_source(v: IndexView, s: u64) -> str fails { IndexErro
     v.string(v.structure_field(s, 4))?
 }
 
+/// How many residue pairs of structure `s` lie inside the index's pair window.
+pub fn IndexView.structure_pairs(v: IndexView, s: u64) -> u64 fails { IndexError } {
+    if s >= v.n_structures {
+        fail IndexError { why: "structure $s does not exist" }
+    }
+    v.structure_field(s, 24)
+}
+
 /// The global residue numbers that belong to structure `s`.
 pub fn IndexView.structure_residues(v: IndexView, s: u64) -> RowRange fails { IndexError } {
     if s >= v.n_structures {
@@ -892,129 +1076,251 @@ pub fn IndexView.structure_of(v: IndexView, g: u64) -> u64 fails { IndexError } 
     lo
 }
 
-/// How structure `s` stores its coordinates.
-pub fn IndexView.quantizer(v: IndexView, s: u64) -> Quantizer fails { IndexError } {
-    if s >= v.n_structures {
-        fail IndexError { why: "structure $s does not exist" }
-    }
-    let at = v.off_structures + s * STRUCTURE_ROW
-    let q = Quantizer {
-        origin: Vec3 {
-            x: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 24)),
-            y: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 32)),
-            z: std.f64.from_bits(std.bytes.load_u64_le(v.data, at + 40)),
-        },
-        scale: std.f32.from_bits(std.bytes.load_u32_le(v.data, at + 20)).to_f64(),
-    }
-    if !q.origin.is_finite() || !std.f64.is_finite(q.scale) || !(q.scale > 0.0) {
-        fail IndexError { why: "index is damaged: structure $s has a coordinate frame that is not finite" }
-    }
-    q
-}
-
 /// Decodes the residues of structure `s` into `sites` and `tips` (both emptied first), one
 /// entry per residue in the structure's order: entry `i` is global residue `first + i`.
 pub fn IndexView.load_structure(v: IndexView, s: u64, mut sites: Vec<Site>, mut tips: Vec<Tip>) fails { IndexError } {
     let range = v.structure_residues(s)?
-    let q = v.quantizer(s)?
     sites.clear()
     tips.clear()
-    decode_rows(v.data[(v.off_residues + range.from * RESIDUE_ROW)..(v.off_residues + range.to * RESIDUE_ROW)], q, mut sites, mut tips)
+    if range.from == range.to { return }
+    let from = v.structure_field(s, 20)
+    let to = v.structure_field(s + 1, 20)
+    if from >= to || to > v.n_blocks {
+        fail IndexError { why: "index is damaged: structure $s has impossible coordinate blocks" }
+    }
+    let blocks: Vec<Block> = Vec.with_capacity<Block>(to - from)
+    for b in from..to {
+        let at = v.off_blocks + b * BLOCK_ROW
+        let origin = Vec3 {
+            x: std.f32.from_bits(std.bytes.load_u32_le(v.data, at)).to_f64(),
+            y: std.f32.from_bits(std.bytes.load_u32_le(v.data, at + 4)).to_f64(),
+            z: std.f32.from_bits(std.bytes.load_u32_le(v.data, at + 8)).to_f64(),
+        }
+        let first = std.bytes.load_u32_le(v.data, at + 12).to_u64()
+        let before = if b == from { range.from } else { range.from + blocks[b - from - 1].first.to_u64() + 1 }
+        if !origin.is_finite() || first < before || first >= range.to || (b == from && first != range.from) {
+            fail IndexError { why: "index is damaged: structure $s has impossible coordinate blocks" }
+        }
+        blocks.push(Block { origin, first: (first - range.from).to_u32() })
+    }
+    decode_rows(v.data[(v.off_residues + range.from * RESIDUE_ROW)..(v.off_residues + range.to * RESIDUE_ROW)], blocks, mut sites, mut tips)
 }
 
-/// The last row of `from..to` (8-byte rows at `off`: a residue number and a string id) whose
-/// residue is at or before `g`, as `(residue, string id)`; none when there is no such row.
-priv fn IndexView.pair_at_or_before(v: IndexView, off: u64, from: u64, to: u64, g: u64) -> Option<RowRange> {
-    if from >= to || std.bytes.load_u32_le(v.data, off + from * PAIR_ROW).to_u64() > g { return .None }
+/// The last row of `from..to` (rows of `row` bytes at `off` that start with a residue number)
+/// whose residue is at or before `g`; none when there is no such row.
+priv fn IndexView.row_at_or_before(v: IndexView, off: u64, row: u64, from: u64, to: u64, g: u64) -> Option<u64> {
+    if from >= to || std.bytes.load_u32_le(v.data, off + from * row).to_u64() > g { return .None }
     let lo = from
     let hi = to
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2
-        if std.bytes.load_u32_le(v.data, off + mid * PAIR_ROW).to_u64() <= g { lo = mid } else { hi = mid }
+        if std.bytes.load_u32_le(v.data, off + mid * row).to_u64() <= g { lo = mid } else { hi = mid }
     }
-    .Some(RowRange { from: std.bytes.load_u32_le(v.data, off + lo * PAIR_ROW).to_u64(), to: std.bytes.load_u32_le(v.data, off + lo * PAIR_ROW + 4).to_u64() })
+    .Some(lo)
+}
+
+/// Where global residue `g` sits in its chain.
+pub struct ResiduePlace {
+    pub chain: str,
+    pub seq: i64,
+    /// The insertion code, a space for none.
+    pub ins: u8,
+}
+
+/// The chain, residue number and insertion code of global residue `g`.
+pub fn IndexView.residue_place(v: IndexView, g: u64) -> ResiduePlace fails { IndexError } {
+    let s = v.structure_of(g)?
+    let runs = RowRange { from: v.structure_field(s, 12), to: v.structure_field(s + 1, 12) }
+    if runs.from > runs.to || runs.to > v.n_runs {
+        fail IndexError { why: "index is damaged: structure $s has impossible chain or name rows" }
+    }
+    let .Some(run) = v.row_at_or_before(v.off_runs, RUN_ROW, runs.from, runs.to, g) else {
+        fail IndexError { why: "index is damaged: residue $g lies in no chain" }
+    }
+    let at = v.off_runs + run * RUN_ROW
+    let first = std.bytes.load_u32_le(v.data, at).to_u64()
+    ResiduePlace {
+        chain: v.string(std.bytes.load_u32_le(v.data, at + 4).to_u64())?,
+        seq: std.bytes.load_i32_le(v.data, at + 8).to_i64() + (g - first).to_i64(),
+        ins: if g == first { v.data[at + 12] } else { ' ' },
+    }
 }
 
 /// The label of global residue `g`, e.g. `A:HIS57`.
 pub fn IndexView.residue_label(v: IndexView, g: u64) -> str fails { IndexError } {
+    let place = v.residue_place(g)?
     let s = v.structure_of(g)?
-    let runs = RowRange { from: v.structure_field(s, 12), to: v.structure_field(s + 1, 12) }
     let odds = RowRange { from: v.structure_field(s, 16), to: v.structure_field(s + 1, 16) }
-    if runs.from > runs.to || runs.to > v.n_runs || odds.from > odds.to || odds.to > v.n_odd {
+    if odds.from > odds.to || odds.to > v.n_odd {
         fail IndexError { why: "index is damaged: structure $s has impossible chain or name rows" }
     }
-    let .Some(run) = v.pair_at_or_before(v.off_runs, runs.from, runs.to, g) else {
-        fail IndexError { why: "index is damaged: residue $g lies in no chain" }
-    }
-    let chain = v.string(run.to)?
-    let at = v.off_residues + g * RESIDUE_ROW
-    let aa = v.data[at + 18]
-    let name = if aa & AA_ODD_NAME == 0 { aa_name(aa & AA_MASK) } else {
-        let found = v.pair_at_or_before(v.off_odd, odds.from, odds.to, g)
-        let .Some(odd) = found else {
+    let kind = v.data[v.off_residues + g * RESIDUE_ROW + 18]
+    let name = if kind & TYPE_ODD_NAME == 0 { aa_name(kind & TYPE_MASK) } else {
+        let .Some(odd) = v.row_at_or_before(v.off_odd, ODD_ROW, odds.from, odds.to, g) else {
             fail IndexError { why: "index is damaged: residue $g has no recorded name" }
         }
-        if odd.from != g {
+        if std.bytes.load_u32_le(v.data, v.off_odd + odd * ODD_ROW).to_u64() != g {
             fail IndexError { why: "index is damaged: residue $g has no recorded name" }
         }
-        v.string(odd.to)?
+        v.string(std.bytes.load_u32_le(v.data, v.off_odd + odd * ODD_ROW + 4).to_u64())?
     }
-    let seq = std.bytes.load_i24_le(v.data, at + 21).to_i64()
-    let out: str = "$chain:$name$seq"
-    let ins = v.data[at + 20]
-    if ins > ' ' && ins < 127 { out.push_byte(ins) }
+    let out: str = "${place.chain}:$name${place.seq}"
+    if place.ins > ' ' && place.ins < 127 { out.push_byte(place.ins & 127) }
     out
 }
 
-/// The structures that hold a triplet with key `key`, ascending, into `out` (emptied first).
-/// Nothing when the key is not in the index.
-pub fn IndexView.key_structures(v: IndexView, key: TripletKey, mut out: Vec<u32>) fails { IndexError } {
-    out.clear()
-    let row = v.off_shards + key.shard() * SHARD_ROW
-    let dir = std.bytes.load_u64_le(v.data, row)
-    let lists = std.bytes.load_u64_le(v.data, row + 8)
-    let end = std.bytes.load_u64_le(v.data, row + 16)
-    if dir > lists || lists > end || end > v.data.len || (lists - dir) % KEY_ROW != 0 {
-        fail IndexError { why: "index is damaged: key shard ${key.shard()} lies outside the file" }
+/// One shard's directory, as offsets into the image.
+@derive(Copy)
+priv struct ShardDir {
+    /// Keys in the shard.
+    n: u64,
+    dense: bool,
+    /// Where the sampled list offsets, the directory and the posting lists start, and where
+    /// the shard ends.
+    samples: u64,
+    dir: u64,
+    lists: u64,
+    end: u64,
+}
+
+/// Reads the head of shard `shard` and checks that its parts lie inside it.
+priv fn IndexView.shard_dir(v: IndexView, shard: u64) -> ShardDir fails { IndexError } {
+    let range = v.shard_range(shard)?
+    let n = std.bytes.load_u32_le(v.data, range.from).to_u64()
+    let kind = std.bytes.load_u32_le(v.data, range.from + 4)
+    let head = std.bytes.load_u64_le(v.data, range.from + 8)
+    let n_samples = (n + SAMPLE_EVERY - 1) / SAMPLE_EVERY
+    let dir_bytes = if kind == KIND_DENSE { DENSE_BYTES } else { (n * 4 + 7) / 8 * 8 }
+    if n > LOCAL_KEYS || kind > KIND_DENSE || head > range.to - range.from || head != SHARD_HEAD + n_samples * 8 + dir_bytes {
+        fail IndexError { why: "index is damaged: key shard $shard has an impossible directory" }
     }
-    let n = (lists - dir) / KEY_ROW
-    let want = key.local()
+    let samples = range.from + SHARD_HEAD
+    ShardDir { n, dense: kind == KIND_DENSE, samples, dir: samples + n_samples * 8, lists: range.from + head, end: range.to }
+}
+
+/// The rank of key place `want` among the keys of a shard, or none when the shard does not
+/// hold it.
+priv fn IndexView.key_rank(v: IndexView, d: ShardDir, want: u64) -> Option<u64> {
+    if d.dense {
+        let word = std.bytes.load_u64_le(v.data, d.dir + (want >> 6) * 8)
+        let bit = want & 63
+        if (word >> bit) & 1 == 0 { return .None }
+        let block = want >> 9
+        let rank = std.bytes.load_u32_le(v.data, d.dir + DENSE_WORDS * 8 + block * 4).to_u64()
+        for w in (block * 8)..(want >> 6) { rank += std.u64.popcount(std.bytes.load_u64_le(v.data, d.dir + w * 8)) }
+        let one: u64 = 1
+        return .Some(rank + std.u64.popcount(word & ((one << bit) - 1)))
+    }
+    let at = v.first_local_at_least(d, want)
+    if at >= d.n || std.bytes.load_u32_le(v.data, d.dir + at * 4).to_u64() != want { return .None }
+    .Some(at)
+}
+
+/// The first rank of a listed (sparse) directory whose key place is `bound` or more.
+priv fn IndexView.first_local_at_least(v: IndexView, d: ShardDir, bound: u64) -> u64 {
     let lo: u64 = 0
-    let hi: u64 = n
+    let hi: u64 = d.n
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if std.bytes.load_u32_le(v.data, dir + mid * KEY_ROW) < want { lo = mid + 1 } else { hi = mid }
+        if std.bytes.load_u32_le(v.data, d.dir + mid * 4).to_u64() < bound { lo = mid + 1 } else { hi = mid }
     }
-    if lo >= n || std.bytes.load_u32_le(v.data, dir + lo * KEY_ROW) != want { return }
-    let room = end - lists
-    let from = std.bytes.load_u32_le(v.data, dir + lo * KEY_ROW + 4).to_u64()
-    let to = if lo + 1 < n { std.bytes.load_u32_le(v.data, dir + (lo + 1) * KEY_ROW + 4).to_u64() } else { room }
-    if from >= to || to > room {
-        fail IndexError { why: "index is damaged: a key has an impossible posting list" }
+    lo
+}
+
+/// A place among the posting lists of one shard: the list of rank `rank` starts at byte `at`
+/// (0 before the first use).
+@derive(Copy)
+priv struct ListWalk {
+    rank: u64,
+    at: u64,
+}
+
+/// The posting list of the key ranked `rank` in its shard. Lists asked for in ascending order
+/// through one `walk` are stepped to from the one before; otherwise from the nearest sample.
+priv fn IndexView.seek_list(v: IndexView, d: ShardDir, rank: u64, mut walk: ListWalk) -> KeyList fails { IndexError } {
+    if rank >= d.n {
+        fail IndexError { why: "index is damaged: a key shard has an impossible directory" }
     }
-    let at = lists + from
-    let stop = lists + to
-    let s: u64 = 0
-    while at < stop {
-        let value: u64 = 0
-        let shift: u64 = 0
-        loop {
-            if at >= stop || shift > 28 {
-                fail IndexError { why: "index is damaged: a posting list is cut short" }
+    if walk.at == 0 || walk.rank > rank || rank / SAMPLE_EVERY != walk.rank / SAMPLE_EVERY {
+        let start = std.bytes.load_u64_le(v.data, d.samples + (rank / SAMPLE_EVERY) * 8)
+        if start > d.end - d.lists {
+            fail IndexError { why: "index is damaged: a key has an impossible posting list" }
+        }
+        walk.rank = rank - rank % SAMPLE_EVERY
+        walk.at = d.lists + start
+    }
+    loop {
+        let at = walk.at
+        let .Some(count) = read_varint(v.data, mut at, d.end) else {
+            fail IndexError { why: "index is damaged: a posting list is cut short" }
+        }
+        if count == 0 || count > v.n_structures {
+            fail IndexError { why: "index is damaged: a key has an impossible posting list" }
+        }
+        let bytes = ef_bytes(count, v.n_structures)
+        if bytes > d.end - at {
+            fail IndexError { why: "index is damaged: a posting list is cut short" }
+        }
+        let here = walk.rank
+        walk.rank = here + 1
+        walk.at = at + bytes
+        if here == rank { return KeyList { at, count } }
+    }
+}
+
+/// Appends to `out` the posting list of every key the index holds among those `lookup` names,
+/// in key order. Reads the shard's directory and the lengths of its lists, no list itself.
+pub fn IndexView.probe_lists(v: IndexView, lookup: PairLookup, mut out: Vec<KeyList>) fails { IndexError } {
+    let d = v.shard_dir(lookup.id)?
+    if d.n == 0 { return }
+    let p = lookup.probe
+    let walk = ListWalk { rank: 0, at: 0 }
+    if !d.dense {
+        // Few keys: go through the ones held between the probe's tip-distance bins.
+        let rank = v.first_local_at_least(d, p.ff_lo.to_u64() << 13)
+        let past = (p.ff_hi.to_u64() + 1) << 13
+        while rank < d.n {
+            let local = std.bytes.load_u32_le(v.data, d.dir + rank * 4)
+            if local.to_u64() >= past { break }
+            if p.admits(PairKey { bits: local }) { out.push(v.seek_list(d, rank, mut walk)?) }
+            rank += 1
+        }
+        return
+    }
+    // Many keys: ask for each of the probe's, in ascending order.
+    for ff in p.ff_lo.to_u64()..(p.ff_hi.to_u64() + 1) {
+        for ca in p.ca_lo.to_u64()..(p.ca_hi.to_u64() + 1) {
+            for cu in p.cu_lo.to_u64()..(p.cu_hi.to_u64() + 1) {
+                for cv in p.cv_lo.to_u64()..(p.cv_hi.to_u64() + 1) {
+                    let base = (ff << 13) | (ca << 10) | (cu << 7) | (cv << 4)
+                    // The sixteen dihedral bins of one cell share a bitmap word.
+                    let held = (std.bytes.load_u64_le(v.data, d.dir + (base >> 6) * 8) >> (base & 63)) & p.tau.to_u64()
+                    if held == 0 { continue }
+                    for tau in 0..16 {
+                        if (held >> tau) & 1 == 0 { continue }
+                        let .Some(rank) = v.key_rank(d, base | tau) else { continue }
+                        out.push(v.seek_list(d, rank, mut walk)?)
+                    }
+                }
             }
-            let b = v.data[at]
-            at += 1
-            value = value | ((b & 127).to_u64() << shift)
-            if b < 128 { break }
-            shift += 7
         }
-        if out.len() > 0 && value == 0 {
-            fail IndexError { why: "index is damaged: a posting list repeats a structure" }
+    }
+}
+
+/// A cursor over the structure numbers of a list `key_list` found.
+pub fn IndexView.list_cursor(v: IndexView, list: KeyList) -> EfCursor {
+    EfCursor.open(v.data, list.at, list.count, v.n_structures)
+}
+
+/// Appends the structure numbers of a list `key_list` found to `out`, ascending.
+pub fn IndexView.list_structures(v: IndexView, list: KeyList, mut out: Vec<u32>) fails { IndexError } {
+    let before = out.len()
+    if !ef_decode(v.data, list.at, list.count, v.n_structures, mut out) {
+        fail IndexError { why: "index is damaged: a posting list is cut short" }
+    }
+    for i in before..out.len() {
+        if out[i].to_u64() >= v.n_structures || (i > before && out[i] <= out[i - 1]) {
+            fail IndexError { why: "index is damaged: a posting names structure ${out[i]}, which does not exist or is out of order" }
         }
-        s += value
-        if s >= v.n_structures {
-            fail IndexError { why: "index is damaged: a posting names structure $s, which does not exist" }
-        }
-        out.push(s.to_u32())
     }
 }

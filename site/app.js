@@ -62,24 +62,8 @@
   var stage = $("stage");
   var canvas = $("view");
   var ctx = canvas.getContext("2d");
-  // The colours of the view come from the style sheet, so they follow the theme: the query, the
-  // hit, the links between partners, the ground that far atoms sink into, and the tone that
-  // lifted atoms and labels are mixed towards (white on the dark ground, ink on the light one).
-  var QUERY = [238, 63, 96], HIT = [210, 162, 115], LINK = [226, 232, 240], BG = [18, 28, 32], LIFT = [255, 255, 255];
+  var QUERY = [34, 211, 238], HIT = [245, 158, 11], LINK = [226, 232, 240], BG = [7, 8, 11];
   var SIDE = [QUERY, HIT, LINK];
-  var CASING = "rgb(18,28,32)";
-  function readPalette() {
-    var css = getComputedStyle(document.documentElement);
-    var read = function (name, into) {
-      var m = /^#([0-9a-f]{6})$/i.exec(css.getPropertyValue(name).trim());
-      if (!m) return;
-      var v = parseInt(m[1], 16);
-      into[0] = v >> 16; into[1] = (v >> 8) & 255; into[2] = v & 255;
-    };
-    read("--viz-query", QUERY); read("--viz-hit", HIT); read("--viz-link", LINK); read("--viz-bg", BG); read("--viz-lift", LIFT);
-    CASING = "rgb(" + BG[0] + "," + BG[1] + "," + BG[2] + ")";
-  }
-  readPalette();
   var EYE = 4; // eye distance in scene radii
   var HOME = { yaw: 0.6, pitch: -0.25, zoom: 1.3 };
   var still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -97,10 +81,9 @@
 
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
   function mix(c, f, lift) {
-    // f: 1 near the viewer, 0 far; far colours sink into the background. lift mixes in the
-    // theme's lift tone.
+    // f: 1 near the viewer, 0 far; far colours sink into the background. lift mixes in white.
     var k = 0.26 + 0.74 * f, l = lift || 0;
-    var r = c[0] + (LIFT[0] - c[0]) * l, g = c[1] + (LIFT[1] - c[1]) * l, b = c[2] + (LIFT[2] - c[2]) * l;
+    var r = c[0] + (255 - c[0]) * l, g = c[1] + (255 - c[1]) * l, b = c[2] + (255 - c[2]) * l;
     return "rgb(" + Math.round(BG[0] + (r - BG[0]) * k) + "," + Math.round(BG[1] + (g - BG[1]) * k) + "," + Math.round(BG[2] + (b - BG[2]) * k) + ")";
   }
 
@@ -185,7 +168,7 @@
           var lw = Math.max(1.8, (s[3] === 2 ? 0.26 : 0.2) * px * nz);
           ctx.globalAlpha = dim;
           ctx.lineWidth = lw + 2;
-          ctx.strokeStyle = CASING;
+          ctx.strokeStyle = "rgb(7,8,11)";
           ctx.stroke();
           ctx.lineWidth = lw;
           ctx.strokeStyle = mix(SIDE[s[2]], f, 0);
@@ -202,8 +185,7 @@
         ctx.fillStyle = mix(SIDE[d[1]], fd, d[4] ? 0.45 : 0);
         ctx.fill();
         ctx.lineWidth = 1;
-        ctx.globalAlpha *= 0.9;
-        ctx.strokeStyle = CASING;
+        ctx.strokeStyle = "rgba(7,8,11,0.9)";
         ctx.stroke();
         if (r > 3) {
           ctx.beginPath();
@@ -229,7 +211,7 @@
     ctx.font = monoFont;
     ctx.textBaseline = "middle";
     ctx.lineWidth = 3;
-    ctx.strokeStyle = CASING;
+    ctx.strokeStyle = "rgba(7,8,11,0.85)";
     for (i = 0; i < g.labels.length; i++) {
       var L = g.labels[i];
       if (!(few || L[3] === hover)) continue;
@@ -710,44 +692,6 @@
     });
   });
 
-  // Light and dark. The page starts in the theme its head script chose (the stored choice, else
-  // the system's); the button flips it and stores the choice, and the 3D view is redrawn in the
-  // new colours. Without a stored choice the page keeps following the system.
-  var root = document.documentElement, themeBtn = $("theme-toggle");
-  var storedTheme = function () { try { var t = localStorage.getItem("3dgrep-theme"); return t === "light" || t === "dark" ? t : null; } catch (e) { return null; } };
-  var setTheme = function (t, keep) {
-    root.setAttribute("data-theme", t);
-    if (keep) { try { localStorage.setItem("3dgrep-theme", t); } catch (e) { /* private mode: the choice lasts for this visit */ } }
-    readPalette();
-    touch();
-  };
-  if (themeBtn) themeBtn.addEventListener("click", function () { setTheme(root.getAttribute("data-theme") === "light" ? "dark" : "light", true); });
-  if (window.matchMedia) {
-    var wantsLight = window.matchMedia("(prefers-color-scheme: light)");
-    var follow = function () { if (!storedTheme()) setTheme(wantsLight.matches ? "light" : "dark", false); };
-    if (wantsLight.addEventListener) wantsLight.addEventListener("change", follow);
-    else if (wantsLight.addListener) wantsLight.addListener(follow);
-  }
-
-  // The tab line marks the section that crosses the middle of the window.
-  var navLinks = all('.topnav a[href^="#"]');
-  if (navLinks.length && "IntersectionObserver" in window) {
-    var spy = new IntersectionObserver(function (entries) {
-      entries.forEach(function (entry) {
-        if (!entry.isIntersecting) return;
-        navLinks.forEach(function (a) {
-          if (a.getAttribute("href") === "#" + entry.target.id) a.setAttribute("aria-current", "true");
-          else a.removeAttribute("aria-current");
-        });
-      });
-    }, { rootMargin: "-50% 0px -50% 0px", threshold: 0 });
-    navLinks.forEach(function (a) { var sec = $(a.getAttribute("href").slice(1)); if (sec) spy.observe(sec); });
-    var hero = $("top");
-    if (hero) new IntersectionObserver(function (entries) {
-      if (entries[entries.length - 1].isIntersecting) navLinks.forEach(function (a) { a.removeAttribute("aria-current"); });
-    }, { rootMargin: "-50% 0px -50% 0px", threshold: 0 }).observe(hero);
-  }
-
   // The trailer's keyframes jump the film to their moment.
   var film = $("film");
   all("[data-seek]").forEach(function (b) {
@@ -761,23 +705,26 @@
   });
 
   // The agent workflow loop. It is silent and plays by itself while it is on screen, unless the
-  // visitor asked for reduced motion: then it waits on its poster for a press. It is started
+  // visitor asked for reduced motion: then it waits on its poster for the button. It is started
   // from here and not by an autoplay attribute, so that it can never move before that preference
   // has been read and so that its file is not fetched while the page is still drawing its first
   // frame. A browser that refuses to start it (a phone saving power, say) is asked again at the
-  // first tap or key. A click on the video, or Enter or Space, pauses and resumes it.
-  var loop = $("agent-loop-video");
-  if (loop) {
+  // first tap or key. The button always shows what a press will do.
+  var loop = $("agent-loop-video"), loopBtn = $("agent-loop-toggle");
+  if (loop && loopBtn) {
     var watched = "IntersectionObserver" in window;
     var wantLoop = !still, loopOnScreen = !watched, loopBroken = false, loopRetry = false;
     loop.muted = loop.defaultMuted = true;
     var syncLoop = function () {
       if (loopBroken) return;
-      loop.title = loop.paused ? "Play" : "Pause";
+      loopBtn.textContent = loop.paused ? "Play" : "Pause";
+      loopBtn.setAttribute("aria-label", loop.paused ? "Play the agent workflow loop" : "Pause the agent workflow loop");
     };
     var loopFailed = function () {
       loopBroken = true;
-      loop.title = "Unavailable";
+      loopBtn.disabled = true;
+      loopBtn.textContent = "Unavailable";
+      loopBtn.setAttribute("aria-label", "The agent workflow loop could not be loaded (media/agent_loop.mp4)");
     };
     var runLoop = function () {
       if (loopBroken) return;
@@ -794,14 +741,11 @@
       var once = function (e) {
         names.forEach(function (name) { document.removeEventListener(name, once, true); });
         loopRetry = false;
-        if (e.target !== loop) runLoop();
+        if (!loopBtn.contains(e.target)) runLoop();
       };
       names.forEach(function (name) { document.addEventListener(name, once, true); });
     };
-    var toggleLoop = function () { wantLoop = loop.paused; if (wantLoop) loopOnScreen = true; runLoop(); };
-    loop.tabIndex = 0;
-    loop.addEventListener("click", toggleLoop);
-    loop.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleLoop(); } });
+    loopBtn.addEventListener("click", function () { wantLoop = loop.paused; if (wantLoop) loopOnScreen = true; runLoop(); });
     ["play", "playing", "pause"].forEach(function (name) { loop.addEventListener(name, syncLoop); });
     all("source", loop).forEach(function (s) { s.addEventListener("error", loopFailed); });
     loop.addEventListener("error", loopFailed);

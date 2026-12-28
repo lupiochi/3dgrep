@@ -45,6 +45,8 @@ pub struct SearchMotifArgs {
     pub min_plddt: Option<u64> = .None,
     pub max_hits: Option<u64> = .None,
     pub sort: Option<str> = .None,
+    pub flexible: Option<bool> = .None,
+    pub max_evalue: Option<f64> = .None,
 }
 
 /// Arguments of `search_ligand_pocket`.
@@ -54,6 +56,7 @@ pub struct SearchPocketArgs {
     pub structure: str,
     pub ligand: str,
     pub radius: Option<f64> = .None,
+    pub max_pocket_residues: Option<u64> = .None,
     pub max_rmsd: Option<f64> = .None,
     pub tolerance: Option<f64> = .None,
     pub group: Option<bool> = .None,
@@ -64,6 +67,8 @@ pub struct SearchPocketArgs {
     pub min_plddt: Option<u64> = .None,
     pub max_hits: Option<u64> = .None,
     pub sort: Option<str> = .None,
+    pub flexible: Option<bool> = .None,
+    pub max_evalue: Option<f64> = .None,
 }
 
 /// Arguments of `superimpose_motifs`.
@@ -86,6 +91,7 @@ pub struct AuditSplitArgs {
     /// Hand-named sites, as the text of a sites file: one `STRUCTURE RESIDUES [NAME]` per line.
     pub sites: Option<str> = .None,
     pub radius: Option<f64> = .None,
+    pub max_pocket_residues: Option<u64> = .None,
     pub coverage: Option<f64> = .None,
     pub max_rmsd: Option<f64> = .None,
     pub tolerance: Option<f64> = .None,
@@ -117,9 +123,15 @@ pub struct McpSearchOut {
     pub probes: u64,
     pub seeds: u64,
     pub voted_structures: u64,
+    /// Structures that held enough of the query's residue pairs to be verified.
+    pub gated: u64,
     pub candidates: u64,
     pub truncated: bool,
-    pub skipped_triplets: u64,
+    pub skipped_structures: u64,
+    /// The scale of chance deviations the hits' E-values rest on, in Å, and how many matches
+    /// of the mirror-image query it was fitted to.
+    pub sigma0: f64,
+    pub decoys: u64,
 }
 
 /// What `superimpose_motifs` answers. `rotation` is row-major 3×3 and, with `translation`, maps
@@ -143,13 +155,15 @@ priv const SEARCH_MOTIF_SCHEMA: str = r#"{
     "residues": { "type": "string", "description": "Residues of the motif as CHAIN:[NAME]NUMBER, comma separated, for example A:HIS57,A:ASP102,A:SER195" },
     "max_rmsd": { "type": "number", "description": "Largest RMSD of a reported hit over the aligned atoms in angstrom (default 1.5)" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25, which reaches convergently evolved sites; lower it for stricter matches)" },
-    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the motif's residues a hit must match (default 1: all of them). Below 1, hits list only the residues they matched, most matched first" },
     "partial": { "type": "string", "enum": ["strict", "auto"], "description": "strict: every residue must match. auto: a motif of 4 or more residues may also match with one residue missing, under a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). Not together with coverage" },
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain, which tells a side chain pointing into the site from one pointing away) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the indexed structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_plddt": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Never match a residue of an indexed structure whose pLDDT (B-factor column) is below this (default 0: match every residue). 50 removes matches that run through disordered stretches of AlphaFold models; for an index of predicted models only" },
-    "sort": { "type": "string", "enum": ["rmsd", "score"], "description": "Order of the hits: rmsd (default: most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue triplets are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
+    "sort": { "type": "string", "enum": ["evalue", "rmsd", "score"], "description": "Order of the hits: evalue (default: fewest matches this good expected by chance in the index), rmsd (most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue pairs are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
+    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe), or a rigid core with one residue swung away on its own loop (match_mode tethered). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
+    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "residues"],
@@ -162,15 +176,18 @@ priv const SEARCH_POCKET_SCHEMA: str = r#"{
     "structure": { "type": "string", "description": "Path of the mmCIF or PDB file holding the ligand" },
     "ligand": { "type": "string", "description": "HET code of the ligand, for example BEN" },
     "radius": { "type": "number", "description": "Residues with an atom within this many angstrom of the ligand form the pocket (default 5.0)" },
+    "max_pocket_residues": { "type": "integer", "minimum": 3, "maximum": 64, "description": "Cut the pocket to this many residues, those in closest contact with the ligand, polar and aromatic contacts first (default 16)" },
     "max_rmsd": { "type": "number", "description": "Largest RMSD of a reported hit over the aligned atoms in angstrom (default 1.5)" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the query in angstrom (default 1.25)" },
-    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Smallest share of the pocket's residues a hit must match (default 0.3: related proteins share part of a pocket, not all of it; 1 asks for the whole pocket). Hits list only the residues they matched, most matched first" },
     "partial": { "type": "string", "enum": ["strict", "auto"], "description": "strict: every residue must match. auto: a motif of 4 or more residues may also match with one residue missing, under a tighter RMSD limit, and hits are ordered by eff_rmsd (rmsd plus a penalty per missing residue). Not together with coverage" },
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain, which tells a side chain pointing into the site from one pointing away) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the indexed structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_plddt": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Never match a residue of an indexed structure whose pLDDT (B-factor column) is below this (default 0: match every residue). 50 removes matches that run through disordered stretches of AlphaFold models; for an index of predicted models only" },
-    "sort": { "type": "string", "enum": ["rmsd", "score"], "description": "Order of the hits: rmsd (default: most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue triplets are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
+    "sort": { "type": "string", "enum": ["evalue", "rmsd", "score"], "description": "Order of the hits: evalue (default: fewest matches this good expected by chance in the index), rmsd (most residues matched, then lowest RMSD) or score (each hit's score: how rare the matched residue pairs are in the index, divided by the square root of the structure's residue count and by 1 + RMSD)" },
+    "flexible": { "type": "boolean", "description": "Also report hinged matches in structures that hold no rigid one: the motif in two rigid pieces (match_mode two_lobe), or a rigid core with one residue swung away on its own loop (match_mode tethered). Each such hit reports hinge_shift_A and hinge_deg and pays for the hinge in its evalue" },
+    "max_evalue": { "type": "number", "exclusiveMinimum": 0, "description": "Report only hits whose evalue (matches this good expected by chance in the index) is at most this, for example 0.01" },
     "max_hits": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Report at most this many hits (default 20)" }
   },
   "required": ["structure", "ligand"],
@@ -196,10 +213,11 @@ priv const AUDIT_SPLIT_SCHEMA: str = r#"{
     "ligand": { "type": "string", "description": "Audit the pocket around this ligand (HET code) only. Default: the pocket around every organic ligand that is not a buffer, salt, ion, detergent or other crystallization additive. Not together with sites" },
     "sites": { "type": "string", "description": "Hand-named sites to audit instead of ligand pockets, one per line as STRUCTURE RESIDUES [NAME], for example 1sgt A:57,A:102,A:195 triad. STRUCTURE is a test file's name without folders and extension" },
     "radius": { "type": "number", "description": "Residues with an atom within this many angstrom of a ligand form its pocket (default 5.0)" },
+    "max_pocket_residues": { "type": "integer", "minimum": 3, "maximum": 64, "description": "Cut a ligand's pocket to this many residues, those in closest contact with the ligand, polar and aromatic contacts first (default 16)" },
     "coverage": { "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "Share of a site's residues a training structure must match for the site to count as leaked (default 0.5)" },
     "max_rmsd": { "type": "number", "description": "Largest RMSD of such a match over the aligned atoms in angstrom (default 1.5)" },
     "tolerance": { "type": "number", "description": "How far a CA-CA distance between two matched residues may differ from the site's in angstrom (default 1.25)" },
-    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid (needs an index built with --groups)" },
+    "group": { "type": "boolean", "description": "Match residues by physicochemical group instead of exact amino acid" },
     "atoms": { "type": "string", "enum": ["func", "cacb"], "description": "Atoms superposed: func (default: CA, CB and the functional tip of the side chain) or cacb (CA and CB alone)" },
     "plddt_weight": { "type": "boolean", "description": "Weigh residues by the training structures' pLDDT (their B-factor column); for an index of predicted models only" },
     "min_residues": { "type": "integer", "minimum": 3, "description": "Sites of fewer residues are not audited (default 4)" },
@@ -241,7 +259,7 @@ pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let motif = read_only_tool(ToolCard {
         name: "search_3d_motif",
         title: "Search a 3D residue motif",
-        about: "Find every place in the local structure index where the named residues occur in the same 3D arrangement, in any order along the chain and in any orientation. Returns hits ranked by CA+CB RMSD with the residue mapping and the rigid transform. Reads local files only.",
+        about: "Find every place in the local structure index where the named residues occur in the same 3D arrangement, in any order along the chain and in any orientation. Returns hits ranked by E-value (how many matches this good chance would bring) with RMSD, the residue mapping and the rigid transform. Reads local files only.",
         schema: SEARCH_MOTIF_SCHEMA,
     })?
     let pocket = read_only_tool(ToolCard {
@@ -279,6 +297,8 @@ priv struct MatchAsk {
     plddt_weight: Option<bool>,
     min_plddt: Option<u64>,
     pocket: bool,
+    flexible: Option<bool>,
+    max_evalue: Option<f64>,
 }
 
 priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Option<bool>, max_hits: Option<u64>, ask: MatchAsk, sort: Option<str>) -> SearchOptions fails { QueryError } {
@@ -289,6 +309,8 @@ priv fn tool_options(max_rmsd: Option<f64>, tolerance: Option<f64>, group: Optio
     if ask.plddt_weight is .Some(on) { opts.plddt_weight = on }
     if ask.min_plddt is .Some(floor) { opts.min_plddt = plddt_floor(floor)? }
     if sort is .Some(name) { opts.sort = sort_named(name)? }
+    if ask.flexible is .Some(on) { opts.flexible = on }
+    if ask.max_evalue is .Some(most) { opts.max_evalue = most }
     if max_rmsd is .Some(x) { opts.max_rmsd = x }
     if tolerance is .Some(x) { opts.tolerance = x }
     if group is .Some(on) && on { opts.mode = .Group }
@@ -310,9 +332,12 @@ priv fn search_out(query: MotifQuery, report: SearchReport) -> McpSearchOut {
         probes: report.probes,
         seeds: report.seeds,
         voted_structures: report.voted_structures,
+        gated: report.gated,
         candidates: report.candidates,
         truncated: report.truncated,
-        skipped_triplets: report.skipped_triplets,
+        skipped_structures: report.skipped_structures,
+        sigma0: report.sigma0,
+        decoys: report.decoys,
     }
 }
 
@@ -340,20 +365,24 @@ priv fn tool_search(config: McpConfig, structure: str, source: MotifSource, opts
 
 /// `search_3d_motif`: hand-picked residues of a structure file against the index.
 pub fn tool_search_motif(config: McpConfig, args: SearchMotifArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
-    let ask = MatchAsk { coverage: args.coverage, partial: args.partial.clone(), atoms: args.atoms.clone(), plddt_weight: args.plddt_weight, min_plddt: args.min_plddt, pocket: false }
+    let ask = MatchAsk { coverage: args.coverage, partial: args.partial.clone(), atoms: args.atoms.clone(), plddt_weight: args.plddt_weight, min_plddt: args.min_plddt, pocket: false, flexible: args.flexible, max_evalue: args.max_evalue }
     let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits, ask, args.sort)?
     tool_search(config, args.structure, .Residues { selectors: args.residues.clone() }, opts)?
 }
 
 /// `search_ligand_pocket`: the residues around a ligand against the index.
 pub fn tool_search_pocket(config: McpConfig, args: SearchPocketArgs) -> McpSearchOut needs { std.sys.Fs } fails { QueryError } {
-    let ask = MatchAsk { coverage: args.coverage, partial: args.partial.clone(), atoms: args.atoms.clone(), plddt_weight: args.plddt_weight, min_plddt: args.min_plddt, pocket: true }
+    let ask = MatchAsk { coverage: args.coverage, partial: args.partial.clone(), atoms: args.atoms.clone(), plddt_weight: args.plddt_weight, min_plddt: args.min_plddt, pocket: true, flexible: args.flexible, max_evalue: args.max_evalue }
     let opts = tool_options(args.max_rmsd, args.tolerance, args.group, args.max_hits, ask, args.sort)?
     let radius = match args.radius {
         .Some(r) => r,
         .None => DEFAULT_POCKET_RADIUS,
     }
-    tool_search(config, args.structure, .Ligand { het_id: args.ligand.clone(), radius }, opts)?
+    let max_residues = match args.max_pocket_residues {
+        .Some(n) => n,
+        .None => DEFAULT_MAX_POCKET_RESIDUES,
+    }
+    tool_search(config, args.structure, .Ligand { het_id: args.ligand.clone(), radius, max_residues }, opts)?
 }
 
 /// `superimpose_motifs`: two residue lists, paired in order, fitted CA+CB.
@@ -413,6 +442,7 @@ pub fn tool_audit_split(config: McpConfig, args: AuditSplitArgs) -> AuditJson ne
     }
     let plan = AuditPlan { named, ligand: args.ligand.clone(), search }
     if args.radius is .Some(r) { plan.radius = r }
+    if args.max_pocket_residues is .Some(n) { plan.max_pocket_residues = n }
     if args.min_residues is .Some(n) { plan.min_residues = n }
     if args.min_matched is .Some(n) { plan.min_matched = n }
     if args.min_ligand_atoms is .Some(n) { plan.min_ligand_atoms = n }
